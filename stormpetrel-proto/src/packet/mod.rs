@@ -90,7 +90,8 @@ pub enum PacketError {
   /// truncated 32-bit version entry (RFC 8999 §6).
   #[error("invalid version negotiation supported-version list")]
   InvalidVersionNegotiation,
-  /// A long-header Length field was zero or exceeded addressable bounds.
+  /// A long-header Length field fell below the header-protection minimum or
+  /// exceeded addressable bounds.
   #[error("invalid packet payload length")]
   InvalidLength,
   /// Step 2 unprotection was called on a packet type that carries no packet

@@ -53,6 +53,58 @@ fn coalesced_datagram_yields_all_packets_and_stops_on_damage() {
 }
 
 #[test]
+fn zero_length_long_header_yields_and_continues_datagram() {
+  let dcid = ConnectionId::from_slice(&[1, 2, 3, 4]).unwrap();
+  let scid = ConnectionId::from_slice(&[5, 6]).unwrap();
+
+  let mut datagram = std::vec::Vec::new();
+  // Hand-built Initial header with Length = 0 (too short to open, but its end
+  // is known per RFC 9000 §12.2 so coalesced packets behind it still parse).
+  datagram.push(0xc0);
+  datagram.extend_from_slice(&VERSION_1.to_be_bytes());
+  datagram.push(dcid.len() as u8);
+  datagram.extend_from_slice(dcid.as_bytes());
+  datagram.push(scid.len() as u8);
+  datagram.extend_from_slice(scid.as_bytes());
+  datagram.push(0x00); // token_len = 0
+  datagram.push(0x00); // Length = 0
+  let zero_end = datagram.len();
+
+  // Trailing valid Short packet in the same datagram.
+  let sh_hdr = ShortHeader::new(
+    dcid,
+    false,
+    false,
+    EncodedPacketNumber::new(PacketNumberLen::One, 7),
+  );
+  let mut buf = [0u8; 64];
+  let ws = sh_hdr.encode(&mut buf).unwrap();
+  datagram.extend_from_slice(&buf[..ws.len()]);
+  datagram.extend_from_slice(&[0xdd; 20]);
+
+  let mut iter = decode_datagram(&datagram, dcid.len());
+  let p1 = iter.next().unwrap().unwrap();
+  let ProtectedPacket::Initial(init) = p1 else {
+    panic!("expected zero-length Initial packet");
+  };
+  assert_eq!(init.raw().len(), zero_end);
+  assert_eq!(init.payload_length(), 0);
+  assert!(init.protected_part().is_empty());
+  assert!(init.hp_sample().is_none());
+  assert!(matches!(
+    p1.decode_unprotected(init.raw()),
+    Err(PacketError::Truncated(_))
+  ));
+
+  let p2 = iter.next().unwrap().unwrap();
+  assert!(p2.is_short());
+  let unprot = p2.decode_unprotected(p2.raw()).unwrap();
+  assert_eq!(unprot.truncated_pn(), 7);
+  assert_eq!(unprot.payload(), &[0xdd; 20]);
+  assert!(iter.next().is_none());
+}
+
+#[test]
 fn version_negotiation_allows_255_byte_cids() {
   let dcid = [0x11u8; 255];
   let scid = [0x22u8; 255];

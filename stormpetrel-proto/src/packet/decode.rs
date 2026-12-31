@@ -326,9 +326,6 @@ fn decode_long(input: &[u8], first_byte: u8) -> Result<(usize, ProtectedPacket<'
 fn read_length_field(input: &[u8], len_pos: usize) -> Result<(usize, usize), PacketError> {
   let rest = input.get(len_pos..).unwrap_or(&[]);
   let (len_width, payload_len_u64) = map_varint(varint::decode(rest))?;
-  if payload_len_u64 == 0 {
-    return Err(PacketError::InvalidLength);
-  }
   let payload_len = usize::try_from(payload_len_u64).map_err(|_| PacketError::InvalidLength)?;
   let protected_offset = len_pos
     .checked_add(len_width)

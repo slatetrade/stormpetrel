@@ -739,6 +739,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
 
     // 2. Single descending walk over records <= new_largest and ACK ranges.
     let mut largest_newly_acked_at: Option<(Time, bool)> = None;
+    let mut newest_acked_current_path: Option<Time> = None;
     let mut any_record_acked = false;
     let mut any_eliciting_acked = false;
     let mut newly_acked_marked = 0u64;
@@ -788,6 +789,10 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
           if pkt.has(FLAG_ECN) {
             newly_acked_marked = newly_acked_marked.saturating_add(1);
           }
+          if pkt.has(FLAG_CURRENT_PATH) {
+            newest_acked_current_path =
+              Some(newest_acked_current_path.map_or(pkt.at, |prev| prev.max(pkt.at)));
+          }
           if pkt.number == ack_largest {
             largest_newly_acked_at = Some((pkt.at, pkt.has(FLAG_CURRENT_PATH)));
           }
@@ -832,6 +837,10 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       let sp = self.space_mut(space);
       sp.largest_acked = Some(new_largest);
       if quiet_acked {
+        if let Some((_, q_at, _)) = sp.quiet {
+          newest_acked_current_path =
+            Some(newest_acked_current_path.map_or(q_at, |prev| prev.max(q_at)));
+        }
         sp.quiet = None;
       }
     }
@@ -851,7 +860,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
         space,
         ack.ecn(),
         newly_acked_marked,
-        largest_newly_acked_at,
+        newest_acked_current_path,
       );
     }
 
@@ -986,7 +995,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     space: Space,
     ecn: Option<EcnCounts>,
     newly_acked_marked: u64,
-    largest_at: Option<(Time, bool)>,
+    newest_acked_current_path: Option<Time>,
   ) {
     let Some(counts) = ecn else {
       if newly_acked_marked > 0 {
@@ -1027,16 +1036,14 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     if newly_acked_marked > 0 {
       self.ecn_validated = true;
     }
-    if d_ce > 0 {
+    if d_ce > 0
+      && let Some(sent_at) = newest_acked_current_path
+    {
       #[cfg(feature = "simulation")]
       {
         self.marks |= MARK_RECOVERY_ECN_CE_CONGESTION;
       }
-      match largest_at {
-        Some((sent_at, true)) => self.congestion.on_congestion_event(sent_at, now),
-        Some((_, false)) => {}
-        None => self.congestion.on_congestion_event(now, now),
-      }
+      self.congestion.on_congestion_event(sent_at, now);
     }
   }
 

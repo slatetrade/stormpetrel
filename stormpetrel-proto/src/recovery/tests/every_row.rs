@@ -659,6 +659,83 @@ fn sec3_point4_all_six_ecn_failure_causes_and_ce_congestion_event() {
 }
 
 #[test]
+fn sec3_point4_ce_with_untracked_largest_cuts_window_once_per_rtt() {
+  let mut ecn_elicit = pkt(1200, true);
+  ecn_elicit.ecn = true;
+  let mut ecn_quiet = pkt(40, false);
+  ecn_quiet.ecn = true;
+
+  for alg in [CongestionAlgorithm::Cubic, CongestionAlgorithm::NewReno] {
+    let mut rec = new_rec(true, Limits::new().with_congestion(alg));
+    let w0 = rec.window();
+
+    // Send 5 (eliciting, ACK-only) pairs in one flight, then one trailing
+    // ACK-only packet so all five earlier ACK-only packets drop out of `quiet`.
+    for k in 0..5u64 {
+      let e = rec.sent(ms(10 + 2 * k), Space::Data, ecn_elicit);
+      let q = rec.sent(ms(11 + 2 * k), Space::Data, ecn_quiet);
+      assert_eq!(e, 2 * k);
+      assert_eq!(q, 2 * k + 1);
+    }
+    let _ = rec.sent(ms(25), Space::Data, ecn_quiet);
+
+    // Five ACKs within one RTT, each with an untracked ACK-only largest_acked
+    // and CE incremented by 1, must shrink the window only once.
+    let mut w_after_first = 0u64;
+    for k in 0..5u64 {
+      let b = encode_ack_buf(
+        &[(2 * k, 2 * k + 1)],
+        Some(EcnCounts::new(k + 1, 0, k + 1).unwrap()),
+      );
+      rec
+        .handle_ack(
+          ms(50 + k),
+          Space::Data,
+          &decode_ack_buf(&b),
+          Duration::ZERO,
+          true,
+          |_, _| {},
+        )
+        .unwrap();
+      assert!(rec.ecn_capable());
+      if k == 0 {
+        w_after_first = rec.window();
+        assert!(w_after_first < w0, "{alg:?} must shrink on first CE");
+      } else {
+        assert_eq!(
+          rec.window(),
+          w_after_first,
+          "{alg:?} must not re-cut window on ACK {k} within the same RTT"
+        );
+      }
+    }
+  }
+
+  // An ACK with CE that acknowledges only an untracked ACK-only packet (no
+  // current-path record) must not trigger a congestion event.
+  let mut rec = new_rec(
+    true,
+    Limits::new().with_congestion(CongestionAlgorithm::Cubic),
+  );
+  let w0 = rec.window();
+  let _ = rec.sent(ms(10), Space::Data, ecn_quiet); // pn 0 (evicted from quiet)
+  let _ = rec.sent(ms(15), Space::Data, ecn_quiet); // pn 1 (now quiet)
+  let b = encode_ack_buf(&[(0, 0)], Some(EcnCounts::new(0, 0, 1).unwrap()));
+  rec
+    .handle_ack(
+      ms(50),
+      Space::Data,
+      &decode_ack_buf(&b),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  assert!(rec.ecn_capable());
+  assert_eq!(rec.window(), w0);
+}
+
+#[test]
 fn sec3_point5_time_loss_uses_new_rtt_from_point3() {
   // Initial smoothed RTT is 333ms (loss_delay = 374.625ms).
   // Send pn 0 at t=0, pn 1 at t=20ms. ACK pn 1 at t=40ms -> NEW RTT = 20ms,

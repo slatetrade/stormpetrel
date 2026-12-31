@@ -28,7 +28,22 @@ pub(crate) mod hollow;
 pub(crate) mod plain;
 
 #[cfg(test)]
+mod planted;
+#[cfg(test)]
 mod testing;
+
+/// Whether this mistake is planted.
+#[cfg(test)]
+pub(crate) fn planted(which: u32) -> bool {
+  static PLANTED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+  let read = || std::env::var("PLANTED").ok()?.parse().ok();
+  *PLANTED.get_or_init(|| read().unwrap_or(0)) == which
+}
+
+#[cfg(not(test))]
+pub(crate) const fn planted(_: u32) -> bool {
+  false
+}
 
 pub use reset::ResetToken;
 pub use retry::{RETRY_KEY, RETRY_NONCE};

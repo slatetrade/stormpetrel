@@ -3,7 +3,10 @@
 
 use core::fmt;
 
-use crate::{cid::ConnectionId, keys::Crypto};
+use crate::{
+  cid::ConnectionId,
+  keys::{Crypto, planted},
+};
 
 /// The shortest datagram that can be a reset: 5 octets that say nothing, and the token
 /// (RFC 9000 §10.3).
@@ -81,7 +84,10 @@ pub(crate) fn write_reset<C: Crypto>(
   }
   let [draw, chance @ ..] = chance;
   let longest = MIN_LONGEST.saturating_add(usize::from(*draw).saturating_mul(LENGTHS) >> 8);
-  let len = answered.checked_sub(1)?.min(longest);
+  let longest = longest.saturating_sub(usize::from(planted(35)));
+  let len = answered
+    .checked_sub(usize::from(!planted(23)))?
+    .min(longest);
   if len < MIN_RESET_LEN {
     return None;
   }
@@ -99,7 +105,7 @@ pub(crate) fn write_reset<C: Crypto>(
 /// **Taken before the first packet of the datagram is opened,** for that destroys them. It does not
 /// matter what the datagram begins with (RFC 9000 §10.3). `None`: it is too short to be one.
 pub(crate) fn last_octets(datagram: &[u8]) -> Option<ResetToken> {
-  if datagram.len() < MIN_RESET_LEN {
+  if datagram.len() < MIN_RESET_LEN && !planted(24) {
     return None;
   }
   datagram.last_chunk::<16>().copied().map(ResetToken)

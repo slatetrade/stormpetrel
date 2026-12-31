@@ -3,7 +3,7 @@
 
 use crate::{
   cid::{ConnectionId, MAX_CID_LEN},
-  keys::{Crypto, TAG_LEN},
+  keys::{Crypto, TAG_LEN, planted},
   packet::{PacketError, RetryHeader, RetryPacket},
 };
 
@@ -84,7 +84,10 @@ pub(crate) fn check_retry<C: Crypto>(
   retry: &RetryPacket<'_>,
 ) -> Result<(), RetryFault> {
   // A server that has seen the packet chooses another ID (RFC 9000 §17.2.5.1).
-  if retry.scid() == *first_id
+  if planted(25) && retry.token().len() > MAX_RETRY_TOKEN_LEN {
+    return Err(RetryFault::TokenTooLong);
+  }
+  if (retry.scid() == *first_id && !planted(26))
     || tag_of(crypto, first_id, retry.without_tag()).as_ref() != Some(retry.integrity_tag())
   {
     return Err(RetryFault::Dropped);

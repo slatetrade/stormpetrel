@@ -4,7 +4,7 @@ use core::ops::Range;
 
 use crate::{
   error::TransportError,
-  keys::{HeaderKeys, KeyLimits, PacketKeys, Refused},
+  keys::{HeaderKeys, KeyLimits, PacketKeys, Refused, planted},
   packet::{WrittenHeader, extract_hp_sample},
   packet_number::{self, PacketNumberLen},
 };
@@ -24,8 +24,12 @@ const KEPT_FOR_CLOSE: u64 = 16;
 /// Returns which bits of the first octet the mask covers: four with a long header, five with a
 /// short one (RFC 9001 §5.4.1). The bit that tells the two apart is not among them.
 #[inline]
-const fn covered(first: u8) -> u8 {
-  if first & LONG_HEADER != 0 { 0x0f } else { 0x1f }
+fn covered(first: u8) -> u8 {
+  if first & LONG_HEADER != 0 && !planted(33) {
+    0x0f
+  } else {
+    0x1f
+  }
 }
 
 /// Returns which bits of the first octet are reserved (RFC 9000 §17.2 and §17.3.1).
@@ -179,6 +183,9 @@ pub(super) fn open_payload<P: PacketKeys>(
   header: Uncovered,
   packet: &mut [u8],
 ) -> Result<(usize, usize), Unopened> {
+  if planted(7) && header.is_reserved_set {
+    return Err(Unopened::Broken(TransportError::ProtocolViolation));
+  }
   let (associated, payload) = packet
     .split_at_mut_checked(header.payload)
     .ok_or(Unopened::TooShort)?;
@@ -250,6 +257,10 @@ impl<P: PacketKeys> InUse<P> {
     self.sealed
   }
 
+  pub(super) fn carry_on(&mut self, sealed: u64) {
+    self.sealed = sealed;
+  }
+
   #[inline]
   pub(super) const fn first(&self) -> Option<u64> {
     self.first
@@ -269,8 +280,12 @@ impl<P: PacketKeys> InUse<P> {
   /// Whether there is nothing left but what is kept for the end of the connection: at most
   /// [`KEPT_FOR_CLOSE`] packets, and at most a sixteenth of all.
   #[inline]
-  pub(super) const fn is_used_up(&self) -> bool {
-    let share = self.limits.sealed() >> 4;
+  pub(super) fn is_used_up(&self) -> bool {
+    let share = if planted(15) {
+      0
+    } else {
+      self.limits.sealed() >> 4
+    };
     let kept = if share < KEPT_FOR_CLOSE {
       share
     } else {
@@ -298,7 +313,7 @@ impl<P: PacketKeys> InUse<P> {
     if is_spent {
       return Err(TransportError::AeadLimitReached);
     }
-    if self.last.is_some_and(|last| number <= last) {
+    if self.last.is_some_and(|last| number <= last) && !planted(16) {
       return Err(TransportError::InternalError);
     }
     seal_packet(&self.keys, headers, number, written, packet)

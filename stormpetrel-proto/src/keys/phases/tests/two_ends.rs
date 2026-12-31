@@ -55,6 +55,9 @@ struct Side {
   pto: Duration,
   limit: u64,
   first_change: u64,
+  /// It is not one of ours, and makes its first change as soon as the handshake is confirmed,
+  /// without an acknowledgement (RFC 9001 §6.1).
+  is_hasty: bool,
   /// How long the engine takes to bring a key, and when it does.
   delay: Duration,
   brings_at: Option<Time>,
@@ -120,6 +123,7 @@ fn run(seed: u64, steps: u64, seen: &mut Seen) {
       pto: millis(rng.pick(&[20, 60, 180])),
       limit,
       first_change,
+      is_hasty: rng.per_mille(300),
       delay: millis(rng.pick(&[0, 0, 5, 40, 300])),
       brings_at: None,
       come: BTreeSet::new(),
@@ -270,6 +274,10 @@ fn send(side: &mut Side, now: Time, is_wish: bool, seen: &mut Seen) -> Option<(S
   side.end.number += 1;
   model.sealed += 1;
   model.first = model.first.or(Some(number));
+  if side.is_hasty && model.generation == 0 && model.free_from.is_none() {
+    side.end.keys.free_from = Some(now);
+    model.free_from = Some(now);
+  }
   Some((
     Sealed {
       number,

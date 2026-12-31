@@ -5,7 +5,7 @@ use core::{mem, time::Duration};
 use crate::{
   error::TransportError,
   keys::{
-    HeaderKeys, KeyLimits, PacketKeys,
+    HeaderKeys, KeyLimits, PacketKeys, planted,
     protect::{InUse, KEY_PHASE, LONG_HEADER, Opened, Purpose, Unopened, open_payload, uncover},
   },
   packet::WrittenHeader,
@@ -164,7 +164,7 @@ impl<P: PacketKeys, H: HeaderKeys> DataKeys<P, H> {
       return (self.now.keys(), Some(Generation::Now));
     }
     if let Some((old, _)) = &self.old
-      && self.opened.is_none_or(|opened| number < opened.highest)
+      && (planted(1) || self.opened.is_none_or(|opened| number < opened.highest))
     {
       return (old, Some(Generation::Old));
     }
@@ -183,10 +183,24 @@ impl<P: PacketKeys, H: HeaderKeys> DataKeys<P, H> {
     largest: Option<u64>,
     packet: &mut [u8],
   ) -> Result<Opened, Unopened> {
-    self.handle_deadline(now);
+    if !planted(12) {
+      self.handle_deadline(now);
+    }
     let header = uncover(&self.headers, at, largest, packet).ok_or(Unopened::TooShort)?;
     let (keys, generation) = self.choose(header.phase, header.number);
     let payload = open_payload(keys, header, packet);
+    if planted(2)
+      && payload.is_err()
+      && let Some(generation) = generation
+    {
+      let until = now.saturating_add(pto.saturating_mul(REST));
+      let _ = self.has_opened(generation, header.number, until);
+    }
+    let generation = if planted(10) {
+      generation.or(Some(Generation::Now))
+    } else {
+      generation
+    };
     let Some(generation) = generation else {
       #[cfg(feature = "simulation")]
       {
@@ -221,16 +235,17 @@ impl<P: PacketKeys, H: HeaderKeys> DataKeys<P, H> {
     until: Time,
   ) -> Result<(), TransportError> {
     let is_in_order = match generation {
+      Generation::Old | Generation::Now if planted(8) || planted(9) => true,
       Generation::Old => self.opened.is_none_or(|opened| number <= opened.lowest),
       Generation::Now => self.opened_before.is_none_or(|before| number >= before),
       Generation::Next => {
         self
           .opened
-          .is_none_or(|opened| number >= opened.highest)
+          .is_none_or(|opened| number >= opened.highest || planted(8) || planted(9))
           // The peer has changed a second time and has not heard one word from us in between, so
           // nobody has confirmed its first change (RFC 9001 §6.2). For the change out of
           // generation 0 it needs no word of ours, only the handshake (RFC 9001 §6.1).
-          && (self.generation == 0 || self.now.first().is_some())
+          && ((self.generation == 0 && !planted(4)) || self.now.first().is_some() || planted(31))
       }
     };
     if !is_in_order {
@@ -245,10 +260,11 @@ impl<P: PacketKeys, H: HeaderKeys> DataKeys<P, H> {
         }
       }
       Generation::Now => match &mut self.opened {
-        Some(opened) => {
+        Some(opened) if !planted(9) => {
           opened.lowest = opened.lowest.min(number);
           opened.highest = opened.highest.max(number);
         }
+        Some(_) => {}
         None => {
           self.opened = Some(Span {
             lowest: number,
@@ -284,13 +300,20 @@ impl<P: PacketKeys, H: HeaderKeys> DataKeys<P, H> {
   fn change(&mut self, next: P, until: Option<Time>) {
     let last = self.now.last();
     let before = mem::replace(&mut self.now, InUse::new(next, last));
-    self.old = Some((before.into_keys(), until));
+    if planted(6) {
+      self.now.carry_on(before.sealed());
+    }
+    self.old = if planted(5) {
+      None
+    } else {
+      Some((before.into_keys(), until))
+    };
     self.generation = self.generation.wrapping_add(1);
     self.opened_before = self
       .opened_before
       .max(self.opened.take().map(|opened| opened.highest));
     self.free_from = None;
-    self.is_wanted = false;
+    self.is_wanted = self.is_wanted && planted(30);
     self.is_next_owed = true;
   }
 
@@ -304,7 +327,8 @@ impl<P: PacketKeys, H: HeaderKeys> DataKeys<P, H> {
         .free_from
         // The rest is there so that no packet is lost. To lose one is better than to end the
         // connection, so keys that are used up do not wait for it.
-        .is_some_and(|from| now >= from || self.now.is_used_up())
+        .is_some_and(|from| now >= from || (self.now.is_used_up() && !planted(14)))
+      || (is_wanted && planted(3))
   }
 
   /// Seals a packet whose header stands there as `written` says. Changes the keys before that if it
@@ -319,7 +343,7 @@ impl<P: PacketKeys, H: HeaderKeys> DataKeys<P, H> {
     packet: &mut [u8],
   ) -> Result<(), TransportError> {
     // Not before the handshake is confirmed (RFC 9001 §6.1).
-    if is_confirmed
+    if (is_confirmed || planted(28))
       && self.is_change_due(now)
       && let Some(next) = self.next.take()
     {
@@ -335,7 +359,9 @@ impl<P: PacketKeys, H: HeaderKeys> DataKeys<P, H> {
       .first_mut()
       .filter(|first| **first & LONG_HEADER == 0)
       .ok_or(TransportError::InternalError)?;
-    *first = (*first & !KEY_PHASE) | phase;
+    if !planted(27) {
+      *first = (*first & !KEY_PHASE) | phase;
+    }
     let sealed = self
       .now
       .seal(&self.headers, purpose, number, written, packet);
@@ -368,12 +394,12 @@ impl<P: PacketKeys, H: HeaderKeys> DataKeys<P, H> {
     }
     // Whoever has opened a packet with the new keys has them, and seals with them from then on
     // (RFC 9001 §6.2).
-    if generation != self.generation {
+    if generation != self.generation && !planted(29) {
       return Err(TransportError::KeyUpdateError);
     }
     if self.free_from.is_none() {
       // Behind the first keys there are none that the peer would have to throw away.
-      let rest = if self.generation == 0 {
+      let rest = if self.generation == 0 || planted(13) {
         Duration::ZERO
       } else {
         pto.saturating_mul(REST)

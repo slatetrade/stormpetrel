@@ -11,13 +11,16 @@
 //!   infallible traversal of `AckFrame::ranges()` for 1, 8, and 64 ranges.
 //! - `quic_recovery_ack_1000`: `n` packets placed in flight (500 at `lo`, 1,000
 //!   at `hi`) and one `ACK` acknowledging every second packet.
+//! - `quic_recovery_full_ring_1000`: packet ring held at its `8_192` bound while
+//!   `n` rounds (500 at `lo`, 1,000 at `hi`) each acknowledge two packets, send
+//!   two replacements, and query `room` against the full ring.
 //! - `quic_received_in_order`: `n` pairs of in-order eliciting packets received,
 //!   each followed by encoding an `ACK` for two and pruning the range.
 
 use std::hint::black_box;
 
 use stormpetrel_proto::{
-  __bench::{BenchReceived, BenchRecovery},
+  __bench::{BenchFullRing, BenchReceived, BenchRecovery},
   AckRange, ConnectionId, EncodedPacketNumber, Frame, PacketNumberLen, ShortHeader, StreamFrame,
   frame::{decode_frame, encode_ack},
   packet::decode_packet,
@@ -153,6 +156,15 @@ pub(super) fn recovery_ack_1000(n: usize, region: &mut Region<'_>) {
 
   region(&mut || {
     black_box(bench.run_ack_every_second(black_box(&ack)));
+  });
+}
+
+pub(super) fn recovery_full_ring_1000(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchFullRing::new().expect("reserve full-ring recovery");
+  assert_eq!(bench.run_ack_two_send_two(1), 1);
+
+  region(&mut || {
+    black_box(bench.run_ack_two_send_two(black_box(n)));
   });
 }
 

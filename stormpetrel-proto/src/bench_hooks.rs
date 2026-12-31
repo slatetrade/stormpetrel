@@ -5,10 +5,10 @@ use core::time::Duration;
 use std::alloc::Global;
 
 use crate::{
-  frame::AckFrame,
+  frame::{AckFrame, AckRange, Frame, decode_frame, encode_ack},
   limits::Limits,
   received::{EcnCodepoint, Received, Space},
-  recovery::{Recovery, Sent},
+  recovery::{Recovery, Room, Sent},
   time::Time,
 };
 
@@ -61,6 +61,103 @@ impl BenchRecovery {
       },
     );
     settled.wrapping_add(self.rec.in_flight())
+  }
+}
+
+/// Pre-reserved full-ring recovery benchmark harness with zero allocations
+/// per run.
+pub struct BenchFullRing {
+  rec: Recovery<u32, Global>,
+  next_ack_pn: u64,
+  now_ns: u64,
+}
+
+impl BenchFullRing {
+  /// Pre-allocates rings at the default bound (`8_192` packets in flight),
+  /// advances `head` past zero, and fills the packet ring to its bound.
+  pub fn new() -> Option<Self> {
+    let limits = Limits::new();
+    let cap = limits.max_packets_in_flight();
+    let mut rec = Recovery::with_reserved(true, limits, Global).ok()?;
+    let info = Sent {
+      size: 1_200,
+      eliciting: true,
+      padded: false,
+      ecn: false,
+      path_probe: false,
+    };
+    // Advance packet numbers and ring head to 64 so every ACK stays in the
+    // 2-byte varint range during Callgrind runs and the ring starts wrapped.
+    for i in 0..64u64 {
+      let _ = rec.sent(
+        Time::from_nanos(i.saturating_mul(50_000)),
+        Space::Data,
+        info,
+      );
+    }
+    let mut ack_buf = [0u8; 24];
+    let range = AckRange::new(0, 63).ok()?;
+    let ack_len = encode_ack(0, &[range], None, &mut ack_buf).ok()?;
+    let ack_slice = ack_buf.get(..ack_len)?;
+    let (_, Frame::Ack(ack)) = decode_frame(ack_slice).ok()? else {
+      return None;
+    };
+    let _ = rec.handle_ack(
+      Time::from_nanos(64u64.saturating_mul(50_000).saturating_add(100_000_000)),
+      Space::Data,
+      &ack,
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    );
+    let mut now_ns = 200_000_000u64;
+    for _ in 0..cap {
+      let _ = rec.sent(Time::from_nanos(now_ns), Space::Data, info);
+      now_ns = now_ns.saturating_add(50_000);
+    }
+    Some(Self {
+      rec,
+      next_ack_pn: 64,
+      now_ns,
+    })
+  }
+
+  /// Runs `rounds` steps at the full-ring bound: each step acknowledges two
+  /// oldest packets, sends two replacements back to the bound, and queries
+  /// `room` while the ring is full.
+  pub fn run_ack_two_send_two(&mut self, rounds: usize) -> u64 {
+    let info = Sent {
+      size: 1_200,
+      eliciting: true,
+      padded: false,
+      ecn: false,
+      path_probe: false,
+    };
+    let mut ack_buf = [0u8; 24];
+    let mut full_hits = 0u64;
+    for _ in 0..rounds {
+      let lo = self.next_ack_pn;
+      let hi = lo.saturating_add(1);
+      self.next_ack_pn = lo.saturating_add(2);
+      let now = Time::from_nanos(self.now_ns);
+      let now_second = now.saturating_add(Duration::from_micros(50));
+      self.now_ns = self.now_ns.saturating_add(100_000);
+      if let Ok(range) = AckRange::new(lo, hi)
+        && let Ok(ack_len) = encode_ack(0, &[range], None, &mut ack_buf)
+        && let Some(ack_slice) = ack_buf.get(..ack_len)
+        && let Ok((_, Frame::Ack(ack))) = decode_frame(ack_slice)
+      {
+        let _ = self
+          .rec
+          .handle_ack(now, Space::Data, &ack, Duration::ZERO, true, |_, _| {});
+      }
+      let _ = self.rec.sent(now, Space::Data, info);
+      let _ = self.rec.sent(now_second, Space::Data, info);
+      if matches!(self.rec.room(now_second, Space::Data, true), Room::Full) {
+        full_hits = full_hits.saturating_add(1);
+      }
+    }
+    full_hits
   }
 }
 

@@ -30,6 +30,30 @@ fn a_ring_stops_at_its_bound() {
   assert_eq!(none.pop_front(), None);
 }
 
+#[test]
+fn a_full_wrapped_ring_does_not_rotate_when_asked() {
+  let mut ring = Ring::new_in(8, Global);
+  assert!(ring.take_all().is_ok());
+  for item in 0..8u32 {
+    assert!(ring.push_back(item));
+  }
+  for expected in 0..3u32 {
+    assert_eq!(ring.pop_front(), Some(expected));
+  }
+  assert_eq!(ring.head, 3);
+  for item in 8..11u32 {
+    assert!(ring.push_back(item));
+  }
+  assert_eq!(ring.len(), 8);
+  assert_eq!(ring.head, 3);
+
+  assert!(!ring.has_places(1));
+  assert_eq!(ring.head, 3, "full ring must not rotate when refused");
+  for i in 0..8u32 {
+    assert_eq!(ring.get(i as usize), Some(&(i + 3)));
+  }
+}
+
 #[derive(Debug, Clone)]
 enum Step {
   Push,

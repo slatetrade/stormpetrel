@@ -64,6 +64,12 @@ impl<T: Copy + Default, A: Allocator> Ring<T, A> {
 
   #[cold]
   fn make_places(&mut self, more: usize) -> bool {
+    let Some(need) = self.len.checked_add(more) else {
+      return false;
+    };
+    if need > self.items.most() {
+      return false;
+    }
     // A block grows at its end, and there no item may follow on the last one.
     let items = self.items.as_mut();
     if self.head < items.len() {
@@ -71,10 +77,7 @@ impl<T: Copy + Default, A: Allocator> Ring<T, A> {
       self.head = 0;
     }
     let ample = items.len().saturating_mul(2).max(FIRST);
-    self
-      .items
-      .grow(self.len.saturating_add(more), ample)
-      .is_ok()
+    self.items.grow(need, ample).is_ok()
   }
 
   /// Where the item `at` places behind the first one lies.

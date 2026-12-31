@@ -6,7 +6,7 @@
 //! | Family | Rows | What one region does |
 //! |---|---|---|
 //! | wire | `quic_short_header`, `quic_stream_frame`, `quic_ack_1`, `quic_ack_8`, `quic_ack_64` | short header decode, STREAM frame decode, and ACK decode + range walk |
-//! | recovery | `quic_recovery_ack_1000`, `quic_received_in_order` | 1,000-packet ACK/loss sweep and in-order ACK generation |
+//! | recovery | `quic_recovery_ack_1000`, `quic_recovery_full_ring_1000`, `quic_received_in_order` | 1,000-packet ACK/loss sweep, full-ring churn at bound, and in-order ACK generation |
 
 #![allow(dead_code)]
 
@@ -88,6 +88,13 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 500,
     hi: 1_000,
     run: quic::recovery_ack_1000,
+  },
+  Workload {
+    name: "quic_recovery_full_ring_1000",
+    family: Family::Recovery,
+    lo: 500,
+    hi: 1_000,
+    run: quic::recovery_full_ring_1000,
   },
   Workload {
     name: "quic_received_in_order",

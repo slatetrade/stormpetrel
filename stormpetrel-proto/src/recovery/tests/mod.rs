@@ -114,8 +114,8 @@ impl Rng {
 #[test]
 fn simulation_check_detects_corrupted_recovery_state() {
   let limits = crate::limits::Limits::new()
-    .with_max_packets_in_flight(8)
-    .with_max_items(16);
+    .with_max_packets_in_flight(32)
+    .with_max_items(64);
   let mut rec = super::Recovery::<u32>::new(true, limits);
   rec.check().unwrap();
 

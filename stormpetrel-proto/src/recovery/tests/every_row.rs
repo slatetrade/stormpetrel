@@ -37,8 +37,8 @@ fn base_view(client: bool, confirmed: bool) -> View {
 #[test]
 fn sec2_quiet_ack_only_packets_take_no_ring_slots() {
   let limits = Limits::new()
-    .with_max_packets_in_flight(8)
-    .with_max_items(32);
+    .with_max_packets_in_flight(32)
+    .with_max_items(64);
   let mut rec = new_rec(true, limits);
   for i in 0..50u64 {
     let n = rec.sent(ms(i), Space::Data, pkt(40, false));
@@ -67,15 +67,16 @@ fn sec2_lazy_new_grows_via_room_item_and_probe() {
 
 #[test]
 fn sec2_item_refuses_when_ring_or_packet_cap_reached() {
-  // Small item cap: refusing before writing a frame leaves state intact.
+  // Minimum item cap (`data_item_cap == 128`): refusing before writing a frame
+  // leaves state intact.
   let limits = Limits::new()
-    .with_max_packets_in_flight(4)
-    .with_max_items(2); // data_item_cap == 4
+    .with_max_packets_in_flight(32)
+    .with_max_items(64);
   let mut rec = new_rec(true, limits);
-  for i in 0..4u32 {
+  for i in 0..128u32 {
     assert!(rec.item(Space::Data, i));
   }
-  assert!(!rec.item(Space::Data, 99));
+  assert!(!rec.item(Space::Data, 999));
   let _ = rec.sent(ms(10), Space::Data, pkt(1200, true));
 
   // Per-packet 255-item cap.
@@ -93,38 +94,38 @@ fn sec2_item_refuses_when_ring_or_packet_cap_reached() {
 #[test]
 fn sec2_probe_evicts_full_ring_without_cutting_window_and_steals_items() {
   let limits = Limits::new()
-    .with_max_packets_in_flight(3)
-    .with_max_items(16);
+    .with_max_packets_in_flight(32)
+    .with_max_items(64);
   let mut rec = new_rec(true, limits);
   let w0 = rec.window();
-  for i in 0..3u32 {
+  for i in 0..32u32 {
     assert!(rec.item(Space::Data, i + 10));
     let _ = rec.sent(ms(u64::from(i) * 10), Space::Data, pkt(1200, true));
   }
-  assert_eq!(rec.ring_packets_len(Space::Data), 3);
+  assert_eq!(rec.ring_packets_len(Space::Data), 32);
 
   // Full ring + waits=true: evicts oldest (pkt 0, item 10) without touching window.
   let mut log = Vec::new();
   rec.probe(Space::Data, true, collect_fates(&mut log));
   assert_eq!(log, [(10, Fate::Lost)]);
   assert_eq!(rec.window(), w0);
-  assert_eq!(rec.ring_packets_len(Space::Data), 2);
-  assert_eq!(rec.in_flight(), 2400);
+  assert_eq!(rec.ring_packets_len(Space::Data), 31);
+  assert_eq!(rec.in_flight(), 31 * 1200);
 
   // Room exists + waits=false: steals oldest remaining packet's items (pkt 1, item 11),
   // keeping pkt 1's record in flight.
   log.clear();
   rec.probe(Space::Data, false, collect_fates(&mut log));
   assert_eq!(log, [(11, Fate::Lost)]);
-  assert_eq!(rec.ring_packets_len(Space::Data), 2);
-  assert_eq!(rec.in_flight(), 2400);
+  assert_eq!(rec.ring_packets_len(Space::Data), 31);
+  assert_eq!(rec.in_flight(), 31 * 1200);
 
   // Later acknowledging pkt 1 does NOT double-settle item 11.
   log.clear();
   let buf = encode_ack_buf(&[(1, 1)], None);
   rec
     .handle_ack(
-      ms(50),
+      ms(500),
       Space::Data,
       &decode_ack_buf(&buf),
       Duration::ZERO,
@@ -133,7 +134,7 @@ fn sec2_probe_evicts_full_ring_without_cutting_window_and_steals_items() {
     )
     .unwrap();
   assert!(log.is_empty());
-  assert_eq!(rec.in_flight(), 1200);
+  assert_eq!(rec.in_flight(), 30 * 1200);
 }
 
 #[test]
@@ -1096,17 +1097,18 @@ fn sec3_point6_idle_and_full_suppress_window_growth() {
 
   // Room::Full also counts as idle.
   let limits = Limits::new()
-    .with_max_packets_in_flight(2)
+    .with_max_packets_in_flight(32)
     .with_max_items(64);
   let mut rec = new_rec(true, limits);
   let w0 = rec.window();
-  let _ = rec.sent(ms(0), Space::Data, pkt(1200, true)); // pn 0
-  let _ = rec.sent(ms(1), Space::Data, pkt(1200, true)); // pn 1 (ring full)
-  assert_eq!(rec.room(ms(2), Space::Data, true), Room::Full);
-  let b = encode_ack_buf(&[(0, 1)], None);
+  for i in 0..32u64 {
+    let _ = rec.sent(ms(i), Space::Data, pkt(1200, true));
+  }
+  assert_eq!(rec.room(ms(32), Space::Data, true), Room::Full);
+  let b = encode_ack_buf(&[(0, 31)], None);
   rec
     .handle_ack(
-      ms(20),
+      ms(60),
       Space::Data,
       &decode_ack_buf(&b),
       Duration::ZERO,
@@ -1115,6 +1117,20 @@ fn sec3_point6_idle_and_full_suppress_window_growth() {
     )
     .unwrap();
   assert_eq!(rec.window(), w0);
+}
+
+#[test]
+fn sec5_minimum_limits_never_trap_room_at_full() {
+  let limits = Limits::new()
+    .with_max_packets_in_flight(0)
+    .with_max_items(15);
+  assert_eq!(limits.max_packets_in_flight(), 32);
+  assert_eq!(limits.max_items(), 64);
+  let mut rec = new_rec(true, limits);
+  assert!(matches!(
+    rec.room(ms(0), Space::Data, true),
+    Room::Octets(_)
+  ));
 }
 
 #[test]

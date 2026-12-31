@@ -775,8 +775,8 @@ fn recovery_and_received_are_panic_free() {
   );
 
   let limits = Limits::new()
-    .with_max_packets_in_flight(16)
-    .with_max_items(32);
+    .with_max_packets_in_flight(32)
+    .with_max_items(64);
   let mut rec = NoPanicRecovery::new(true, limits).expect("reserve");
   assert!(rec.push_item(2, 1));
   assert!(

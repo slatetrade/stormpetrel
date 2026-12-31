@@ -7,9 +7,15 @@ use crate::block::Reserved;
 /// Default cap on Application Data packets tracked in flight (`8_192`).
 pub const DEFAULT_MAX_PACKETS_IN_FLIGHT: usize = 8_192;
 
+/// Minimum cap on Application Data packets tracked in flight (`32`).
+pub const MIN_MAX_PACKETS_IN_FLIGHT: usize = 32;
+
 /// Default cap on live data items (`16_384` for octets, plus as many again for
 /// control items).
 pub const DEFAULT_MAX_ITEMS: usize = 16_384;
+
+/// Minimum cap on live data items (`64`).
+pub const MIN_MAX_ITEMS: usize = 64;
 
 /// Fixed upper bound on packets tracked in flight in Initial or Handshake.
 #[cfg(any(feature = "alloc", feature = "std"))]
@@ -65,19 +71,33 @@ impl Limits {
   }
 
   /// Sets the maximum number of Application Data packets tracked in flight.
+  ///
+  /// Values smaller than [`MIN_MAX_PACKETS_IN_FLIGHT`] (`32`) are raised to
+  /// `32` so the packet ring never blocks transmission permanently.
   #[must_use]
   #[inline]
   pub const fn with_max_packets_in_flight(mut self, max: usize) -> Self {
-    self.max_packets_in_flight = max;
+    self.max_packets_in_flight = if max < MIN_MAX_PACKETS_IN_FLIGHT {
+      MIN_MAX_PACKETS_IN_FLIGHT
+    } else {
+      max
+    };
     self
   }
 
   /// Sets the maximum number of live data items (`items` rings in Application
   /// Data reserve twice this count so control items never compete with data).
+  ///
+  /// Values smaller than [`MIN_MAX_ITEMS`] (`64`) are raised to `64` so the
+  /// item ring always meets the minimum room required to send.
   #[must_use]
   #[inline]
   pub const fn with_max_items(mut self, max: usize) -> Self {
-    self.max_items = max;
+    self.max_items = if max < MIN_MAX_ITEMS {
+      MIN_MAX_ITEMS
+    } else {
+      max
+    };
     self
   }
 
@@ -89,13 +109,14 @@ impl Limits {
     self
   }
 
-  /// Returns the cap on Application Data packets tracked in flight.
+  /// Returns the effective cap on Application Data packets tracked in flight
+  /// (at least [`MIN_MAX_PACKETS_IN_FLIGHT`]).
   #[inline]
   pub const fn max_packets_in_flight(&self) -> usize {
     self.max_packets_in_flight
   }
 
-  /// Returns the cap on live data items.
+  /// Returns the effective cap on live data items (at least [`MIN_MAX_ITEMS`]).
   #[inline]
   pub const fn max_items(&self) -> usize {
     self.max_items

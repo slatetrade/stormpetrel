@@ -57,7 +57,10 @@ pub use time::Time;
 
 /// Resource limits and congestion-control selection.
 pub mod limits;
-pub use limits::{CongestionAlgorithm, DEFAULT_MAX_ITEMS, DEFAULT_MAX_PACKETS_IN_FLIGHT, Limits};
+pub use limits::{
+  CongestionAlgorithm, DEFAULT_MAX_ITEMS, DEFAULT_MAX_PACKETS_IN_FLIGHT, Limits, MIN_MAX_ITEMS,
+  MIN_MAX_PACKETS_IN_FLIGHT,
+};
 
 #[allow(dead_code)]
 pub(crate) mod received;

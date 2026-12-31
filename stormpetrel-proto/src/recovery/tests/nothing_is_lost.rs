@@ -121,8 +121,8 @@ fn space_of(i: u8) -> Space {
 fn verify_sequence(client: bool, alg: CongestionAlgorithm, reserved: bool, ops: Vec<Op>) {
   let limits = Limits::new()
     .with_congestion(alg)
-    .with_max_packets_in_flight(16)
-    .with_max_items(32);
+    .with_max_packets_in_flight(32)
+    .with_max_items(64);
 
   // Verify item and packet bounds against `Limits::max_memory`.
   assert!(limits.recovery_memory::<u32>().octets() <= limits.max_memory().octets());
@@ -354,8 +354,8 @@ fn with_reserved_refuses_impossible_limits_without_panicking() {
 #[test]
 fn in_flight_matches_exact_sum_of_unsettled_current_path_records() {
   let limits = Limits::new()
-    .with_max_packets_in_flight(12)
-    .with_max_items(32);
+    .with_max_packets_in_flight(32)
+    .with_max_items(64);
   let mut rec = Recovery::<u32>::with_reserved(true, limits, std::alloc::Global).unwrap();
 
   // Every in-flight packet carries a unique marker item so we know the exact

@@ -18,17 +18,35 @@ fn defaults_and_builders() {
   assert_eq!(custom.max_packets_in_flight(), 128);
   assert_eq!(custom.max_items(), 512);
   assert_eq!(custom.congestion(), CongestionAlgorithm::NewReno);
+  let floor = Limits::new()
+    .with_max_packets_in_flight(0)
+    .with_max_items(15);
+  assert_eq!(floor.max_packets_in_flight(), MIN_MAX_PACKETS_IN_FLIGHT);
+  assert_eq!(floor.max_items(), MIN_MAX_ITEMS);
+  assert_eq!(
+    Limits::new()
+      .with_max_packets_in_flight(31)
+      .max_packets_in_flight(),
+    32
+  );
+  assert_eq!(
+    Limits::new()
+      .with_max_packets_in_flight(33)
+      .max_packets_in_flight(),
+    33
+  );
+  assert_eq!(Limits::new().with_max_items(63).max_items(), 64);
+  assert_eq!(Limits::new().with_max_items(65).max_items(), 65);
+
   #[cfg(any(feature = "alloc", feature = "std"))]
   {
     assert_eq!(custom.handshake_packet_cap(), 64);
     assert_eq!(custom.handshake_item_cap(), 256);
     assert_eq!(custom.data_item_cap(), 1024);
 
-    let tiny = Limits::new()
-      .with_max_packets_in_flight(12)
-      .with_max_items(20);
-    assert_eq!(tiny.handshake_packet_cap(), 12);
-    assert_eq!(tiny.handshake_item_cap(), 40);
+    assert_eq!(floor.handshake_packet_cap(), 32);
+    assert_eq!(floor.handshake_item_cap(), 128);
+    assert_eq!(floor.data_item_cap(), 128);
   }
 }
 

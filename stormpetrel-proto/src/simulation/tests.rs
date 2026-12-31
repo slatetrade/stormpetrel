@@ -158,8 +158,8 @@ fn recovery_all_marks_are_reachable_and_named() {
   // Recovery marks (3..17).
   let limits = Limits::new()
     .with_congestion(CongestionAlgorithm::Cubic)
-    .with_max_packets_in_flight(16)
-    .with_max_items(32);
+    .with_max_packets_in_flight(32)
+    .with_max_items(64);
   let mut rec = Recovery::<u32>::with_reserved(true, limits, std::alloc::Global).unwrap();
   let info = Sent {
     size: 1_200,
@@ -311,8 +311,8 @@ fn recovery_all_marks_are_reachable_and_named() {
   // Persistent congestion + ECN failure + PTO fired + probe steal + probe eviction.
   let small_limits = Limits::new()
     .with_congestion(CongestionAlgorithm::Cubic)
-    .with_max_packets_in_flight(4)
-    .with_max_items(8);
+    .with_max_packets_in_flight(32)
+    .with_max_items(64);
   let mut rec2 = Recovery::<u32>::with_reserved(true, small_limits, std::alloc::Global).unwrap();
   // Establish RTT first.
   let p0 = rec2.sent(Time::from_nanos(10 * MS), Space::Data, info);
@@ -351,8 +351,8 @@ fn recovery_all_marks_are_reachable_and_named() {
     )
     .unwrap();
 
-  // Fill packet ring completely (cap = 4), then call probe(waits = false) to evict oldest AND steal items!
-  for k in 0..4u32 {
+  // Fill packet ring completely (cap = 32), then call probe(waits = false) to evict oldest AND steal items!
+  for k in 0..32u32 {
     assert!(rec2.item(Space::Data, k + 1));
     let _ = rec2.sent(
       Time::from_nanos((11_000 + u64::from(k)) * MS),
@@ -360,6 +360,7 @@ fn recovery_all_marks_are_reachable_and_named() {
       info,
     );
   }
+  assert_eq!(rec2.ring_packets_len(Space::Data), 32);
   rec2.probe(Space::Data, false, |_, _| {});
 
   // Fire PTO.

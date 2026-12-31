@@ -22,7 +22,7 @@ use core::{
 
 use crate::{
   cid::{ConnectionId, MAX_CID_LEN},
-  keys::{Crypto, Refused, TAG_LEN, planted},
+  keys::{Crypto, Refused, TAG_LEN},
 };
 
 const SALT_LEN: usize = 16;
@@ -146,9 +146,8 @@ impl TokenAges {
 /// Returns an address in 16 octets. On a socket for both families the same client is
 /// `::ffff:192.0.2.1` at one time and `192.0.2.1` at another, and has the same octets here.
 #[inline]
-fn ip_octets(ip: IpAddr) -> [u8; 16] {
+const fn ip_octets(ip: IpAddr) -> [u8; 16] {
   match ip {
-    IpAddr::V4(ip) if planted(21) => ip.to_ipv6_compatible().octets(),
     IpAddr::V4(ip) => ip.to_ipv6_mapped().octets(),
     IpAddr::V6(ip) => ip.octets(),
   }
@@ -258,11 +257,7 @@ pub fn read_token<C: Crypto>(
   let mut room = [0u8; MAX_SEALED_LEN];
   let octets = room.get_mut(..sealed.len())?;
   octets.copy_from_slice(sealed);
-  let len = match crypto.open_token(salt, octets) {
-    Ok(len) => len,
-    Err(Refused) if planted(18) => return Some(Err(InvalidToken)),
-    Err(Refused) => return None,
-  };
+  let len = crypto.open_token(salt, octets).ok()?;
 
   // From here on it is ours. What we cannot read all the same was written by another version of us.
   let mut reader = Reader(octets.get(..len)?);
@@ -270,8 +265,7 @@ pub fn read_token<C: Crypto>(
   let made = u64::from_be_bytes(reader.array()?);
   let is_from_here = reader.array::<16>()? == ip_octets(from.ip());
   let is_of_age = |age: Duration| {
-    date.saturating_sub(made) <= age.as_secs()
-      && (made.saturating_sub(date) <= MAX_AHEAD || planted(22))
+    date.saturating_sub(made) <= age.as_secs() && made.saturating_sub(date) <= MAX_AHEAD
   };
   match kind {
     RETRY => {
@@ -281,10 +275,7 @@ pub fn read_token<C: Crypto>(
       if !reader.0.is_empty() {
         return None;
       }
-      let holds = is_from_here
-        && is_of_age(ages.retry)
-        && (port == from.port() || planted(19))
-        && (given == *id || planted(20));
+      let holds = is_from_here && is_of_age(ages.retry) && port == from.port() && given == *id;
       Some(if holds {
         Ok(Token::Retry { first_id })
       } else {
@@ -294,7 +285,6 @@ pub fn read_token<C: Crypto>(
     ADDRESS if reader.0.is_empty() && is_from_here && is_of_age(ages.address) => {
       Some(Ok(Token::Address { salt: *salt }))
     }
-    ADDRESS if planted(34) => Some(Err(InvalidToken)),
     _ => None,
   }
 }

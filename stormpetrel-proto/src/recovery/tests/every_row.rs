@@ -233,6 +233,29 @@ fn sec2_new_path_isolates_old_packets_from_window_and_rtt() {
   assert_eq!(rec.window(), w_new);
 }
 
+#[test]
+fn sec2_new_path_resets_pto_count_and_backoff() {
+  let mut rec = new_rec(true, Limits::new());
+  rec.set_peer_max_ack_delay(Duration::from_millis(25));
+  let _ = rec.sent(ms(10), Space::Data, pkt(1200, true));
+
+  let mut view = base_view(true, true);
+  view.keys = [false, false, true];
+  for expected in 1..=5u8 {
+    let due = rec.deadline(&view).expect("pto deadline");
+    let owed = rec.handle_deadline(due, &view, |_, _| {});
+    assert_eq!(owed.get(Space::Data), 2);
+    assert_eq!(rec.pto_count(), expected);
+  }
+
+  rec.new_path();
+  assert_eq!(rec.pto_count(), 0);
+
+  let _ = rec.sent(ms(50_000), Space::Data, pkt(1200, true));
+  // 1x initial PTO (333 + 666 + 25 = 1,024 ms), not 32x from the old path.
+  assert_eq!(rec.deadline(&view), Some(ms(51_024)));
+}
+
 // ---- Section 3: ACK handling (points 1–7) ----
 
 #[test]

@@ -386,6 +386,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.min_rtt = Duration::MAX;
     self.smoothed_rtt = INITIAL_RTT;
     self.rtt_var = INITIAL_RTT_VAR;
+    self.pto_count = 0;
     self.ecn_capable = true;
     self.ecn_validated = false;
     self.ecn_pto_count = 0;
@@ -1340,7 +1341,6 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       let _ = sp.clear_with_fate(Fate::Lost, &mut settle);
       sp.largest_acked = None;
     }
-    self.pto_count = 0;
     self.handshake_acked = false;
     self.reset_path_state();
   }

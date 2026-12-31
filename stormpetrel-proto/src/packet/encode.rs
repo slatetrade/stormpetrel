@@ -7,10 +7,18 @@
 use crate::{
   cid::{CidTooLong, ConnectionId},
   error::BufferTooSmallDetail,
-  packet::{PacketError, RETRY_INTEGRITY_TAG_LEN, VERSION_1, VERSION_NEGOTIATION},
+  packet::{
+    HP_SAMPLE_LEN, HP_SAMPLE_OFFSET, PacketError, RETRY_INTEGRITY_TAG_LEN, VERSION_1,
+    VERSION_NEGOTIATION,
+  },
   packet_number::EncodedPacketNumber,
   varint,
 };
+
+/// Minimum wire `Length` (packet number + encrypted payload + AEAD tag) so a
+/// 16-octet header-protection sample exists 4 octets past the packet number
+/// start (RFC 9001 §5.4.2).
+const MIN_LONG_HEADER_LENGTH: u64 = HP_SAMPLE_OFFSET.saturating_add(HP_SAMPLE_LEN) as u64;
 
 /// Result of encoding a header-protected QUIC packet header (Initial, 0-RTT,
 /// Handshake, or Short).
@@ -80,7 +88,8 @@ impl<'a> InitialHeader<'a> {
   ///
   /// `payload_len` is the length in bytes of the encrypted payload plus AEAD
   /// tag following the Packet Number field; the wire `Length` field is written
-  /// as `pn.byte_len() + payload_len`.
+  /// as `pn.byte_len() + payload_len`, which must be at least 20 octets so a
+  /// header-protection sample can be taken (RFC 9001 §5.4.2).
   #[inline]
   pub const fn new(
     dcid: ConnectionId,
@@ -179,7 +188,7 @@ impl<'a> InitialHeader<'a> {
     let total = pn_len
       .checked_add(pay_len)
       .ok_or(PacketError::InvalidLength)?;
-    if total == 0 || total > varint::MAX {
+    if total < MIN_LONG_HEADER_LENGTH || total > varint::MAX {
       return Err(PacketError::InvalidLength);
     }
     Ok(total)
@@ -205,7 +214,9 @@ impl LongHeader {
   /// `fixed_bit = true` and `reserved_bits = 0`.
   ///
   /// `payload_len` is the length in bytes of the encrypted payload plus AEAD
-  /// tag following the Packet Number field.
+  /// tag following the Packet Number field; `pn.byte_len() + payload_len` must
+  /// be at least 20 octets so a header-protection sample can be taken
+  /// (RFC 9001 §5.4.2).
   #[inline]
   pub const fn new(
     kind: LongHeaderKind,
@@ -294,7 +305,7 @@ impl LongHeader {
     let total = pn_len
       .checked_add(pay_len)
       .ok_or(PacketError::InvalidLength)?;
-    if total == 0 || total > varint::MAX {
+    if total < MIN_LONG_HEADER_LENGTH || total > varint::MAX {
       return Err(PacketError::InvalidLength);
     }
     Ok(total)

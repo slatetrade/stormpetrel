@@ -9,18 +9,18 @@ fn coalesced_datagram_yields_all_packets_and_stops_on_damage() {
 
   let mut datagram = std::vec::Vec::new();
 
-  // Packet 1: Initial with 4-byte dummy payload.
-  let init_hdr = InitialHeader::new(dcid, scid, b"tok", 4, pn);
+  // Packet 1: Initial with 20-byte dummy payload.
+  let init_hdr = InitialHeader::new(dcid, scid, b"tok", 20, pn);
   let mut buf = [0u8; 64];
   let w1 = init_hdr.encode(&mut buf).unwrap();
   datagram.extend_from_slice(&buf[..w1.len()]);
-  datagram.extend_from_slice(&[0xaa; 4]);
+  datagram.extend_from_slice(&[0xaa; 20]);
 
-  // Packet 2: Handshake with 3-byte dummy payload.
-  let hs_hdr = LongHeader::new(LongHeaderKind::Handshake, dcid, scid, 3, pn);
+  // Packet 2: Handshake with 20-byte dummy payload.
+  let hs_hdr = LongHeader::new(LongHeaderKind::Handshake, dcid, scid, 20, pn);
   let w2 = hs_hdr.encode(&mut buf).unwrap();
   datagram.extend_from_slice(&buf[..w2.len()]);
-  datagram.extend_from_slice(&[0xbb; 3]);
+  datagram.extend_from_slice(&[0xbb; 20]);
 
   // Packet 3: Short header with 5-byte dummy payload.
   let sh_hdr = ShortHeader::new(
@@ -44,7 +44,7 @@ fn coalesced_datagram_yields_all_packets_and_stops_on_damage() {
   assert!(iter.next().is_none());
 
   // Now truncate the second packet inside the datagram.
-  let damaged_len = w1.len() + 4 + 3;
+  let damaged_len = w1.len() + 20 + 3;
   let mut damaged = decode_datagram(&datagram[..damaged_len], dcid.len());
   assert!(damaged.next().unwrap().is_ok());
   assert!(damaged.next().unwrap().is_err());
@@ -129,7 +129,7 @@ fn v1_rejects_cid_over_20_bytes_and_preserves_fixed_and_reserved_bits() {
   let dcid = ConnectionId::from_slice(&[9u8; 8]).unwrap();
   let scid = ConnectionId::from_slice(&[8u8; 4]).unwrap();
   let pn = EncodedPacketNumber::new(PacketNumberLen::One, 0x2a);
-  let hdr = LongHeader::new(LongHeaderKind::ZeroRtt, dcid, scid, 2, pn)
+  let hdr = LongHeader::new(LongHeaderKind::ZeroRtt, dcid, scid, 19, pn)
     .with_fixed_bit(false)
     .with_reserved_bits(0b11);
   let mut buf = [0u8; 64];
@@ -137,14 +137,15 @@ fn v1_rejects_cid_over_20_bytes_and_preserves_fixed_and_reserved_bits() {
   buf[w.len()] = 0x01;
   buf[w.len() + 1] = 0x00;
 
-  let (_, pkt) = decode_packet(&buf[..w.len() + 2], 8).unwrap();
+  let (_, pkt) = decode_packet(&buf[..w.len() + 19], 8).unwrap();
   assert!(!pkt.fixed_bit());
-  let unprot = pkt.decode_unprotected(&buf[..w.len() + 2]).unwrap();
+  let unprot = pkt.decode_unprotected(&buf[..w.len() + 19]).unwrap();
   assert!(!unprot.fixed_bit());
   assert_eq!(unprot.reserved_bits(), 0b11);
   assert_eq!(unprot.pn_len(), PacketNumberLen::One);
   assert_eq!(unprot.truncated_pn(), 0x2a);
-  assert_eq!(unprot.payload(), &[0x01, 0x00]);
+  assert_eq!(&unprot.payload()[..2], &[0x01, 0x00]);
+  assert_eq!(unprot.payload().len(), 19);
 
   // Corrupt DCID length to 21 in a v1 packet -> CidTooLong.
   let mut bad = [0u8; 64];
@@ -170,4 +171,43 @@ fn buffer_too_small_writes_nothing() {
     PacketError::Buffer(BufferTooSmallDetail::new(needed, needed - 1))
   );
   assert!(out.iter().all(|&b| b == 0xee));
+}
+
+#[test]
+fn long_header_writers_enforce_20_octet_hp_sample_minimum() {
+  let dcid = ConnectionId::from_slice(&[1, 2, 3, 4]).unwrap();
+  let scid = ConnectionId::from_slice(&[5, 6]).unwrap();
+  let mut out = [0xeeu8; 64];
+
+  for pn_len in [
+    PacketNumberLen::One,
+    PacketNumberLen::Two,
+    PacketNumberLen::Three,
+    PacketNumberLen::Four,
+  ] {
+    let pn = EncodedPacketNumber::new(pn_len, 1);
+    let min_payload = (HP_SAMPLE_OFFSET + HP_SAMPLE_LEN) - pn.byte_len();
+
+    // 19 octets total -> InvalidLength without touching `out`.
+    let bad_init = InitialHeader::new(dcid, scid, b"", min_payload - 1, pn);
+    assert_eq!(bad_init.encoded_len(), Err(PacketError::InvalidLength));
+    assert_eq!(bad_init.encode(&mut out), Err(PacketError::InvalidLength));
+    assert!(out.iter().all(|&b| b == 0xee));
+
+    for kind in [LongHeaderKind::ZeroRtt, LongHeaderKind::Handshake] {
+      let bad_long = LongHeader::new(kind, dcid, scid, min_payload - 1, pn);
+      assert_eq!(bad_long.encoded_len(), Err(PacketError::InvalidLength));
+      assert_eq!(bad_long.encode(&mut out), Err(PacketError::InvalidLength));
+      assert!(out.iter().all(|&b| b == 0xee));
+    }
+
+    // Exact 20 octets total -> accepted.
+    let ok_init = InitialHeader::new(dcid, scid, b"", min_payload, pn);
+    assert!(ok_init.encode(&mut out).is_ok());
+    for kind in [LongHeaderKind::ZeroRtt, LongHeaderKind::Handshake] {
+      let ok_long = LongHeader::new(kind, dcid, scid, min_payload, pn);
+      assert!(ok_long.encode(&mut out).is_ok());
+    }
+    out.fill(0xee);
+  }
 }

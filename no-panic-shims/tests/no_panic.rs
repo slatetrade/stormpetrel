@@ -285,13 +285,13 @@ no_panic_shim! {
     let pn = EncodedPacketNumber::new(PacketNumberLen::Two, 0x0102);
     let mut acc = 0usize;
 
-    let init = InitialHeader::new(dcid, scid, token, 16, pn)
+    let init = InitialHeader::new(dcid, scid, token, 20, pn)
       .with_fixed_bit(true)
       .with_reserved_bits(0);
     if let Ok(w) = init.encode(out) {
       acc = acc.wrapping_add(w.len()).wrapping_add(w.pn_offset());
     }
-    let long = LongHeader::new(LongHeaderKind::Handshake, dcid, scid, 16, pn)
+    let long = LongHeader::new(LongHeaderKind::Handshake, dcid, scid, 20, pn)
       .with_fixed_bit(true)
       .with_reserved_bits(0);
     if let Ok(w) = long.encode(out) {

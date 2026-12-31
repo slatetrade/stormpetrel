@@ -109,12 +109,12 @@ fn packet_cid_bounds_and_version_negotiation_255() {
     cid20,
     cid20,
     b"tok",
-    4,
+    20,
     EncodedPacketNumber::new(PacketNumberLen::One, 1),
   )
   .encode(&mut buf)
   .unwrap();
-  let total = w.len() + 4;
+  let total = w.len() + 20;
   assert!(decode_packet(&buf[..total], 0).is_ok());
 
   // Corrupt v1 DCID length to 21.
@@ -182,14 +182,14 @@ fn packet_fixed_and_reserved_bits_handed_over_untouched() {
     LongHeaderKind::Handshake,
     cid,
     cid,
-    4,
+    18,
     EncodedPacketNumber::new(PacketNumberLen::Two, 0x1234),
   )
   .with_fixed_bit(false)
   .with_reserved_bits(0b11)
   .encode(&mut buf)
   .unwrap();
-  let total = w.len() + 4;
+  let total = w.len() + 18;
   let (_, pkt) = decode_packet(&buf[..total], 4).unwrap();
   assert!(!pkt.fixed_bit());
   let unprot = pkt.decode_unprotected(&buf[..total]).unwrap();
@@ -226,12 +226,12 @@ fn packet_truncation_at_every_octet() {
     cid,
     cid,
     b"abc",
-    8,
+    18,
     EncodedPacketNumber::new(PacketNumberLen::Two, 9),
   )
   .encode(&mut init)
   .unwrap();
-  let init_len = wi.len() + 8;
+  let init_len = wi.len() + 18;
   for cut in 0..init_len {
     assert!(
       decode_packet(&init[..cut], 4).is_err(),
@@ -245,12 +245,12 @@ fn packet_truncation_at_every_octet() {
     LongHeaderKind::Handshake,
     cid,
     cid,
-    8,
+    18,
     EncodedPacketNumber::new(PacketNumberLen::Two, 9),
   )
   .encode(&mut hs)
   .unwrap();
-  let hs_len = wh.len() + 8;
+  let hs_len = wh.len() + 18;
   for cut in 0..hs_len {
     assert!(
       decode_packet(&hs[..cut], 4).is_err(),
@@ -308,12 +308,12 @@ fn datagram_iterator_stops_cleanly_at_damaged_packet() {
     LongHeaderKind::ZeroRtt,
     cid,
     cid,
-    4,
+    19,
     EncodedPacketNumber::new(PacketNumberLen::One, 0),
   )
   .encode(&mut pkt1)
   .unwrap();
-  let p1_len = w1.len() + 4;
+  let p1_len = w1.len() + 19;
 
   let mut datagram = Vec::new();
   datagram.extend_from_slice(&pkt1[..p1_len]);

@@ -161,11 +161,14 @@ struct Writer<'a> {
 
 impl Writer<'_> {
   fn put(&mut self, octets: &[u8]) {
-    let end = self.len.saturating_add(octets.len());
-    if let Some(room) = self.out.get_mut(self.len..end) {
+    let room = self
+      .out
+      .get_mut(self.len..)
+      .and_then(|room| room.get_mut(..octets.len()));
+    if let Some(room) = room {
       room.copy_from_slice(octets);
     }
-    self.len = end;
+    self.len = self.len.saturating_add(octets.len());
   }
 
   fn put_id(&mut self, id: &ConnectionId) {

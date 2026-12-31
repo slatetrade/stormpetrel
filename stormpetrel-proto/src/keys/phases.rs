@@ -22,6 +22,12 @@ use crate::simulation::{
 /// many we wait after a change is confirmed before we change again (RFC 9001 §6.5).
 const REST: u32 = 3;
 
+/// Returns the time that lies [`REST`] probe timeouts behind `now`.
+#[inline]
+const fn behind_the_rest(now: Time, pto: Duration) -> Time {
+  now.saturating_add(pto.saturating_mul(REST))
+}
+
 /// The lowest and the highest number that a generation has opened.
 #[derive(Copy, Clone)]
 struct Span {
@@ -195,9 +201,8 @@ impl<P: PacketKeys, H: HeaderKeys> DataKeys<P, H> {
       return Err(Unopened::Refused);
     };
     let payload = payload?;
-    let until = now.saturating_add(pto.saturating_mul(REST));
     self
-      .has_opened(generation, header.number, until)
+      .has_opened(now, pto, generation, header.number)
       .map_err(Unopened::Broken)?;
     Ok(Opened {
       number: header.number,
@@ -209,16 +214,16 @@ impl<P: PacketKeys, H: HeaderKeys> DataKeys<P, H> {
     })
   }
 
-  /// What follows from a packet that has opened. If it is the first one that shows that the peer
-  /// has the new keys, the old ones go at `until`.
+  /// What follows from a packet that has opened.
   ///
   /// A higher number has the same or a newer key (RFC 9001 §6.4). Whoever breaks that ends the
   /// connection.
   fn has_opened(
     &mut self,
+    now: Time,
+    pto: Duration,
     generation: Generation,
     number: u64,
-    until: Time,
   ) -> Result<(), TransportError> {
     let is_in_order = match generation {
       Generation::Old => self.opened.is_none_or(|opened| number <= opened.lowest),
@@ -254,14 +259,15 @@ impl<P: PacketKeys, H: HeaderKeys> DataKeys<P, H> {
             lowest: number,
             highest: number,
           });
+          // Now it is certain that the peer has the new keys.
           if let Some((_, end)) = &mut self.old {
-            *end = Some(until);
+            *end = Some(behind_the_rest(now, pto));
           }
         }
       },
       Generation::Next => {
         if let Some(next) = self.next.take() {
-          self.change(next, Some(until));
+          self.change(next, Some(behind_the_rest(now, pto)));
         }
         self.opened = Some(Span {
           lowest: number,
@@ -372,13 +378,12 @@ impl<P: PacketKeys, H: HeaderKeys> DataKeys<P, H> {
       return Err(TransportError::KeyUpdateError);
     }
     if self.free_from.is_none() {
-      // Behind the first keys there are none that the peer would have to throw away.
-      let rest = if self.generation == 0 {
-        Duration::ZERO
+      // Before the first keys there were none that the peer would have to throw away.
+      self.free_from = Some(if self.generation == 0 {
+        now
       } else {
-        pto.saturating_mul(REST)
-      };
-      self.free_from = Some(now.saturating_add(rest));
+        behind_the_rest(now, pto)
+      });
     }
     Ok(())
   }

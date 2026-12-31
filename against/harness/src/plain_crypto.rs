@@ -23,18 +23,25 @@ const TAG_LEN: usize = 16;
 fn checksum16(domain: u64, aad: &[u8], data: &[u8]) -> [u8; TAG_LEN] {
   const PRIME_A: u64 = 0x0000_0100_0000_01b3;
   const PRIME_B: u64 = 0x9e37_79b9_7f4a_7c15;
-  let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ domain;
-  let mut h2: u64 = 0x517c_c1b7_2722_0a95 ^ domain.rotate_left(17);
-  for &b in aad {
-    h1 = (h1 ^ u64::from(b)).wrapping_mul(PRIME_A);
-    h2 = (h2.wrapping_add(u64::from(b))).wrapping_mul(PRIME_B);
-  }
+  let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ domain ^ (aad.len() as u64);
+  let mut h2: u64 = 0x517c_c1b7_2722_0a95 ^ domain.rotate_left(17) ^ (data.len() as u64);
+  let mut mix = |slice: &[u8]| {
+    let mut chunks = slice.chunks_exact(16);
+    for c in &mut chunks {
+      let w1 = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+      let w2 = u64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]);
+      h1 = (h1 ^ w1).wrapping_mul(PRIME_A);
+      h2 = h2.wrapping_add(w2).wrapping_mul(PRIME_B);
+    }
+    for &b in chunks.remainder() {
+      h1 = (h1 ^ u64::from(b)).wrapping_mul(PRIME_A);
+      h2 = h2.wrapping_add(u64::from(b)).wrapping_mul(PRIME_B);
+    }
+  };
+  mix(aad);
   h1 ^= 0xff;
   h2 ^= 0x55;
-  for &b in data {
-    h1 = (h1 ^ u64::from(b)).wrapping_mul(PRIME_A);
-    h2 = (h2.wrapping_add(u64::from(b))).wrapping_mul(PRIME_B);
-  }
+  mix(data);
   let mut out = [0u8; TAG_LEN];
   out[..8].copy_from_slice(&h1.to_le_bytes());
   out[8..].copy_from_slice(&h2.to_le_bytes());

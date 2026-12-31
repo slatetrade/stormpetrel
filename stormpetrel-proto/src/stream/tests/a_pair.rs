@@ -61,7 +61,7 @@ fn release_done(
       continue;
     }
     let send_done = side.to_send.get(&id).is_none_or(|(_, _, fin)| *fin);
-    let recv_done = side.expected_recv.get(&id).is_none()
+    let recv_done = !side.expected_recv.contains_key(&id)
       || side.received.get(&id).is_some_and(|(_, saw_end)| *saw_end);
     if send_done && recv_done && (force_all || rng.pct(50)) {
       let _ = st.release(id);

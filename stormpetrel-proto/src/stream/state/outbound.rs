@@ -59,11 +59,16 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
     {
       return Err((octets, SendError::Held(Held::Memory)));
     }
-    if self
-      .wait
-      .ensure_places(Level::Data, (raw_len >> 10).saturating_add(2))
-      .is_err()
-    {
+    let need_wait = self
+      .live_data_items
+      .saturating_add(
+        usize::try_from(self.chunks.send_octets_used().saturating_add(len_u64) >> 6)
+          .unwrap_or(usize::MAX),
+      )
+      .saturating_add(self.chunks.stream_chunks_used())
+      .saturating_add(self.live_streams())
+      .saturating_add(4);
+    if self.wait.ensure_cap(Level::Data, need_wait).is_err() {
       return Err((octets, SendError::NoMemory));
     }
     let chunk_idx = match self.chunks.alloc(place, queued_end, len_u32, octets) {
@@ -111,11 +116,11 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
     else {
       return Err((octets, CryptoError::NoMemory));
     };
-    if self
-      .wait
-      .ensure_places(level, (raw_len >> 9).saturating_add(2))
-      .is_err()
-    {
+    let need_wait = usize::try_from(c_copy.open_octets.saturating_add(len_u64) >> 6)
+      .unwrap_or(usize::MAX)
+      .saturating_add(self.chunks.crypto_chunks_used())
+      .saturating_add(4);
+    if self.wait.ensure_cap(level, need_wait).is_err() {
       return Err((octets, CryptoError::NoMemory));
     }
     let chunk_idx =
@@ -344,7 +349,8 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
       if c.discarded || c.unsent_head == NONE {
         break;
       }
-      let max_pay = max_crypto_payload(c.send_sent_end, out.len().saturating_sub(pos));
+      let max_pay =
+        max_crypto_payload(c.send_sent_end, out.len().saturating_sub(pos)).min(MAX_CRYPTO_ITEM_LEN);
       let unsent = c.send_queued_end.saturating_sub(c.send_sent_end);
       if max_pay == 0 || (max_pay < MIN_NEW_FRAME_ROOM && unsent > (max_pay as u64)) {
         break;
@@ -413,7 +419,7 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
       if self.live_data_items >= self.limits.max_items() {
         break;
       }
-      let max_pay = max_stream_payload(id.get(), s_copy.sent_end, rem);
+      let max_pay = max_stream_payload(id.get(), s_copy.sent_end, rem).min(MAX_STREAM_ITEM_LEN);
       let unsent = s_copy.queued_end.saturating_sub(s_copy.sent_end);
       if max_pay == 0 || (max_pay < MIN_NEW_FRAME_ROOM && unsent > (max_pay as u64)) {
         break;

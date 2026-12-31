@@ -46,7 +46,7 @@ fn op_strategy() -> impl Strategy<Value = Op> {
 ///    - unsent `[sent_end..queued_end)`
 ///    - one in-flight `Item::Octets`
 ///    - one waiting `Item::Octets` in `wait[Data]`
-///    with zero overlaps and exact count equal to `open_octets`.
+///      with zero overlaps and exact count equal to `open_octets`.
 /// 2. Every live chunk's `open` equals its unsent + in-flight + waiting octets.
 /// 3. `live_data_items` equals total in-flight + waiting `Item::Octets`.
 fn assert_one_place(

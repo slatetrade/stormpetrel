@@ -47,7 +47,8 @@ impl<B, A: Allocator> Streams<B, A> {
     if let Some(st) = self.stores.by_kind.get_mut(kind.as_usize()) {
       st.ensure_places(count)?;
     }
-    self.control.ensure_places(count.saturating_mul(4).min(16))
+    let total_after = self.live_streams().saturating_add(count);
+    self.control.ensure_for_streams(total_after)
   }
 
   pub(crate) fn make_room(
@@ -61,6 +62,7 @@ impl<B, A: Allocator> Streams<B, A> {
       return Ok(());
     }
     self.make_room_peer_stream(stream)?;
+    self.control.ensure_for_streams(self.live_streams())?;
     let Some(end) = (len > 0).then(|| offset.checked_add(len as u64)).flatten() else {
       return Ok(());
     };

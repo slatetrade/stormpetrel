@@ -627,6 +627,18 @@ impl<A: Allocator> RecvPool<A> {
       let next_head = state.row_head.saturating_add(1);
       state.row_head = if next_head >= row_len { 0 } else { next_head };
     }
+    if state.stored_blocks > 0
+      && state.read == state.ready
+      && state.read >= state.highest
+      && state.row_base_blk == target_blk
+    {
+      let blk_idx = self.row_get(state, crypto, target_blk);
+      if blk_idx != NONE {
+        let _ = self.row_set(state, crypto, target_blk, NONE);
+        self.free_block(blk_idx, is_crypto);
+        state.stored_blocks = state.stored_blocks.saturating_sub(1);
+      }
+    }
     if state.stored_blocks == 0 {
       state.row_base_blk = target_blk;
       state.row_head = 0;

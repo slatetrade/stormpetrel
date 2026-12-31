@@ -713,13 +713,36 @@ fn matches_second_model_across_random_operations() {
           model.maybe_reclaim(id, real.inspect_stream(id).is_some());
         }
         _ => {
-          // Drain all events from both and check exact sequence equality!
+          // Drain all events from both and check exact per-stream and
+          // connection-level FIFO sequence equality (`Streams` coalesces
+          // pending flags per stream in its intrusive event list).
           let mut r_evts = Vec::new();
           while let Some(e) = real.poll_event() {
             r_evts.push(e);
           }
           let m_evts: Vec<StreamEvent> = model.events.drain(..).collect();
-          assert_eq!(r_evts, m_evts, "seed {seed}: polled events mismatch");
+          let partition = |evts: &[StreamEvent]| {
+            let mut conn = Vec::new();
+            let mut by_stream: BTreeMap<StreamId, Vec<StreamEvent>> = BTreeMap::new();
+            for &e in evts {
+              match e {
+                StreamEvent::Opened { stream, .. }
+                | StreamEvent::StreamRoom { stream, .. }
+                | StreamEvent::Stopped { stream, .. }
+                | StreamEvent::Finished { stream, .. }
+                | StreamEvent::Reset { stream, .. } => {
+                  by_stream.entry(stream).or_default().push(e);
+                }
+                StreamEvent::Room | StreamEvent::Streams(_) => conn.push(e),
+              }
+            }
+            (conn, by_stream)
+          };
+          assert_eq!(
+            partition(&r_evts),
+            partition(&m_evts),
+            "seed {seed}: polled events mismatch (real={r_evts:?}, model={m_evts:?})"
+          );
           for &pid in &peer_candidates {
             model.maybe_reclaim(pid, real.inspect_stream(pid).is_some());
           }

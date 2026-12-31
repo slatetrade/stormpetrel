@@ -437,12 +437,15 @@ impl<A: Allocator> WaitQueues<A> {
     Ok(())
   }
 
-  /// Ensures `level`'s wait queue can accept `more` items without reallocating later.
+  /// Ensures `level`'s wait queue has total capacity at least `min_cap`
+  /// (clamped to `most()`).
   #[inline]
-  pub(crate) fn ensure_places(&mut self, level: Level, more: usize) -> Result<(), NoMemory> {
+  pub(crate) fn ensure_cap(&mut self, level: Level, min_cap: usize) -> Result<(), NoMemory> {
     let Some(q) = self.queues.get_mut(level.index()) else {
       return Err(NoMemory);
     };
+    let target = min_cap.min(q.most());
+    let more = target.saturating_sub(q.len());
     if q.has_places(more) {
       Ok(())
     } else {

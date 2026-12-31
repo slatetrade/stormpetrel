@@ -64,6 +64,19 @@ impl<A: Allocator> ControlRing<A> {
     }
   }
 
+  /// Ensures total ring capacity for `total_streams` live streams plus 3
+  /// connection-level entries (`4 * total_streams + 3`, clamped to `most()`).
+  #[inline]
+  pub(crate) fn ensure_for_streams(&mut self, total_streams: usize) -> Result<(), NoMemory> {
+    let target = control_ring_cap(total_streams).min(self.ring.most());
+    let more = target.saturating_sub(self.ring.len());
+    if self.ring.has_places(more) {
+      Ok(())
+    } else {
+      Err(NoMemory)
+    }
+  }
+
   /// Returns `true` when no control frames wait to be written.
   #[inline]
   pub(crate) const fn is_empty(&self) -> bool {

@@ -801,9 +801,10 @@ impl<B, A: Allocator> Streams<B, A> {
     if !store.has_place() {
       return Err(OpenError::NoMemory);
     }
+    let total_after = self.live_streams().saturating_add(1);
     self
       .control
-      .ensure_places(4)
+      .ensure_for_streams(total_after)
       .map_err(|_| OpenError::NoMemory)?;
     let id = StreamId::from_parts(seq, self.is_client, dir).ok_or(OpenError::PeerLimit)?;
     let entry = StreamEntry::new(
@@ -933,9 +934,13 @@ impl<B, A: Allocator> Streams<B, A> {
     if !s.can_accept_send() {
       return Err(SendError::InvalidState);
     }
+    let need_wait = self
+      .live_data_items
+      .saturating_add(self.live_streams())
+      .saturating_add(4);
     self
       .wait
-      .ensure_places(Level::Data, 1)
+      .ensure_cap(Level::Data, need_wait)
       .map_err(|_| SendError::NoMemory)?;
     if let Some((_, s)) = self.stores.get_mut(place) {
       s.finish_called = true;

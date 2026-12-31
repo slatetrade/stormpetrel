@@ -7,7 +7,6 @@ use crate::{
   keys::{
     Crypto, HeaderKeys, KeyLimits, PacketKeys,
     phases::DataKeys,
-    planted,
     protect::{InUse, Opened, Purpose, Unopened, open_payload, uncover},
   },
   packet::{PacketType, WrittenHeader},
@@ -198,7 +197,7 @@ impl<C: Crypto> Levels<C> {
       let data = self
         .data
         .as_mut()
-        .filter(|_| self.is_complete || planted(11))
+        .filter(|_| self.is_complete)
         .ok_or(Unopened::NoKeys)?;
       (data.open(now, pto, at, largest, packet), data.limits())
     } else {
@@ -214,7 +213,7 @@ impl<C: Crypto> Levels<C> {
   /// One more packet did not open. The connection ends when there are more of them than the AEAD
   /// allows, whatever keys they were tried with (RFC 9001 §6.6).
   fn count_failure(&mut self, limits: KeyLimits) -> Result<(), Unopened> {
-    self.failed = self.failed.saturating_add(u64::from(!planted(17)));
+    self.failed = self.failed.saturating_add(1);
     if self.failed <= limits.failed() {
       return Ok(());
     }
@@ -245,7 +244,7 @@ impl<C: Crypto> Levels<C> {
       let data = self.data.as_mut().ok_or(TransportError::InternalError)?;
       return data.seal(now, self.is_confirmed, purpose, number, written, packet);
     }
-    if kind.is_zero_rtt() && self.data.is_some() && !planted(32) {
+    if kind.is_zero_rtt() && self.data.is_some() {
       return Err(TransportError::InternalError);
     }
     let Fixed { headers, packets } = self.fixed(kind).ok_or(TransportError::InternalError)?;

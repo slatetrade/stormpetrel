@@ -82,7 +82,7 @@ fn each_level_opens_what_the_other_side_has_sealed_there_and_nothing_else() {
       } else {
         assert_eq!(opened, Err(Unopened::Refused), "{kind:?} as {tried:?}");
       }
-      // Nobody opens what he has sealed himself.
+      // No end opens what it has sealed itself.
       assert_eq!(
         open(&mut client, tried, &mut sealed.clone()),
         Err(Unopened::Refused)

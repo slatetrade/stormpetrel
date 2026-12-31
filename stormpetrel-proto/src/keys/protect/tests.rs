@@ -245,7 +245,7 @@ fn no_number_is_sealed_twice() {
     in_use.seal(&headers, Purpose::Traffic, number, &written, &mut packet)
   };
   let refused = Err(TransportError::InternalError);
-  // Those before had 4.
+  // The keys before these have come to 4.
   assert_eq!([seal(3), seal(4)], [refused; 2]);
   assert_eq!([seal(5), seal(8)], [Ok(()); 2]);
   assert_eq!([seal(8), seal(7), seal(0)], [refused; 3]);

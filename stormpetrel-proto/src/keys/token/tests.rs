@@ -265,7 +265,7 @@ fn what_another_version_of_us_has_sealed_is_no_error() {
     read(&both.plain, &token, both.home, &both.given, DATE)
   };
   let whole = |token: &[u8]| token[16..token.len() - TAG_LEN].to_vec();
-  // Those of the other test were made of the clear octets, for the keys seal nothing.
+  // `Plain` hides nothing, so what lies between salt and tag is what was put in.
   let (retry, address) = (whole(&both.retry), whole(&both.address));
   assert_eq!(read(&retry), both.good_retry());
   assert!(matches!(read(&address), Some(Ok(Token::Address { .. }))));

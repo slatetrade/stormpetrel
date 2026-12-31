@@ -89,7 +89,7 @@ pub(crate) fn check_retry<C: Crypto>(
   {
     return Err(RetryFault::Dropped);
   }
-  // Only now: else anybody could end the attempt with a Retry of his own.
+  // Only now: else anybody could end the attempt with a Retry of their own.
   if retry.token().len() > MAX_RETRY_TOKEN_LEN {
     return Err(RetryFault::TokenTooLong);
   }

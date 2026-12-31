@@ -41,8 +41,17 @@ impl<P: PacketKeys, H: HeaderKeys> Fixed<P, H> {
   }
 }
 
-/// The keys of a connection. When a level comes and when it goes is for the connection to say
-/// (RFC 9001 §4.9).
+/// The keys of a connection.
+///
+/// What is left to the connection:
+/// - when a level comes and when it goes (RFC 9001 §4.9), and when the handshake is complete and
+///   confirmed;
+/// - to look, behind [`open`](Self::open), whether the number is new;
+/// - to hand on what the ACK frames of 1-RTT packets acknowledge, to [`DataKeys::acked`], when the
+///   loss recovery has found nothing wrong with them;
+/// - to ask [`DataKeys::take_next_owed`] after each packet, and have the engine bring what is
+///   missing;
+/// - to wake up at the [`deadline`](Self::deadline).
 pub(crate) struct Levels<C: Crypto> {
   initial: Option<Fixed<C::Packet, C::Header>>,
   early: Option<Fixed<C::Packet, C::Header>>,

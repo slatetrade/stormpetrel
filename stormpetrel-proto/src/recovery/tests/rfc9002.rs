@@ -285,6 +285,9 @@ impl Rfc9002Model {
         }
       }
       if persistent {
+        if self.has_rtt {
+          self.min_rtt = self.latest_rtt;
+        }
         self.cwnd = 2.0 * self.d;
         self.cwnd_bc = 2 * INITIAL_DATAGRAM;
         self.acked_bytes_bc = 0;

@@ -738,6 +738,114 @@ fn sec3_point5_congestion_event_precedes_persistent_congestion() {
 }
 
 #[test]
+fn sec3_point5_persistent_congestion_resets_min_rtt_on_slower_path() {
+  let mut rec = new_rec(
+    true,
+    Limits::new().with_congestion(CongestionAlgorithm::NewReno),
+  );
+  rec.set_peer_max_ack_delay(Duration::from_millis(25));
+
+  // Steady 20 ms path.
+  for i in 0..3u64 {
+    let sent_at = ms(i * 100);
+    let pn = rec.sent(sent_at, Space::Data, pkt(1200, true));
+    let b = encode_ack_buf(&[(pn, pn)], None);
+    rec
+      .handle_ack(
+        ms(i * 100 + 20),
+        Space::Data,
+        &decode_ack_buf(&b),
+        Duration::ZERO,
+        true,
+        |_, _| {},
+      )
+      .unwrap();
+  }
+  assert_eq!(rec.min_rtt(), Some(Duration::from_millis(20)));
+
+  // Path shifts to 200 ms and hits persistent congestion (pn 3 and pn 4 lost
+  // 1,000 ms apart > pc_duration of ~793 ms).
+  let _ = rec.sent(ms(500), Space::Data, pkt(1200, true)); // pn 3 (lost)
+  let _ = rec.sent(ms(1_500), Space::Data, pkt(1200, true)); // pn 4 (lost)
+  let _ = rec.sent(ms(1_510), Space::Data, pkt(1200, true)); // pn 5
+  let _ = rec.sent(ms(1_520), Space::Data, pkt(1200, true)); // pn 6
+  let pn7 = rec.sent(ms(1_530), Space::Data, pkt(1200, true)); // pn 7 (acked)
+  let b7 = encode_ack_buf(&[(pn7, pn7)], None);
+  rec
+    .handle_ack(
+      ms(1_730),
+      Space::Data,
+      &decode_ack_buf(&b7),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  assert_eq!(rec.min_rtt(), Some(Duration::from_millis(200)));
+  assert_eq!(rec.window(), 2 * INITIAL_DATAGRAM + 1200);
+  #[cfg(feature = "simulation")]
+  rec.check().unwrap();
+
+  // Next 200 ms sample with 25 ms ACK delay must not subtract delay below the
+  // reset 200 ms min_rtt: smoothed = (7 * 42.5 ms + 200 ms) / 8 = 62.1875 ms.
+  let pn8 = rec.sent(ms(1_800), Space::Data, pkt(1200, true));
+  let b8 = encode_ack_buf(&[(pn8, pn8)], None);
+  rec
+    .handle_ack(
+      ms(2_000),
+      Space::Data,
+      &decode_ack_buf(&b8),
+      Duration::from_millis(25),
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  assert_eq!(rec.min_rtt(), Some(Duration::from_millis(200)));
+  assert_eq!(rec.rtt(), Duration::from_nanos(62_187_500));
+
+  // Converge on the 200 ms path (still with 25 ms ACK delay).
+  let mut t = 2_100u64;
+  for _ in 0..40 {
+    let pn = rec.sent(ms(t), Space::Data, pkt(1200, true));
+    let b = encode_ack_buf(&[(pn, pn)], None);
+    rec
+      .handle_ack(
+        ms(t + 200),
+        Space::Data,
+        &decode_ack_buf(&b),
+        Duration::from_millis(25),
+        true,
+        |_, _| {},
+      )
+      .unwrap();
+    t += 300;
+  }
+  assert!(rec.rtt() >= Duration::from_millis(195));
+
+  // A 500 ms loss gap would have exceeded the stale 20 ms persistent-congestion
+  // threshold (~210 ms), but stays below the 200 ms path's threshold (> 675 ms).
+  let w_before = rec.window();
+  assert!(w_before >= 10 * INITIAL_DATAGRAM);
+  let _ = rec.sent(ms(t), Space::Data, pkt(1200, true));
+  let _ = rec.sent(ms(t + 500), Space::Data, pkt(1200, true));
+  let _ = rec.sent(ms(t + 510), Space::Data, pkt(1200, true));
+  let _ = rec.sent(ms(t + 520), Space::Data, pkt(1200, true));
+  let pn_hi = rec.sent(ms(t + 530), Space::Data, pkt(1200, true));
+  let b_hi = encode_ack_buf(&[(pn_hi, pn_hi)], None);
+  rec
+    .handle_ack(
+      ms(t + 730),
+      Space::Data,
+      &decode_ack_buf(&b_hi),
+      Duration::from_millis(25),
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  assert_eq!(rec.window(), w_before / 2);
+}
+
+#[test]
 fn sec3_point5_path_probe_loss_and_gap_break_for_persistent_congestion() {
   let mut rec = new_rec(
     true,

@@ -1118,6 +1118,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       {
         self.marks |= MARK_RECOVERY_PERSISTENT_CONGESTION;
       }
+      self.min_rtt = self.latest_rtt;
       self.congestion.on_persistent_congestion();
     }
   }
@@ -1368,8 +1369,8 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
           "recovery: has_rtt_sample without first_rtt_sample",
         ));
       }
-      if self.smoothed_rtt < self.min_rtt {
-        return Err(Broken::new("recovery: smoothed_rtt fell below min_rtt"));
+      if self.min_rtt == Duration::MAX {
+        return Err(Broken::new("recovery: has_rtt_sample with unset min_rtt"));
       }
     }
 

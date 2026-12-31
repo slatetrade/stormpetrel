@@ -1,0 +1,15 @@
+[package]
+name = "oracle"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+stormpetrel-proto = { workspace = true, features = ["std"] }
+s2n-quic-core = "0.94"
+s2n-codec = "0.94"
+
+[lints]
+workspace = true

@@ -1,0 +1,25 @@
+[package]
+name = "no-panic-shims"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[features]
+# Compiles `tests/no_panic.rs`.
+test-no-panic = []
+# MUST-FAIL by design: adds one `#[no_panic]` shim to `tests/no_panic.rs` whose
+# body contains a reachable panic, so building that test in release with fat LTO
+# must fail to link. CI asserts the failure; see the `no-panic` job in
+# `.github/workflows/ci.yml`.
+test-no-panic-lie = ["test-no-panic"]
+
+[dependencies]
+stormpetrel-proto = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+no-panic = "0.1"
+
+[lints]
+workspace = true

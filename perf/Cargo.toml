@@ -1,0 +1,26 @@
+[package]
+name = "perf"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+# Every target is declared below. A file under `benches/` is a module of the two
+# targets, never a target of its own.
+autobenches = false
+
+[dependencies]
+stormpetrel-proto = { workspace = true, features = ["std"] }
+
+[[bench]]
+name = "peak_alloc"
+path = "benches/peak_alloc.rs"
+harness = false
+
+[[bench]]
+name = "wall_clock"
+path = "benches/wall_clock.rs"
+harness = false
+
+[lints]
+workspace = true

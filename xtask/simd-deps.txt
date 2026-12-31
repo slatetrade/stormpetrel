@@ -1,0 +1,2 @@
+# SIMD dependencies whose own `unsafe` puts a library crate in the gate set.
+# `stormpetrel` currently has none.

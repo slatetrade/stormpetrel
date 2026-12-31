@@ -117,7 +117,8 @@ fuzz_target!(|data: &[u8]| {
         let n = hdr.encode(&mut buf).expect("re-encode VN");
         assert_eq!(&buf[..n], vn.raw());
       }
-      ProtectedPacket::UnknownVersion(_) => {}
+      // UnknownVersion and future packet variants carry no v1 header to re-encode.
+      _ => {}
     }
   }
 });

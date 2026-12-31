@@ -1096,6 +1096,7 @@ impl<'a> DatagramFrame<'a> {
 
 /// A borrowing QUIC frame covering all of RFC 9000 §19 and RFC 9221 §4.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, IsVariant)]
+#[non_exhaustive]
 pub enum Frame<'a> {
   /// One or more merged `PADDING` frames (`0x00`, RFC 9000 §19.1), carrying the run length.
   Padding(usize),

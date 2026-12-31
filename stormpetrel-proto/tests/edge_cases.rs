@@ -985,3 +985,47 @@ fn transport_error_codes_and_display() {
     assert!(text.contains("CRYPTO_ERROR"));
   }
 }
+
+#[test]
+#[deny(unreachable_patterns)]
+fn frame_and_protected_packet_are_non_exhaustive() {
+  let (_, pkt) = decode_packet(&[0x40, 1, 2], 1).unwrap();
+  let pkt_kind = match pkt {
+    ProtectedPacket::Initial(_) => 0,
+    ProtectedPacket::ZeroRtt(_) => 1,
+    ProtectedPacket::Handshake(_) => 2,
+    ProtectedPacket::Retry(_) => 3,
+    ProtectedPacket::VersionNegotiation(_) => 4,
+    ProtectedPacket::Short(_) => 5,
+    ProtectedPacket::UnknownVersion(_) => 6,
+    _ => 7,
+  };
+  assert_eq!(pkt_kind, 5);
+
+  let (_, frame) = decode_frame(&[0x01]).unwrap();
+  let frame_kind = match frame {
+    Frame::Padding(_) => 0,
+    Frame::Ping => 1,
+    Frame::Ack(_) => 2,
+    Frame::ResetStream(_) => 3,
+    Frame::StopSending(_) => 4,
+    Frame::Crypto(_) => 5,
+    Frame::NewToken(_) => 6,
+    Frame::Stream(_) => 7,
+    Frame::MaxData(_) => 8,
+    Frame::MaxStreamData(_) => 9,
+    Frame::MaxStreams(_) => 10,
+    Frame::DataBlocked(_) => 11,
+    Frame::StreamDataBlocked(_) => 12,
+    Frame::StreamsBlocked(_) => 13,
+    Frame::NewConnectionId(_) => 14,
+    Frame::RetireConnectionId(_) => 15,
+    Frame::PathChallenge(_) => 16,
+    Frame::PathResponse(_) => 17,
+    Frame::ConnectionClose(_) => 18,
+    Frame::HandshakeDone => 19,
+    Frame::Datagram(_) => 20,
+    _ => 21,
+  };
+  assert_eq!(frame_kind, 1);
+}

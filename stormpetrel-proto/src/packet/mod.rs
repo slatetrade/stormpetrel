@@ -106,6 +106,7 @@ pub enum PacketError {
 
 /// Step-1 decoded QUIC packet (fields visible before header protection removal).
 #[derive(Debug, Copy, Clone, Eq, PartialEq, IsVariant)]
+#[non_exhaustive]
 pub enum ProtectedPacket<'a> {
   /// QUIC version 1 Initial packet (RFC 9000 §17.2.2).
   Initial(ProtectedInitial<'a>),

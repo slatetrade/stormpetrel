@@ -250,6 +250,7 @@ no_panic_shim! {
             .wrapping_add(p.scid().len())
             .wrapping_add(p.payload().len());
         }
+        _ => {}
       }
     }
     let mut iter = decode_datagram(datagram, local_cid_len);

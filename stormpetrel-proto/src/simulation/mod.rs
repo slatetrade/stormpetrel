@@ -57,6 +57,16 @@ pub const MARKS: &[&str] = &[
   "recovery.optimistic_ack_rejected",
   "recovery.retry_reset",
   "recovery.new_path_reset",
+  "stream.peer_implicit_open",
+  "stream.reclaimed",
+  "stream.early_data_begin_again",
+  "stream.crypto_discarded",
+  "stream.retransmit_written",
+  "stream.fin_before_last_bytes",
+  "stream.reset_credits_window",
+  "stream.datagram_dropped_oversized",
+  "stream.flow_window_update_queued",
+  "stream.peer_streams_credit_queued",
 ];
 
 const _: () = assert!(MARKS.len() <= 128);
@@ -95,6 +105,26 @@ pub(crate) const MARK_RECOVERY_OPTIMISTIC_ACK_REJECTED: u128 = 1 << 14;
 pub(crate) const MARK_RECOVERY_RETRY_RESET: u128 = 1 << 15;
 #[allow(dead_code)]
 pub(crate) const MARK_RECOVERY_NEW_PATH_RESET: u128 = 1 << 16;
+#[allow(dead_code)]
+pub(crate) const MARK_STREAM_PEER_IMPLICIT_OPEN: u128 = 1 << 17;
+#[allow(dead_code)]
+pub(crate) const MARK_STREAM_RECLAIMED: u128 = 1 << 18;
+#[allow(dead_code)]
+pub(crate) const MARK_STREAM_EARLY_DATA_BEGIN_AGAIN: u128 = 1 << 19;
+#[allow(dead_code)]
+pub(crate) const MARK_STREAM_CRYPTO_DISCARDED: u128 = 1 << 20;
+#[allow(dead_code)]
+pub(crate) const MARK_STREAM_RETRANSMIT_WRITTEN: u128 = 1 << 21;
+#[allow(dead_code)]
+pub(crate) const MARK_STREAM_FIN_BEFORE_LAST_BYTES: u128 = 1 << 22;
+#[allow(dead_code)]
+pub(crate) const MARK_STREAM_RESET_CREDITS_WINDOW: u128 = 1 << 23;
+#[allow(dead_code)]
+pub(crate) const MARK_STREAM_DATAGRAM_DROPPED_OVERSIZED: u128 = 1 << 24;
+#[allow(dead_code)]
+pub(crate) const MARK_STREAM_FLOW_WINDOW_UPDATE_QUEUED: u128 = 1 << 25;
+#[allow(dead_code)]
+pub(crate) const MARK_STREAM_PEER_STREAMS_CREDIT_QUEUED: u128 = 1 << 26;
 
 /// Architecture-independent 64-bit FNV-1a state digester.
 ///

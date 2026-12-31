@@ -184,25 +184,15 @@ fn decode_padded_flight(
   msg: &[u8],
 ) -> Result<qp::transport_parameters::TransportParameters, qp::TransportError> {
   if msg.len() < 4 {
-    return Err(qp::TransportError::new(
-      qp::TransportErrorCode::TRANSPORT_PARAMETER_ERROR,
-      "truncated plain flight".to_owned(),
-    ));
+    return Err(qp::transport_parameters::Error::Malformed.into());
   }
   let len = u32::from_be_bytes([msg[0], msg[1], msg[2], msg[3]]) as usize;
   if 4 + len > msg.len() {
-    return Err(qp::TransportError::new(
-      qp::TransportErrorCode::TRANSPORT_PARAMETER_ERROR,
-      "plain flight params length out of bounds".to_owned(),
-    ));
+    return Err(qp::transport_parameters::Error::Malformed.into());
   }
   let mut slice = &msg[4..4 + len];
-  qp::transport_parameters::TransportParameters::read(side, &mut slice).map_err(|e| {
-    qp::TransportError::new(
-      qp::TransportErrorCode::TRANSPORT_PARAMETER_ERROR,
-      format!("{e}"),
-    )
-  })
+  qp::transport_parameters::TransportParameters::read(side, &mut slice)
+    .map_err(qp::TransportError::from)
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]

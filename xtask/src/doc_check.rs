@@ -502,6 +502,7 @@ fn callee_problems(item: &str, file: &str, modules: &HashMap<String, String>) ->
       }
       continue;
     }
+    let comment = "//";
     if matches!(module_half(modules, &path), ModuleHalf::Absent) {
       let module = path.rsplit("::").nth(1).unwrap_or_default();
       problems.push(format!(
@@ -509,7 +510,7 @@ fn callee_problems(item: &str, file: &str, modules: &HashMap<String, String>) ->
          `{module}`, but `{module}` never names `{name}`.\n  \
          Name the module that declares it, or — if the mention is deliberate \
          contrast — mark it:\n  \
-         `// gate-exempt: {path} — <why this path is written this way>`"
+         `{comment} gate-exempt: {path} — <why this path is written this way>`"
       ));
     }
     if !names_identifier(used, &name) {
@@ -517,7 +518,7 @@ fn callee_problems(item: &str, file: &str, modules: &HashMap<String, String>) ->
         "the comment names `{path}`, asserting it is what this item uses, but \
          the item never names `{name}`.\n  \
          If the mention is deliberate contrast, mark it:\n  \
-         `// gate-exempt: {path} — <why this is not the one called>`"
+         `{comment} gate-exempt: {path} — <why this is not the one called>`"
       ));
     }
   }

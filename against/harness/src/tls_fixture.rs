@@ -84,6 +84,7 @@ impl TlsFixture {
     let cert_der: CertificateDer<'static> = cert.der().clone().into_owned();
     let key_der = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(FIXED_ED25519_PKCS8.to_vec()));
 
+    #[allow(deprecated)]
     let mut provider = rustls::crypto::ring::default_provider();
     provider.secure_random = &SEEDED_RNG;
     let provider = Arc::new(provider);

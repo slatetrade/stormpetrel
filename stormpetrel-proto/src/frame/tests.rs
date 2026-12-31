@@ -55,6 +55,30 @@ fn ack_ranges_validate_on_decode_and_iterate_highest_down() {
 }
 
 #[test]
+fn ack_truncated_reports_exact_minimum_missing_octets() {
+  // 1 additional range announced, 0 octets remaining -> needs at least 2.
+  assert_eq!(
+    decode_frame(&[0x02, 0x05, 0x00, 0x01, 0x00]),
+    Err(FrameError::Truncated(TruncatedDetail::new(2)))
+  );
+  // 1 additional range announced, 1 octet remaining -> needs at least 2*1 - 1 = 1.
+  assert_eq!(
+    decode_frame(&[0x02, 0x05, 0x00, 0x01, 0x00, 0x00]),
+    Err(FrameError::Truncated(TruncatedDetail::new(1)))
+  );
+  // 2 additional ranges announced, 3 octets remaining -> needs at least 2*2 - 3 = 1.
+  assert_eq!(
+    decode_frame(&[0x02, 0x0a, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00]),
+    Err(FrameError::Truncated(TruncatedDetail::new(1)))
+  );
+  // 3 additional ranges announced, 1 octet remaining -> needs at least 2*3 - 1 = 5.
+  assert_eq!(
+    decode_frame(&[0x02, 0x10, 0x00, 0x03, 0x00, 0x00]),
+    Err(FrameError::Truncated(TruncatedDetail::new(5)))
+  );
+}
+
+#[test]
 fn stream_and_crypto_max_data_len_boundaries() {
   // STREAM(id=0, off=0, with_length=true): fixed prefix = 1(type) + 1(id) = 2 bytes.
   assert_eq!(StreamFrame::max_data_len(0, 0, true, 0), None);

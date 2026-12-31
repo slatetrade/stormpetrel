@@ -3,16 +3,19 @@
 
 use std::alloc::Allocator;
 
-use crate::stream::{
-  send::{
-    MAX_CRYPTO_ITEM_LEN, MAX_STREAM_ITEM_LEN, MIN_NEW_FRAME_ROOM, crypto_frame_len,
-    encode_crypto_frame_slices, encode_stream_frame_slices, max_crypto_payload, max_stream_payload,
-    stream_frame_len,
+use crate::{
+  stream::{
+    send::{
+      MAX_CRYPTO_ITEM_LEN, MAX_STREAM_ITEM_LEN, MIN_NEW_FRAME_ROOM, crypto_frame_len,
+      encode_crypto_frame_slices, encode_stream_frame_slices, max_crypto_payload,
+      max_stream_payload, stream_frame_len,
+    },
+    types::{
+      CryptoError, DatagramError, Held, Item, Level, NONE, SendError, StreamId, crypto_level,
+      crypto_place,
+    },
   },
-  types::{
-    CryptoError, DatagramError, Held, Item, Level, NONE, SendError, StreamId, crypto_level,
-    crypto_place,
-  },
+  varint,
 };
 
 #[cfg(feature = "simulation")]

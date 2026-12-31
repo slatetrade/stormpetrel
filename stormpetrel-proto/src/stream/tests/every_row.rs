@@ -12,10 +12,7 @@ use crate::{
   recovery::{Fate, Recovery, Sent},
   stream::{
     Streams,
-    types::{
-      CryptoError, DatagramError, Item, Level, OpenError, PeerLimits, SendError, StreamEvent,
-      StreamId,
-    },
+    types::{CryptoError, DatagramError, Item, Level, OpenError, SendError, StreamEvent, StreamId},
   },
   time::Time,
 };

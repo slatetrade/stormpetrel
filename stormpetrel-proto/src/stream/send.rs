@@ -440,7 +440,7 @@ impl<A: Allocator> WaitQueues<A> {
   /// Ensures `level`'s wait queue can accept `more` items without reallocating later.
   #[inline]
   pub(crate) fn ensure_places(&mut self, level: Level, more: usize) -> Result<(), NoMemory> {
-    let Some(q) = self.queues.get_mut(level.as_usize()) else {
+    let Some(q) = self.queues.get_mut(level.index()) else {
       return Err(NoMemory);
     };
     if q.has_places(more) {
@@ -455,20 +455,20 @@ impl<A: Allocator> WaitQueues<A> {
   pub(crate) fn push(&mut self, level: Level, item: Item) -> bool {
     self
       .queues
-      .get_mut(level.as_usize())
+      .get_mut(level.index())
       .is_some_and(|q| q.push_back(item))
   }
 
   /// Peeks at the oldest waiting item in `level`.
   #[inline]
   pub(crate) fn front(&self, level: Level) -> Option<Item> {
-    self.queues.get(level.as_usize())?.get(0).copied()
+    self.queues.get(level.index())?.get(0).copied()
   }
 
   /// Pops the oldest waiting item in `level`.
   #[inline]
   pub(crate) fn pop(&mut self, level: Level) -> Option<Item> {
-    self.queues.get_mut(level.as_usize())?.pop_front()
+    self.queues.get_mut(level.index())?.pop_front()
   }
 
   /// Returns `true` if `level` has at least one waiting item.
@@ -476,33 +476,33 @@ impl<A: Allocator> WaitQueues<A> {
   pub(crate) fn has_waiting(&self, level: Level) -> bool {
     self
       .queues
-      .get(level.as_usize())
+      .get(level.index())
       .is_some_and(|q| !q.is_empty())
   }
 
   /// Returns how many items currently wait in `level`.
   #[inline]
   pub(crate) fn len(&self, level: Level) -> usize {
-    self.queues.get(level.as_usize()).map_or(0, Ring::len)
+    self.queues.get(level.index()).map_or(0, Ring::len)
   }
 
   /// Inspects waiting item `at` in `level` without removing it (for tests).
   #[cfg(test)]
   #[inline]
   pub(crate) fn get(&self, level: Level, at: usize) -> Option<Item> {
-    self.queues.get(level.as_usize())?.get(at).copied()
+    self.queues.get(level.index())?.get(at).copied()
   }
 
   /// Clears every item in `level`.
   pub(crate) fn clear_level(&mut self, level: Level) {
-    if let Some(q) = self.queues.get_mut(level.as_usize()) {
+    if let Some(q) = self.queues.get_mut(level.index()) {
       while q.pop_front().is_some() {}
     }
   }
 
   /// Removes every item matching `pred` from `level`, preserving FIFO order of the rest.
   pub(crate) fn retain_level(&mut self, level: Level, mut pred: impl FnMut(Item) -> bool) {
-    let Some(q) = self.queues.get_mut(level.as_usize()) else {
+    let Some(q) = self.queues.get_mut(level.index()) else {
       return;
     };
     let n = q.len();

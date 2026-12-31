@@ -148,9 +148,10 @@ pub(crate) const fn datagram_frame_len(payload_len: usize) -> Option<usize> {
   if payload_u64 > varint::MAX {
     return None;
   }
-  1usize
-    .checked_add(varint::len_of(payload_u64))?
-    .checked_add(payload_len)
+  let Some(hdr) = 1usize.checked_add(varint::len_of(payload_u64)) else {
+    return None;
+  };
+  hdr.checked_add(payload_len)
 }
 
 impl<B: AsRef<[u8]>, A: Allocator> DatagramQueue<B, A> {

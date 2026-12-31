@@ -298,7 +298,7 @@ impl<A: Allocator> RecvPool<A> {
       idx
     };
     let row_idx = match crypto {
-      Some(lvl) if self.crypto_rows_ready => lvl.as_usize(),
+      Some(lvl) if self.crypto_rows_ready => lvl.index(),
       None if state.row != NONE => usize::try_from(state.row).ok()?,
       _ => return None,
     };
@@ -648,7 +648,7 @@ impl<A: Allocator> RecvPool<A> {
         self.bounds.stream_row_len
       };
       let base = match crypto {
-        Some(lvl) if self.crypto_rows_ready => Some(lvl.as_usize().saturating_mul(row_len)),
+        Some(lvl) if self.crypto_rows_ready => Some(lvl.index().saturating_mul(row_len)),
         None if state.row != NONE => usize::try_from(state.row)
           .ok()
           .map(|r| r.saturating_mul(row_len)),

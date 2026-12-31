@@ -554,7 +554,6 @@ impl<B, A: Allocator> Streams<B, A> {
     let Some(place) = self.stores.find(stream, self.is_client) else {
       return 0;
     };
-    let _ = self.control.ensure_places(2);
     let Some((_, s)) = self.stores.get_mut(place) else {
       return 0;
     };

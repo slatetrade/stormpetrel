@@ -25,7 +25,8 @@ include = [
 default = ["std"]
 std = ["thiserror/default"]
 alloc = []
-# Public hooks for deterministic simulation (`check`, `digest`, `marks`, `MARKS`).
+# Public hooks for deterministic simulation (`check`, `digest`, `marks`, `MARKS`), and
+# `Plain`, keys that protect nothing.
 # Exempt from semver and free to change in any version; compiles away completely
 # (0 bytes, 0 instructions) when disabled.
 simulation = []

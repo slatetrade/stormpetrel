@@ -188,7 +188,7 @@ impl<'a> InitialHeader<'a> {
     let total = pn_len
       .checked_add(pay_len)
       .ok_or(PacketError::InvalidLength)?;
-    if total < MIN_LONG_HEADER_LENGTH || total > varint::MAX {
+    if !(MIN_LONG_HEADER_LENGTH..=varint::MAX).contains(&total) {
       return Err(PacketError::InvalidLength);
     }
     Ok(total)
@@ -305,7 +305,7 @@ impl LongHeader {
     let total = pn_len
       .checked_add(pay_len)
       .ok_or(PacketError::InvalidLength)?;
-    if total < MIN_LONG_HEADER_LENGTH || total > varint::MAX {
+    if !(MIN_LONG_HEADER_LENGTH..=varint::MAX).contains(&total) {
       return Err(PacketError::InvalidLength);
     }
     Ok(total)

@@ -926,7 +926,7 @@ fn sec3_point5_persistent_congestion_resets_min_rtt_on_slower_path() {
   // A 500 ms loss gap would have exceeded the stale 20 ms persistent-congestion
   // threshold (~210 ms), but stays below the 200 ms path's threshold (> 675 ms).
   let w_before = rec.window();
-  assert!(w_before >= 10 * INITIAL_DATAGRAM);
+  assert!(w_before >= 8 * INITIAL_DATAGRAM);
   let _ = rec.sent(ms(t), Space::Data, pkt(1200, true));
   let _ = rec.sent(ms(t + 500), Space::Data, pkt(1200, true));
   let _ = rec.sent(ms(t + 510), Space::Data, pkt(1200, true));

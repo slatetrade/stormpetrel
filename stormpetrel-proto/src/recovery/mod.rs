@@ -18,7 +18,7 @@ use crate::{
 
 use self::{
   congestion::Congestion,
-  pace::{Pacer, duration_from_ns},
+  pace::{Pacer, clamp_u64, duration_from_ns},
 };
 
 #[cfg(feature = "simulation")]
@@ -487,7 +487,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
 
   /// Updates the maximum datagram payload size in octets.
   pub(crate) fn set_datagram(&mut self, datagram: u64) {
-    let clamped = datagram.clamp(1, u64::from(u16::MAX));
+    let clamped = clamp_u64(datagram, 1, u64::from(u16::MAX));
     self.datagram = clamped;
     let before_traffic = !self.has_sent;
     self.congestion.set_datagram(clamped, before_traffic);

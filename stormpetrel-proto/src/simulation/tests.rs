@@ -62,7 +62,7 @@ fn received_check_digest_and_marks() {
   let mut a = Received::new(Space::Data);
   let mut b = Received::new(Space::Data);
   for (t, pn, el, ecn) in [
-    (1 * MS, 0, true, EcnCodepoint::NotEct),
+    (MS, 0, true, EcnCodepoint::NotEct),
     (2 * MS, 5, true, EcnCodepoint::Ect0),
     (3 * MS, 2, false, EcnCodepoint::Ce),
   ] {
@@ -144,7 +144,7 @@ fn recovery_all_marks_are_reachable_and_named() {
 
   // Received marks (0, 1, 2).
   let mut rx = Received::new(Space::Data);
-  rx.insert(Time::from_nanos(1 * MS), 10, true, EcnCodepoint::Ce);
+  rx.insert(Time::from_nanos(MS), 10, true, EcnCodepoint::Ce);
   for i in 0..33u64 {
     rx.insert(
       Time::from_nanos((10 + i) * MS),

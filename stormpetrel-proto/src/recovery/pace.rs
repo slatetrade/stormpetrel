@@ -66,7 +66,7 @@ impl Pacer {
         .unwrap_or(u128::from(max_cap));
       u64::try_from(scaled).unwrap_or(max_cap)
     };
-    raw.clamp(min_cap, max_cap)
+    clamp_u64(raw, min_cap, max_cap)
   }
 
   /// Refills tokens up to the current capacity based on elapsed time since
@@ -166,6 +166,20 @@ impl Pacer {
   pub(crate) fn digest(&self, h: &mut Hasher) {
     h.write_u64(self.tokens);
     h.write_opt_time(self.prev);
+  }
+}
+
+/// Clamps `val` to `[lo, hi]` without `Ord::clamp`'s panic branch when the
+/// caller upholds `lo <= hi`.
+#[inline]
+#[allow(clippy::manual_clamp)]
+pub(crate) const fn clamp_u64(val: u64, lo: u64, hi: u64) -> u64 {
+  if val < lo {
+    lo
+  } else if val > hi {
+    hi
+  } else {
+    val
   }
 }
 

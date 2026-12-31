@@ -34,6 +34,19 @@ pub(crate) const fn min_window(datagram: u64) -> u64 {
   datagram.saturating_mul(2)
 }
 
+/// Euclidean division of `num` by a strictly positive divisor `den > 0`
+/// without `i128::checked_div_euclid`'s overflow branch.
+#[inline]
+const fn div_euclid_pos_i128(num: i128, den: i128) -> i128 {
+  let Some(q) = num.checked_div(den) else {
+    return 0;
+  };
+  let Some(r) = num.checked_rem(den) else {
+    return 0;
+  };
+  if r < 0 { q.saturating_sub(1) } else { q }
+}
+
 /// Clamps `val` to `[lo, hi]` without `Ord::clamp`'s panic branch when the
 /// caller upholds `lo <= hi`.
 #[inline]
@@ -289,6 +302,7 @@ impl NewReno {
     self.recovery_start.is_some_and(|start| sent_at <= start)
   }
 
+  #[inline]
   pub(crate) fn on_ack(&mut self, bytes: u64, sent_at: Time) {
     if self.app_limited || self.in_recovery(sent_at) {
       return;
@@ -304,6 +318,7 @@ impl NewReno {
     }
   }
 
+  #[inline]
   pub(crate) fn on_congestion_event(&mut self, sent_at: Time, now: Time) {
     if self.in_recovery(sent_at) {
       return;
@@ -400,6 +415,7 @@ impl Cubic {
     }
   }
 
+  #[inline]
   pub(crate) fn on_ack(&mut self, bytes: u64, sent_at: Time, now: Time, smoothed: Duration) {
     if self.app_limited {
       if self.idle_since.is_none() {
@@ -463,7 +479,7 @@ impl Cubic {
       .and_then(|v| v.checked_mul(i128::from(d)));
     let target_i128 = match cube_term {
       Some(v) => {
-        let delta = v.checked_div_euclid(CUBIC_TARGET_DIV).unwrap_or(0);
+        let delta = div_euclid_pos_i128(v, CUBIC_TARGET_DIV);
         clamp_i128(
           i128::from(self.w_max).saturating_add(delta),
           min_target,
@@ -503,6 +519,7 @@ impl Cubic {
     self.window = self.window.saturating_add(cubic_gain).max(self.w_est);
   }
 
+  #[inline]
   pub(crate) fn on_congestion_event(&mut self, sent_at: Time, now: Time) {
     if self.in_recovery(sent_at) {
       return;

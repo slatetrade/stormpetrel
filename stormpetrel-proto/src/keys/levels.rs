@@ -174,7 +174,7 @@ impl<C: Crypto> Levels<C> {
   }
 
   /// Opens one packet in place. Its number begins at `at`, and `largest` is the largest one that
-  /// has opened in its space.
+  /// has opened in its space. `pto` is the probe timeout as it is now, without any backoff.
   ///
   /// It is one way without a side door (RFC 9001 §9.5): the mask comes off, the number is read, a
   /// key is chosen, and the payload is opened, always and once. Only then is anything looked at.

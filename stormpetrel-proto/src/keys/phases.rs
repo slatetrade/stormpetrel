@@ -152,9 +152,9 @@ impl<P: PacketKeys, H: HeaderKeys> DataKeys<P, H> {
   /// Returns the keys that a packet with this phase and number is tried with (RFC 9001 §6.5), and
   /// whose they are.
   ///
-  /// Old and next have the same phase, and every number that `now` has opened lies between
-  /// theirs. The highest one is taken, because then the most of what breaks the order of the
-  /// numbers opens, and is seen.
+  /// Old and next have the same phase, and every number that `now` has opened lies between theirs,
+  /// so any of them tells the two apart. It is the highest one here: of the packets that break
+  /// this order the most open then, and end the connection as they have to.
   ///
   /// It is `None` if the right ones are not there. The packet is tried with those in use then,
   /// which cannot open it, so that nobody sees by the time it takes why it was refused

@@ -84,8 +84,8 @@ impl fmt::Debug for Token {
 }
 
 /// A token that we have made for a Retry does not hold. The client takes no second Retry, so the
-/// attempt ends with [`TransportError::InvalidToken`](crate::TransportError::InvalidToken)
-/// (RFC 9000 §8.1.2).
+/// attempt ends with [`TransportError::InvalidToken`](crate::TransportError::InvalidToken), if
+/// nothing else is wrong with the packet (RFC 9000 §8.1.2).
 #[derive(Debug, Copy, Clone, Eq, PartialEq, thiserror::Error)]
 #[error("the token of a Retry does not hold")]
 pub struct InvalidToken;

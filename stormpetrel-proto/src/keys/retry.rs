@@ -21,8 +21,8 @@ pub const RETRY_NONCE: [u8; 12] = [
 /// packets (RFC 9000 §8.1.2), beside a piece of the handshake.
 pub(crate) const MAX_RETRY_TOKEN_LEN: usize = 512;
 
-/// The longest Retry, without its tag, that is looked at: about what one Ethernet frame holds. In a
-/// longer one the token would not fit into any packet of the client's.
+/// The longest Retry, without its tag, that is looked at: about what one Ethernet frame holds. The
+/// token of a longer one would hardly fit into a packet of the client's.
 const MAX_RETRY_LEN: usize = 1_472;
 
 /// Why a client does not go on with a Retry.

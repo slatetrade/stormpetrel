@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- The traits `Crypto`, `PacketKeys` and `HeaderKeys`: what the core asks of a cryptographic library (RFC 9001 §5 and §6). The crate has none of its own.
+- `write_token` and `read_token`: the tokens with which a server validates the address of a client, for a Retry and for a later connection (RFC 9000 §8.1).
+- `ProtectedPacket::packet_type`.
+- Behind the feature `simulation`: `Plain`, keys for simulations and fuzzers that protect nothing.
+
 ## 0.0.1
 
 Initial release of the `stormpetrel-proto` QUIC wire codec (`no_std`, no-alloc capable, `#![forbid(unsafe_code)]`, link-checked panic-free):

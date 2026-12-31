@@ -83,8 +83,10 @@ fn two_endpoints_that_answer_each_other_fall_silent() {
       };
       len = next;
       answers += 1;
+      // From 60 octets down to 21, one by one.
+      assert!(answers <= 40, "{start}: they never stop");
     }
-    assert!(answers <= 40 && len <= 21, "{start}: {answers}");
+    assert!(len <= 21, "{start}: {len}");
   }
 }
 

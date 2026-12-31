@@ -43,7 +43,7 @@ const fn spare(first: u8) -> u32 {
 }
 
 /// Puts `mask` on the number that begins at `at`, or takes it off, and returns the four octets
-/// from there on.
+/// from there on, whose last `spare` bits are not the number's.
 ///
 /// All four are read and written, however long the number is, so that its length does not show in
 /// the time that this takes (RFC 9001 §9.5). They are always there, for the sample lies behind them.
@@ -116,6 +116,9 @@ impl Opened {
 }
 
 /// Why a packet has not opened.
+///
+/// If it was the first one of its datagram, the datagram may be a reset, whichever of the first
+/// three it is (RFC 9000 §10.3.1).
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub(crate) enum Unopened {
   /// There are no keys for it: not yet, or not any more. The packet is as it came.

@@ -9,6 +9,9 @@ Sans-I/O QUIC protocol core. Today it implements the QUIC wire codec of RFC 9000
 - Frame decoding, validation, classification, and encoding for all RFC 9000 §19 frames and RFC 9221 `DATAGRAM` frames, with `PADDING` run merging and an infallible descending `ACK` range iterator.
 - Transport parameter decoding and encoding for all RFC 9000 §18.2 parameters and RFC 9221 `max_datagram_frame_size`, with allocation-free duplicate detection, role checks, seeded ordering, and reserved parameter emission (RFC 9000 §18.1).
 - Transport error codes (RFC 9000 §20.1, including `CRYPTO_ERROR` `0x0100..=0x01ff`).
+- What is asked of a cryptographic library, the trait `Crypto`: there is no cryptography in this crate. And the tokens with which a server validates an address, written and read (RFC 9000 §8.1).
+
+Behind these, and not public yet: which packets have come, which are lost and how much may go (RFC 9002, RFC 9438), and the keys of a connection: packets sealed and opened, keys that change, the tag of a Retry, and resets without a state (RFC 9001 §5 and §6, RFC 9000 §10.3).
 
 The crate is `no_std`, allocation-free, `forbid(unsafe_code)`, and link-checked panic-free.
 

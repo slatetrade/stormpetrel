@@ -1,18 +1,18 @@
-//! Cleartext deterministic crypto implementation for `quinn-proto`.
-//!
-//! Included once per `quinn-proto` version module (`v011`, `main_git`), where
-//! `qp` is the version's `quinn_proto` crate and `CidArg<'a>` abstracts the
-//! `&ConnectionId` vs `ConnectionId` parameter difference.
-//!
-//! Handshake message sizes match a realistic TLS 1.3 QUIC exchange:
-//! - Client Initial flight: 300 octets (carrying client `TransportParameters`).
-//! - Server Initial flight: 100 octets (transitions to Handshake keys).
-//! - Server Handshake flight: 2,500 octets (carrying server `TransportParameters`
-//!   and padding matching a two-certificate chain; transitions to 1-RTT keys).
-//! - Client Handshake Finished: 36 octets (transitions client to 1-RTT keys).
-//!
-//! Packet protection uses a 16-octet deterministic checksum tag; header
-//! protection uses an all-zero mask so protocol logic alone is measured.
+// Cleartext deterministic crypto implementation for `quinn-proto`.
+//
+// Included once per `quinn-proto` version module (`v011`, `main_git`), where
+// `qp` is the version's `quinn_proto` crate and `CidArg<'a>` abstracts the
+// `&ConnectionId` vs `ConnectionId` parameter difference.
+//
+// Handshake message sizes match a realistic TLS 1.3 QUIC exchange:
+// - Client Initial flight: 300 octets (carrying client `TransportParameters`).
+// - Server Initial flight: 100 octets (transitions to Handshake keys).
+// - Server Handshake flight: 2,500 octets (carrying server `TransportParameters`
+//   and padding matching a two-certificate chain; transitions to 1-RTT keys).
+// - Client Handshake Finished: 36 octets (transitions client to 1-RTT keys).
+//
+// Packet protection uses a 16-octet deterministic checksum tag; header
+// protection uses an all-zero mask so protocol logic alone is measured.
 
 const CLIENT_HELLO_LEN: usize = 300;
 const SERVER_HELLO_LEN: usize = 100;
@@ -184,19 +184,25 @@ fn decode_padded_flight(
   msg: &[u8],
 ) -> Result<qp::transport_parameters::TransportParameters, qp::TransportError> {
   if msg.len() < 4 {
-    return Err(qp::TransportError::TRANSPORT_PARAMETER_ERROR(
+    return Err(qp::TransportError::new(
+      qp::TransportErrorCode::TRANSPORT_PARAMETER_ERROR,
       "truncated plain flight".to_owned(),
     ));
   }
   let len = u32::from_be_bytes([msg[0], msg[1], msg[2], msg[3]]) as usize;
   if 4 + len > msg.len() {
-    return Err(qp::TransportError::TRANSPORT_PARAMETER_ERROR(
+    return Err(qp::TransportError::new(
+      qp::TransportErrorCode::TRANSPORT_PARAMETER_ERROR,
       "plain flight params length out of bounds".to_owned(),
     ));
   }
   let mut slice = &msg[4..4 + len];
-  qp::transport_parameters::TransportParameters::read(side, &mut slice)
-    .map_err(|e| qp::TransportError::TRANSPORT_PARAMETER_ERROR(format!("{e}")))
+  qp::transport_parameters::TransportParameters::read(side, &mut slice).map_err(|e| {
+    qp::TransportError::new(
+      qp::TransportErrorCode::TRANSPORT_PARAMETER_ERROR,
+      format!("{e}"),
+    )
+  })
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]

@@ -81,11 +81,11 @@ jobs:
       - name: cargo doc with docsrs cfg, all features
         env:
           RUSTDOCFLAGS: --cfg docsrs -Dwarnings
-        run: cargo doc --workspace --all-features --no-deps
+        run: cargo doc --workspace --exclude xtask --all-features --no-deps
       - name: cargo doc with docsrs cfg, default features
         env:
           RUSTDOCFLAGS: --cfg docsrs -Dwarnings
-        run: cargo doc --workspace --no-deps
+        run: cargo doc --workspace --exclude xtask --no-deps
       - name: cargo doc with docsrs cfg, bare no_std tier
         env:
           RUSTDOCFLAGS: --cfg docsrs -Dwarnings

@@ -20,8 +20,11 @@ use s2n_codec::{
 use s2n_quic_core::{
   connection::id::{ConnectionInfo, UnboundedId, Validator},
   crypto::{
-    HandshakeHeaderKey, InitialHeaderKey, OneRttHeaderKey, ZeroRttHeaderKey,
+    HandshakeHeaderKey, InitialHeaderKey, Key as S2nKey, OneRttHeaderKey, OneRttKey,
+    ZeroRttHeaderKey,
     header_crypto::{HeaderKey, HeaderProtectionMask},
+    packet_protection, scatter,
+    tls::CipherSuite,
   },
   frame::{self as s2n_frame, Frame as S2nFrame, FrameMut as S2nFrameMut, ack::AckRanges},
   inet::SocketAddress as S2nSocketAddr,
@@ -149,6 +152,51 @@ impl InitialHeaderKey for ZeroHeaderKey {}
 impl HandshakeHeaderKey for ZeroHeaderKey {}
 impl ZeroRttHeaderKey for ZeroHeaderKey {}
 impl OneRttHeaderKey for ZeroHeaderKey {}
+
+struct ZeroPacketKey;
+
+impl S2nKey for ZeroPacketKey {
+  fn decrypt(
+    &self,
+    _packet_number: u64,
+    _header: &[u8],
+    _payload: &mut [u8],
+  ) -> Result<(), packet_protection::Error> {
+    Ok(())
+  }
+
+  fn encrypt(
+    &mut self,
+    _packet_number: u64,
+    _header: &[u8],
+    payload: &mut scatter::Buffer<'_>,
+  ) -> Result<(), packet_protection::Error> {
+    payload.flatten();
+    Ok(())
+  }
+
+  fn tag_len(&self) -> usize {
+    0
+  }
+
+  fn aead_confidentiality_limit(&self) -> u64 {
+    u64::MAX
+  }
+
+  fn aead_integrity_limit(&self) -> u64 {
+    u64::MAX
+  }
+
+  fn cipher_suite(&self) -> CipherSuite {
+    CipherSuite::Unknown
+  }
+}
+
+impl OneRttKey for ZeroPacketKey {
+  fn derive_next_key(&self) -> Self {
+    Self
+  }
+}
 
 #[derive(Debug)]
 struct SliceAckRanges<'a>(&'a [RangeInclusive<S2nVarInt>]);
@@ -490,14 +538,18 @@ fn run_loop(engine: CodecEngine, row: CodecRow, fx: &Fixtures, iters: usize) -> 
           S2nProtectedPacket::decode(DecoderBufferMut::new(&mut scratch), &info, &validator)
             .unwrap();
         if let S2nProtectedPacket::Short(short) = pkt {
-          let u = short.unprotect(&ZeroHeaderKey, largest).unwrap();
+          let u = short
+            .unprotect(&ZeroHeaderKey, largest)
+            .unwrap()
+            .decrypt(&ZeroPacketKey)
+            .unwrap();
           acc = acc.wrapping_add(u.packet_number.as_u64());
           let mut pbuf = u.payload;
           while !pbuf.is_empty() {
             let (frame, rest) = S2nFrameMut::decode_mut(pbuf).unwrap();
             match frame {
               S2nFrame::Ack(ack) => {
-                for r in ack.ack_ranges() {
+                for r in ack.ack_ranges.ack_ranges() {
                   acc = acc
                     .wrapping_add(r.start().as_u64())
                     .wrapping_add(r.end().as_u64());
@@ -507,7 +559,7 @@ fn run_loop(engine: CodecEngine, row: CodecRow, fx: &Fixtures, iters: usize) -> 
                 acc = acc
                   .wrapping_add(st.stream_id.as_u64())
                   .wrapping_add(st.offset.as_u64())
-                  .wrapping_add(st.data.len() as u64);
+                  .wrapping_add(st.data.as_less_safe_slice().len() as u64);
               }
               _ => {}
             }
@@ -530,19 +582,19 @@ fn run_loop(engine: CodecEngine, row: CodecRow, fx: &Fixtures, iters: usize) -> 
         s2n_varint(80)..=s2n_varint(86),
         s2n_varint(70)..=s2n_varint(76),
       ];
-      let ack = S2nFrame::Ack(s2n_frame::Ack {
+      let ack = s2n_frame::Ack {
         ack_delay: s2n_varint(25),
         ack_ranges: SliceAckRanges(&ranges),
         ecn_counts: None,
-      });
+      };
       let data = [0x5au8; 1_150];
-      let stream = S2nFrame::Stream(s2n_frame::Stream {
+      let stream = s2n_frame::Stream {
         stream_id: s2n_varint(4),
         offset: s2n_varint(65_536),
         is_last_frame: false,
         is_fin: false,
         data: &data[..],
-      });
+      };
       let mut payload_buf = [0u8; 1_452];
       let mut pkt_buf = [0u8; 1_452];
       let mut acc = 0u64;
@@ -660,7 +712,8 @@ fn run_loop(engine: CodecEngine, row: CodecRow, fx: &Fixtures, iters: usize) -> 
           &mut slice,
         )
         .unwrap();
-        acc = acc.wrapping_add(tp.initial_max_data.into_inner());
+        black_box(tp);
+        acc = acc.wrapping_add((fx.params_wire.len() - slice.len()) as u64);
       }
       acc
     }
@@ -728,7 +781,8 @@ fn run_loop(engine: CodecEngine, row: CodecRow, fx: &Fixtures, iters: usize) -> 
           &mut slice,
         )
         .unwrap();
-        acc = acc.wrapping_add(tp.initial_max_data.into_inner());
+        black_box(tp);
+        acc = acc.wrapping_add((fx.params_wire.len() - slice.len()) as u64);
       }
       acc
     }

@@ -26,7 +26,7 @@ def run_cmd(cmd, **kwargs):
     if done.returncode != 0:
         raise RuntimeError(
             f"command failed ({done.returncode}): {' '.join(cmd)}\n"
-            f"stdout:\n{done.stdout[-2000:]}\nstderr:\n{done.stderr[-2000:]}"
+            f"stdout:\n{done.stdout[-12000:]}\nstderr:\n{done.stderr[-12000:]}"
         )
     return done.stdout
 

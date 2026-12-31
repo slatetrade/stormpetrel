@@ -1006,7 +1006,7 @@ pub(crate) mod json {
     /// A non-negative, integral JSON number. rustdoc's item ids and
     /// `crate_id` are the only numbers this reader looks at, and both are
     /// always this shape.
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn as_u64(&self) -> Option<u64> {
       match self {
         Value::Number(value) if *value >= 0.0 && value.fract() == 0.0 => Some(*value as u64),

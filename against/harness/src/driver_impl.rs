@@ -1,8 +1,8 @@
-//! Shared `quinn-proto` workload driver.
-//!
-//! Included once per `quinn-proto` version module (`v011` and `main_git`),
-//! which provide `qp`, `CidArg<'a>`, `new_endpoint`, `make_rustls_client`, and
-//! `make_rustls_server`.
+// Shared `quinn-proto` workload driver.
+//
+// Included once per `quinn-proto` version module (`v011` and `main_git`),
+// which provide `qp`, `CidArg<'a>`, `new_endpoint`, `make_rustls_client`, and
+// `make_rustls_server`.
 
 use std::{
   collections::{HashMap, VecDeque},

@@ -74,8 +74,7 @@ impl TlsFixture {
     SEEDED_RNG.reset(seed);
 
     let key_pair =
-      rcgen::KeyPair::try_from(&PrivatePkcs8KeyDer::from(FIXED_ED25519_PKCS8.as_slice()))
-        .expect("fixed ed25519 pkcs8");
+      rcgen::KeyPair::try_from(FIXED_ED25519_PKCS8.as_slice()).expect("fixed ed25519 pkcs8");
     let mut params =
       rcgen::CertificateParams::new(vec!["localhost".to_owned()]).expect("certificate params");
     params.serial_number = Some(rcgen::SerialNumber::from(1u64));

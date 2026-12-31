@@ -61,7 +61,7 @@ mod gate {
   static GLOBAL: CountingGlobal = CountingGlobal;
 
   const ARENA_ALIGN: usize = 16;
-  const ARENA_BYTES: usize = 131_072;
+  const ARENA_BYTES: usize = 524_288;
 
   #[repr(align(16))]
   struct StaticStorage(UnsafeCell<[u8; ARENA_BYTES]>);
@@ -162,5 +162,29 @@ mod gate {
       "arena allocator was never invoked (test would be vacuous)"
     );
     assert!(bound > 0 && cursor.get() <= ARENA_BYTES);
+
+    // Reset arena cursor and verify Q3 streams + CRYPTO + datagrams with 0 global allocs.
+    cursor.set(0);
+    allocs.set(0);
+    GLOBAL_ALLOC_CALLS.store(0, Ordering::SeqCst);
+    COUNTING_THIS_THREAD.with(|flag| flag.set(true));
+    COUNTING_ENABLED.store(true, Ordering::SeqCst);
+
+    let res_q3 = stormpetrel_proto::__alloc_gate::exercise_q3_in(arena);
+
+    COUNTING_ENABLED.store(false, Ordering::SeqCst);
+    COUNTING_THIS_THREAD.with(|flag| flag.set(false));
+    let global_calls_q3 = GLOBAL_ALLOC_CALLS.load(Ordering::SeqCst);
+
+    let bound_q3 = res_q3.expect("Q3 static-arena exercise succeeded");
+    assert_eq!(
+      global_calls_q3, 0,
+      "expected 0 global allocator calls in Q3 over static-array arena, saw {global_calls_q3}"
+    );
+    assert!(
+      allocs.get() > 0,
+      "arena allocator was never invoked for Q3 (test would be vacuous)"
+    );
+    assert!(bound_q3 > 0 && cursor.get() <= ARENA_BYTES);
   }
 }

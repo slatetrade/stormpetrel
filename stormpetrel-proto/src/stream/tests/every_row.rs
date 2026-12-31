@@ -1,0 +1,1344 @@
+use std::{alloc::Global, vec, vec::Vec};
+
+use crate::{
+  Held, TransportError,
+  frame::{
+    CryptoFrame, DataBlockedFrame, Frame, MaxDataFrame, MaxStreamDataFrame, MaxStreamsFrame,
+    ResetStreamFrame, StopSendingFrame, StreamDataBlockedFrame, StreamDir, StreamFrame,
+    StreamsBlockedFrame, decode_payload,
+  },
+  limits::Limits,
+  received::Space,
+  recovery::{Fate, Recovery, Sent},
+  stream::{
+    Streams,
+    types::{
+      CryptoError, DatagramError, Item, Level, OpenError, PeerLimits, SendError, StreamEvent,
+      StreamId,
+    },
+  },
+  time::Time,
+};
+
+use super::{deliver_payload, make_pair, peer_limits_for};
+
+fn drain_events(s: &mut Streams<Vec<u8>, Global>) -> Vec<StreamEvent> {
+  let mut out = Vec::new();
+  while let Some(e) = s.poll_event() {
+    out.push(e);
+  }
+  out
+}
+
+// ── Section 2 table rows (settle) ────────────────────────────────────────────
+
+#[test]
+fn sec2_row1_octets_acked_and_last_octet_finishes_after_end() {
+  let limits = Limits::new().with_max_local_bidi_streams(4);
+  let mut s = Streams::with_reserved(true, limits, Global).unwrap();
+  s.peer_limits(peer_limits_for(65_536, 16_384, 4, 4, None))
+    .unwrap();
+  let id = s.open(StreamDir::Bidi).unwrap();
+  s.attach(id, 77);
+  s.send(id, vec![0xab; 2_000]).unwrap();
+  s.finish(id).unwrap();
+
+  // Packet 1 carries first 1,100 octets; packet 2 carries remaining 900 + End.
+  let mut items1 = Vec::new();
+  let mut out1 = [0u8; 1_120];
+  let n1 = s.write_new(Level::Data, &mut out1, |it| {
+    items1.push(it);
+    true
+  });
+  assert!(n1 > 0 && items1.len() == 1);
+
+  let mut items2 = Vec::new();
+  let mut out2 = [0u8; 1_120];
+  let n2 = s.write_new(Level::Data, &mut out2, |it| {
+    items2.push(it);
+    true
+  });
+  assert!(n2 > 0 && items2.len() == 2);
+  assert!(matches!(items2[1], Item::End(_)));
+
+  // Acknowledge packet 2 FIRST (End arrives while packet 1's 1,100 octets are still open).
+  for &it in &items2 {
+    s.settle(it, Fate::Acked);
+  }
+  assert!(
+    drain_events(&mut s).is_empty(),
+    "must not finish while octets remain open"
+  );
+  assert_eq!(
+    s.live_chunks(),
+    1,
+    "chunk must stay alive until all octets acked"
+  );
+
+  // Now acknowledge packet 1 (last open octet): Finished event must fire and chunk frees!
+  for &it in &items1 {
+    s.settle(it, Fate::Acked);
+  }
+  assert_eq!(
+    drain_events(&mut s),
+    vec![StreamEvent::Finished {
+      stream: id,
+      number: Some(77),
+    }]
+  );
+  assert_eq!(s.live_chunks(), 0);
+  assert_eq!(s.live_data_items(), 0);
+}
+
+#[test]
+fn sec2_row1_octets_lost_requeues_or_acks_when_reset() {
+  let limits = Limits::new().with_max_local_bidi_streams(4);
+  let mut s = Streams::with_reserved(true, limits, Global).unwrap();
+  s.peer_limits(peer_limits_for(65_536, 16_384, 4, 4, None))
+    .unwrap();
+  let id = s.open(StreamDir::Bidi).unwrap();
+  s.send(id, vec![1; 1_500]).unwrap();
+
+  let mut items = Vec::new();
+  let mut out = [0u8; 1_120];
+  assert!(
+    s.write_new(Level::Data, &mut out, |it| {
+      items.push(it);
+      true
+    }) > 0
+  );
+  assert_eq!(items.len(), 1);
+
+  // Lost before reset -> enters wait[Data].
+  s.settle(items[0], Fate::Lost);
+  assert!(s.has_waiting(Level::Data));
+
+  // Retransmit it, then reset stream, then lose it -> treated as acked (NOT re-queued).
+  let mut items_again = Vec::new();
+  assert!(
+    s.write_again(Level::Data, &mut out, |it| {
+      items_again.push(it);
+      true
+    }) > 0
+  );
+  assert_eq!(items_again, items);
+  assert!(!s.has_waiting(Level::Data));
+
+  assert!(s.reset(id, 9));
+  s.settle(items_again[0], Fate::Lost);
+  assert!(
+    !s.has_waiting(Level::Data),
+    "reset stream octets must not re-queue"
+  );
+  assert_eq!(s.live_chunks(), 0);
+  assert_eq!(s.live_data_items(), 0);
+}
+
+#[test]
+fn sec2_row2_end_acked_and_lost() {
+  let limits = Limits::new().with_max_local_uni_streams(4);
+  let mut s = Streams::with_reserved(true, limits, Global).unwrap();
+  s.peer_limits(peer_limits_for(65_536, 16_384, 4, 4, None))
+    .unwrap();
+  let id = s.open(StreamDir::Uni).unwrap();
+  s.finish(id).unwrap();
+
+  let mut items = Vec::new();
+  let mut out = [0u8; 64];
+  assert!(
+    s.write_new(Level::Data, &mut out, |it| {
+      items.push(it);
+      true
+    }) > 0
+  );
+  assert!(matches!(items[0], Item::End(_)));
+
+  // Lose End -> must wait again.
+  s.settle(items[0], Fate::Lost);
+  assert!(s.has_waiting(Level::Data));
+
+  let mut retrans = Vec::new();
+  assert!(
+    s.write_again(Level::Data, &mut out, |it| {
+      retrans.push(it);
+      true
+    }) > 0
+  );
+  assert_eq!(retrans, items);
+
+  // Ack End with 0 open octets -> Finished event; slot stays held until release().
+  s.settle(retrans[0], Fate::Acked);
+  assert_eq!(
+    drain_events(&mut s),
+    vec![StreamEvent::Finished {
+      stream: id,
+      number: None,
+    }]
+  );
+  assert_eq!(s.live_streams(), 1);
+  assert!(s.release(id));
+  assert_eq!(s.live_streams(), 0);
+}
+
+#[test]
+fn sec2_row3_reset_acked_and_lost() {
+  let limits = Limits::new().with_max_local_uni_streams(4);
+  let mut s = Streams::with_reserved(true, limits, Global).unwrap();
+  s.peer_limits(peer_limits_for(65_536, 16_384, 4, 4, None))
+    .unwrap();
+  let id = s.open(StreamDir::Uni).unwrap();
+  assert!(s.reset(id, 42));
+
+  let mut ctrl = Vec::new();
+  let mut out = [0u8; 64];
+  assert!(
+    s.write_control(&mut out, |it| {
+      ctrl.push(it);
+      true
+    }) > 0
+  );
+  assert!(matches!(ctrl[0], Item::Reset(_)));
+
+  // Lose Reset -> re-queues in control ring; stream stays alive.
+  s.settle(ctrl[0], Fate::Lost);
+  assert!(s.has_control());
+  assert_eq!(s.live_streams(), 1);
+
+  let mut ctrl2 = Vec::new();
+  assert!(
+    s.write_control(&mut out, |it| {
+      ctrl2.push(it);
+      true
+    }) > 0
+  );
+  // Ack Reset -> half ended (no Finished event); slot stays held until release().
+  s.settle(ctrl2[0], Fate::Acked);
+  assert!(drain_events(&mut s).is_empty());
+  assert_eq!(s.live_streams(), 1);
+  assert!(s.release(id));
+  assert_eq!(s.live_streams(), 0);
+}
+
+#[test]
+fn sec2_row4_stop_acked_and_lost_drops_if_peer_ended() {
+  let limits = Limits::new().with_max_peer_uni_streams(4);
+  let mut s: Streams<Vec<u8>, Global> = Streams::with_reserved(false, limits, Global).unwrap();
+  let sid = StreamId::from_parts(0, true, StreamDir::Uni).unwrap();
+  s.receive(
+    &StreamFrame::new(sid.get(), 0, b"hi", false).unwrap(),
+    |_| 0,
+  )
+  .unwrap();
+  let _ = drain_events(&mut s);
+
+  assert!(s.stop(sid, 11));
+  let mut ctrl = Vec::new();
+  let mut out = [0u8; 64];
+  assert!(
+    s.write_control(&mut out, |it| {
+      ctrl.push(it);
+      true
+    }) > 0
+  );
+  assert!(matches!(ctrl[0], Item::Stop(_)));
+
+  // Lost while peer half still open -> re-queues.
+  s.settle(ctrl[0], Fate::Lost);
+  assert!(s.has_control());
+
+  let mut ctrl2 = Vec::new();
+  assert!(
+    s.write_control(&mut out, |it| {
+      ctrl2.push(it);
+      true
+    }) > 0
+  );
+  // Peer resets meanwhile -> recv half ends; when Stop is lost, it must NOT re-queue!
+  s.handle_reset_stream(&ResetStreamFrame::new(sid.get(), 11, 2).unwrap())
+    .unwrap();
+  let _ = drain_events(&mut s);
+  s.settle(ctrl2[0], Fate::Lost);
+  assert!(!s.has_control());
+  assert_eq!(s.live_streams(), 1);
+  assert!(s.release(sid));
+  assert_eq!(s.live_streams(), 0);
+}
+
+#[test]
+fn sec2_row5_window_and_streams_lost_write_latest_value() {
+  let limits = Limits::new()
+    .with_max_peer_uni_streams(4)
+    .with_connection_window(4_096)
+    .with_stream_window(4_096)
+    .with_connection_update_threshold(512)
+    .with_stream_update_threshold(512);
+  let mut s: Streams<Vec<u8>, Global> = Streams::with_reserved(false, limits, Global).unwrap();
+  let sid = StreamId::from_parts(0, true, StreamDir::Uni).unwrap();
+
+  // Receive and take 1,000 bytes -> queues MAX_DATA(5096) and MAX_STREAM_DATA(5096).
+  s.receive(
+    &StreamFrame::new(sid.get(), 0, &[1u8; 1_000], false).unwrap(),
+    |p| p.octets.len(),
+  )
+  .unwrap();
+  let mut ctrl = Vec::new();
+  let mut out = [0u8; 128];
+  let n = s.write_control(&mut out, |it| {
+    ctrl.push(it);
+    true
+  });
+  assert!(n > 0 && ctrl.len() == 2);
+
+  // Receive & take another 1,000 bytes before the first control frames are lost ->
+  // advertised windows advance to 6,096.
+  s.receive(
+    &StreamFrame::new(sid.get(), 1_000, &[2u8; 1_000], false).unwrap(),
+    |p| p.octets.len(),
+  )
+  .unwrap();
+  for &it in &ctrl {
+    s.settle(it, Fate::Lost);
+  }
+  let mut out2 = [0u8; 128];
+  let n2 = s.write_control(&mut out2, |_| true);
+  let frames: Vec<Frame<'_>> = decode_payload(&out2[..n2])
+    .unwrap()
+    .map(|r| r.unwrap())
+    .collect();
+  assert!(
+    frames
+      .iter()
+      .any(|f| matches!(f, Frame::MaxData(m) if m.max_data() == 6_096))
+  );
+  assert!(
+    frames
+      .iter()
+      .any(|f| matches!(f, Frame::MaxStreamData(m) if m.max_stream_data() == 6_096))
+  );
+}
+
+// ── Section 4 table rows (receive) ───────────────────────────────────────────
+
+#[test]
+fn sec4_row1_stream_state_error() {
+  let limits = Limits::new();
+  let mut c: Streams<Vec<u8>, Global> = Streams::with_reserved(true, limits, Global).unwrap();
+  c.peer_limits(peer_limits_for(65_536, 16_384, 4, 4, None))
+    .unwrap();
+  let local_uni = c.open(StreamDir::Uni).unwrap();
+  // Peer sending STREAM on our uni stream -> STREAM_STATE_ERROR.
+  assert_eq!(
+    c.receive(
+      &StreamFrame::new(local_uni.get(), 0, b"x", false).unwrap(),
+      |_| 0
+    ),
+    Err(TransportError::StreamStateError)
+  );
+  // Peer sending STREAM on our unopened local bidi stream -> STREAM_STATE_ERROR.
+  let unopened_local_bidi = StreamId::from_parts(0, true, StreamDir::Bidi).unwrap();
+  assert_eq!(
+    c.receive(
+      &StreamFrame::new(unopened_local_bidi.get(), 0, b"x", false).unwrap(),
+      |_| 0
+    ),
+    Err(TransportError::StreamStateError)
+  );
+}
+
+#[test]
+fn sec4_row2_stream_limit_error() {
+  let limits = Limits::new().with_max_peer_bidi_streams(2);
+  let mut s: Streams<Vec<u8>, Global> = Streams::with_reserved(false, limits, Global).unwrap();
+  let over = StreamId::from_parts(2, true, StreamDir::Bidi).unwrap();
+  assert_eq!(
+    s.receive(
+      &StreamFrame::new(over.get(), 0, b"x", false).unwrap(),
+      |_| 0
+    ),
+    Err(TransportError::StreamLimitError)
+  );
+}
+
+#[test]
+fn sec4_row3_gone_stream_ignored() {
+  let limits = Limits::new().with_max_peer_uni_streams(4);
+  let mut s: Streams<Vec<u8>, Global> = Streams::with_reserved(false, limits, Global).unwrap();
+  let sid = StreamId::from_parts(0, true, StreamDir::Uni).unwrap();
+  s.receive(&StreamFrame::new(sid.get(), 0, b"ok", true).unwrap(), |p| {
+    p.octets.len()
+  })
+  .unwrap();
+  let _ = drain_events(&mut s);
+  assert_eq!(s.live_streams(), 1);
+  assert!(s.release(sid));
+  assert_eq!(s.live_streams(), 0);
+  // Late duplicate frame on gone stream -> Ok(()), no panic, no reopen.
+  s.receive(
+    &StreamFrame::new(sid.get(), 0, b"ok", true).unwrap(),
+    |_| panic!("gone stream must not deliver bytes"),
+  )
+  .unwrap();
+  assert_eq!(s.live_streams(), 0);
+}
+
+#[test]
+fn sec4_row4_final_size_error() {
+  let limits = Limits::new().with_max_peer_uni_streams(4);
+  let mut s: Streams<Vec<u8>, Global> = Streams::with_reserved(false, limits, Global).unwrap();
+  let s0 = StreamId::from_parts(0, true, StreamDir::Uni).unwrap();
+  let s1 = StreamId::from_parts(1, true, StreamDir::Uni).unwrap();
+
+  // End known at 4; receiving byte at offset 4..5 -> FINAL_SIZE_ERROR.
+  s.receive(&StreamFrame::new(s0.get(), 2, b"cd", true).unwrap(), |_| 0)
+    .unwrap();
+  assert_eq!(
+    s.receive(&StreamFrame::new(s0.get(), 4, b"e", false).unwrap(), |_| 0),
+    Err(TransportError::FinalSizeError)
+  );
+  // Another end at 3 -> FINAL_SIZE_ERROR.
+  assert_eq!(
+    s.receive(&StreamFrame::new(s0.get(), 0, b"abc", true).unwrap(), |_| 0),
+    Err(TransportError::FinalSizeError)
+  );
+  // End below highest already received on s1 -> FINAL_SIZE_ERROR.
+  s.receive(
+    &StreamFrame::new(s1.get(), 5, b"xyz", false).unwrap(),
+    |_| 0,
+  )
+  .unwrap();
+  assert_eq!(
+    s.receive(&StreamFrame::new(s1.get(), 0, b"ab", true).unwrap(), |_| 0),
+    Err(TransportError::FinalSizeError)
+  );
+}
+
+#[test]
+fn sec4_row5_flow_control_error() {
+  let limits = Limits::new()
+    .with_max_peer_uni_streams(4)
+    .with_stream_window(100)
+    .with_connection_window(150);
+  let mut s: Streams<Vec<u8>, Global> = Streams::with_reserved(false, limits, Global).unwrap();
+  let s0 = StreamId::from_parts(0, true, StreamDir::Uni).unwrap();
+  let s1 = StreamId::from_parts(1, true, StreamDir::Uni).unwrap();
+
+  // Exceeds per-stream window (101 > 100).
+  assert_eq!(
+    s.receive(
+      &StreamFrame::new(s0.get(), 0, &[0u8; 101], false).unwrap(),
+      |_| 0
+    ),
+    Err(TransportError::FlowControlError)
+  );
+  // 100 on s0 + 51 on s1 = 151 > 150 connection window -> FLOW_CONTROL_ERROR.
+  s.receive(
+    &StreamFrame::new(s0.get(), 0, &[0u8; 100], false).unwrap(),
+    |_| 0,
+  )
+  .unwrap();
+  assert_eq!(
+    s.receive(
+      &StreamFrame::new(s1.get(), 0, &[0u8; 51], false).unwrap(),
+      |_| 0
+    ),
+    Err(TransportError::FlowControlError)
+  );
+}
+
+#[test]
+fn sec4_row6_below_read_passed_over() {
+  let limits = Limits::new().with_max_peer_uni_streams(4);
+  let mut s: Streams<Vec<u8>, Global> = Streams::with_reserved(false, limits, Global).unwrap();
+  let sid = StreamId::from_parts(0, true, StreamDir::Uni).unwrap();
+
+  let mut got = Vec::new();
+  s.receive(
+    &StreamFrame::new(sid.get(), 0, b"hello", false).unwrap(),
+    |p| {
+      got.extend_from_slice(p.octets);
+      p.octets.len()
+    },
+  )
+  .unwrap();
+  assert_eq!(got, b"hello");
+
+  // Retransmission wholly below read -> passed over.
+  s.receive(
+    &StreamFrame::new(sid.get(), 0, b"hello", false).unwrap(),
+    |_| panic!("already-read slice must not be offered again"),
+  )
+  .unwrap();
+
+  // Partially overlapping retransmission [2..9) -> only [5..9) offered!
+  s.receive(
+    &StreamFrame::new(sid.get(), 2, b"llo_wor", false).unwrap(),
+    |p| {
+      got.extend_from_slice(p.octets);
+      p.octets.len()
+    },
+  )
+  .unwrap();
+  assert_eq!(got, b"hello_wor");
+}
+
+// ── All 15 named mistakes from Q3 §9 ─────────────────────────────────────────
+
+#[test]
+fn mistake_01_connection_credit_counts_offsets_not_octets() {
+  let limits = Limits::new()
+    .with_max_peer_uni_streams(4)
+    .with_stream_window(1_000)
+    .with_connection_window(1_000);
+  let mut s: Streams<Vec<u8>, Global> = Streams::with_reserved(false, limits, Global).unwrap();
+  let sid = StreamId::from_parts(0, true, StreamDir::Uni).unwrap();
+  // Repeat [0..600) five times (3,000 raw octets, highest offset only 600).
+  for _ in 0..5 {
+    s.receive(
+      &StreamFrame::new(sid.get(), 0, &[7u8; 600], false).unwrap(),
+      |_| 0,
+    )
+    .unwrap();
+  }
+  assert_eq!(s.conn_recv_highest(), 600);
+  // [600..1000) must still fit!
+  s.receive(
+    &StreamFrame::new(sid.get(), 600, &[8u8; 400], false).unwrap(),
+    |_| 0,
+  )
+  .unwrap();
+  assert_eq!(s.conn_recv_highest(), 1_000);
+}
+
+#[test]
+fn mistake_02_place_waits_until_no_item_names_it() {
+  let limits = Limits::new()
+    .with_max_local_uni_streams(1)
+    .with_connection_window(16_384);
+  let mut s = Streams::with_reserved(true, limits, Global).unwrap();
+  s.peer_limits(peer_limits_for(65_536, 16_384, 4, 4, None))
+    .unwrap();
+  let s0 = s.open(StreamDir::Uni).unwrap();
+  s.send(s0, vec![1u8; 500]).unwrap();
+  let mut data_items = Vec::new();
+  let mut out = [0u8; 1_200];
+  assert!(
+    s.write_new(Level::Data, &mut out, |it| {
+      data_items.push(it);
+      true
+    }) > 0
+  );
+  // Reset s0 while data_items[0] is STILL in flight; then ack Reset FIRST.
+  assert!(s.reset(s0, 3));
+  let mut ctrl = Vec::new();
+  assert!(
+    s.write_control(&mut out, |it| {
+      ctrl.push(it);
+      true
+    }) > 0
+  );
+  s.settle(ctrl[0], Fate::Acked);
+  // Release while data_items[0] is still in flight: place MUST NOT free yet!
+  assert!(s.release(s0));
+  assert_eq!(s.open(StreamDir::Uni), Err(OpenError::NoPlace));
+  // Now settle the late data item -> place frees AND Streams(Uni) event fires!
+  s.settle(data_items[0], Fate::Lost);
+  assert_eq!(
+    drain_events(&mut s),
+    vec![StreamEvent::Streams(StreamDir::Uni)]
+  );
+  let s1 = s.open(StreamDir::Uni).unwrap();
+  assert_ne!(s0, s1);
+}
+
+#[test]
+fn mistake_03_end_lost_with_last_octets_is_resent() {
+  let limits = Limits::new().with_max_local_uni_streams(2);
+  let (mut c, mut srv) = make_pair(limits);
+  let id = c.open(StreamDir::Uni).unwrap();
+  c.send(id, b"final".to_vec()).unwrap();
+  c.finish(id).unwrap();
+
+  let mut items = Vec::new();
+  let mut pkt = [0u8; 256];
+  let n = c.write_new(Level::Data, &mut pkt, |it| {
+    items.push(it);
+    true
+  });
+  assert!(n > 0 && items.len() == 2);
+  // Lose BOTH the octets and the End!
+  for &it in &items {
+    c.settle(it, Fate::Lost);
+  }
+  let mut pkt2 = [0u8; 256];
+  let mut items2 = Vec::new();
+  let n2 = c.write_again(Level::Data, &mut pkt2, |it| {
+    items2.push(it);
+    true
+  });
+  assert!(n2 > 0 && items2.len() == 2);
+  let mut got = Vec::new();
+  let mut saw_end = false;
+  deliver_payload(
+    &mut srv,
+    Level::Data,
+    &pkt2[..n2],
+    |_, _, data, end| {
+      got.extend_from_slice(data);
+      saw_end |= end;
+      data.len()
+    },
+    |_, _| 0,
+  )
+  .unwrap();
+  assert_eq!(got, b"final");
+  assert!(saw_end);
+}
+
+#[test]
+fn mistake_04_reset_stream_octets_never_sent_again() {
+  let limits = Limits::new().with_max_local_uni_streams(2);
+  let mut s = Streams::with_reserved(true, limits, Global).unwrap();
+  s.peer_limits(peer_limits_for(65_536, 16_384, 4, 4, None))
+    .unwrap();
+  let id = s.open(StreamDir::Uni).unwrap();
+  s.send(id, vec![5u8; 1_000]).unwrap();
+  let mut items = Vec::new();
+  let mut out = [0u8; 1_200];
+  assert!(
+    s.write_new(Level::Data, &mut out, |it| {
+      items.push(it);
+      true
+    }) > 0
+  );
+  // Put item in wait[Data] first, THEN reset the stream.
+  s.settle(items[0], Fate::Lost);
+  assert!(s.has_waiting(Level::Data));
+  assert!(s.reset(id, 55));
+
+  // write_again must drop the waiting octets without writing a single byte!
+  let mut out2 = [0u8; 1_200];
+  assert_eq!(
+    s.write_again(Level::Data, &mut out2, |_| panic!("must not emit")),
+    0
+  );
+  assert_eq!(s.live_chunks(), 0);
+}
+
+#[test]
+fn mistake_05_reset_returns_missing_octets_to_connection_window() {
+  let limits = Limits::new()
+    .with_max_peer_uni_streams(4)
+    .with_connection_window(2_000)
+    .with_stream_window(2_000)
+    .with_connection_update_threshold(1);
+  let mut s: Streams<Vec<u8>, Global> = Streams::with_reserved(false, limits, Global).unwrap();
+  let sid = StreamId::from_parts(0, true, StreamDir::Uni).unwrap();
+  // Receive [1000..1500) out of order (0..1000 never arrives), then RESET(final_size = 1800).
+  s.receive(
+    &StreamFrame::new(sid.get(), 1_000, &[1u8; 500], false).unwrap(),
+    |_| 0,
+  )
+  .unwrap();
+  s.handle_reset_stream(&ResetStreamFrame::new(sid.get(), 9, 1_800).unwrap())
+    .unwrap();
+  // All 1,800 octets (including the 1,000 missing + 500 unread + 300 unsent) must return to conn credit!
+  assert_eq!(s.conn_recv_consumed(), 1_800);
+  assert_eq!(s.conn_recv_max_data(), 3_800);
+  assert!(s.has_control());
+  assert_eq!(s.live_blocks(), 0);
+}
+
+#[test]
+fn mistake_06_no_credit_for_untaken_octets() {
+  let limits = Limits::new()
+    .with_max_peer_uni_streams(4)
+    .with_connection_window(4_096)
+    .with_stream_window(4_096)
+    .with_connection_update_threshold(1)
+    .with_stream_update_threshold(1);
+  let mut s: Streams<Vec<u8>, Global> = Streams::with_reserved(false, limits, Global).unwrap();
+  let sid = StreamId::from_parts(0, true, StreamDir::Uni).unwrap();
+  // Caller takes 0 octets -> zero credit granted!
+  s.receive(
+    &StreamFrame::new(sid.get(), 0, &[1u8; 2_000], false).unwrap(),
+    |_| 0,
+  )
+  .unwrap();
+  assert_eq!(s.conn_recv_consumed(), 0);
+  assert_eq!(s.conn_recv_max_data(), 4_096);
+  assert!(!s.has_control());
+  // Once caller consumes 500, credit advances by exactly 500.
+  assert_eq!(s.consume(sid, 500), 500);
+  assert_eq!(s.conn_recv_consumed(), 500);
+  assert_eq!(s.conn_recv_max_data(), 4_596);
+  assert!(s.has_control());
+}
+
+#[test]
+fn mistake_07_lower_peer_streams_opened_implicitly() {
+  let limits = Limits::new().with_max_peer_bidi_streams(8);
+  let mut s: Streams<Vec<u8>, Global> = Streams::with_reserved(false, limits, Global).unwrap();
+  // Peer jumps straight to stream index 3 (stream_id = 12).
+  let s3 = StreamId::from_parts(3, true, StreamDir::Bidi).unwrap();
+  s.receive(&StreamFrame::new(s3.get(), 0, b"hi", false).unwrap(), |p| {
+    p.octets.len()
+  })
+  .unwrap();
+  let opened: Vec<StreamId> = drain_events(&mut s)
+    .into_iter()
+    .map(|e| match e {
+      StreamEvent::Opened { stream, .. } => stream,
+      other => panic!("expected Opened, got {other:?}"),
+    })
+    .collect();
+  assert_eq!(
+    opened,
+    vec![
+      StreamId::from_parts(0, true, StreamDir::Bidi).unwrap(),
+      StreamId::from_parts(1, true, StreamDir::Bidi).unwrap(),
+      StreamId::from_parts(2, true, StreamDir::Bidi).unwrap(),
+      s3,
+    ]
+  );
+  assert_eq!(s.live_streams(), 4);
+}
+
+#[test]
+fn mistake_08_retransmit_item_never_cut() {
+  let limits = Limits::new().with_max_local_uni_streams(2);
+  let mut s = Streams::with_reserved(true, limits, Global).unwrap();
+  s.peer_limits(peer_limits_for(65_536, 16_384, 4, 4, None))
+    .unwrap();
+  let id = s.open(StreamDir::Uni).unwrap();
+  s.send(id, vec![9u8; 600]).unwrap();
+  let mut items = Vec::new();
+  let mut out = [0u8; 700];
+  assert!(
+    s.write_new(Level::Data, &mut out, |it| {
+      items.push(it);
+      true
+    }) > 0
+  );
+  assert_eq!(items.len(), 1);
+  s.settle(items[0], Fate::Lost);
+
+  // Buffer of 400 bytes cannot fit the 600-byte waiting item: must write 0, NOT split!
+  let mut small = [0u8; 400];
+  assert_eq!(
+    s.write_again(Level::Data, &mut small, |_| panic!("must not split")),
+    0
+  );
+  assert!(s.has_waiting(Level::Data));
+}
+
+#[test]
+fn mistake_09_reset_final_size_is_sent_not_handed_over() {
+  let limits = Limits::new().with_max_local_uni_streams(2);
+  let mut s = Streams::with_reserved(true, limits, Global).unwrap();
+  s.peer_limits(peer_limits_for(10_000, 10_000, 4, 4, None))
+    .unwrap();
+  let id = s.open(StreamDir::Uni).unwrap();
+  // Hand over 5,000 octets, send only 1,100, then reset!
+  s.send(id, vec![3u8; 5_000]).unwrap();
+  assert_eq!(s.conn_send_used(), 5_000);
+  let mut out = [0u8; 1_120];
+  assert!(s.write_new(Level::Data, &mut out, |_| true) > 0);
+  assert!(s.reset(id, 77));
+  // Unsent 3,900 octets returned immediately to connection send window!
+  assert_eq!(s.conn_send_used(), 1_100);
+
+  let mut ctrl_out = [0u8; 64];
+  let n = s.write_control(&mut ctrl_out, |_| true);
+  let frames: Vec<Frame<'_>> = decode_payload(&ctrl_out[..n])
+    .unwrap()
+    .map(|r| r.unwrap())
+    .collect();
+  assert_eq!(
+    frames,
+    vec![Frame::ResetStream(
+      ResetStreamFrame::new(id.get(), 77, 1_100).unwrap()
+    )]
+  );
+}
+
+#[test]
+fn mistake_10_chunk_survives_last_octet_acked_before_first() {
+  let limits = Limits::new().with_max_local_uni_streams(2);
+  let mut s = Streams::with_reserved(true, limits, Global).unwrap();
+  s.peer_limits(peer_limits_for(65_536, 16_384, 4, 4, None))
+    .unwrap();
+  let id = s.open(StreamDir::Uni).unwrap();
+  s.send(id, vec![0x42; 2_200]).unwrap();
+
+  let mut items = Vec::new();
+  let mut out = [0u8; 1_120];
+  assert!(
+    s.write_new(Level::Data, &mut out, |it| {
+      items.push(it);
+      true
+    }) > 0
+  );
+  assert!(
+    s.write_new(Level::Data, &mut out, |it| {
+      items.push(it);
+      true
+    }) > 0
+  );
+  assert_eq!(items.len(), 2);
+
+  // Ack the LAST 1,100 octets first: chunk MUST remain alive so first 1,100 can retransmit!
+  s.settle(items[1], Fate::Acked);
+  assert_eq!(s.live_chunks(), 1);
+  s.settle(items[0], Fate::Lost);
+  let mut out2 = [0u8; 1_200];
+  let n = s.write_again(Level::Data, &mut out2, |_| true);
+  assert!(n > 1_100);
+  s.settle(items[0], Fate::Acked);
+  assert_eq!(s.live_chunks(), 0);
+}
+
+#[test]
+fn mistake_11_end_arrives_before_last_octets_still_ends_half() {
+  let limits = Limits::new().with_max_peer_uni_streams(4);
+  let mut s: Streams<Vec<u8>, Global> = Streams::with_reserved(false, limits, Global).unwrap();
+  let sid = StreamId::from_parts(0, true, StreamDir::Uni).unwrap();
+  // Empty FIN arrives at offset 10 before [0..10)!
+  s.receive(&StreamFrame::new(sid.get(), 10, &[], true).unwrap(), |_| {
+    panic!("must not deliver end while gap [0..10) remains")
+  })
+  .unwrap();
+  assert_eq!(s.live_streams(), 1);
+
+  let mut got = Vec::new();
+  let mut saw_end = false;
+  s.receive(
+    &StreamFrame::new(sid.get(), 0, b"0123456789", false).unwrap(),
+    |p| {
+      got.extend_from_slice(p.octets);
+      saw_end |= p.end;
+      p.octets.len()
+    },
+  )
+  .unwrap();
+  assert_eq!(got, b"0123456789");
+  assert!(saw_end);
+  let _ = drain_events(&mut s);
+  assert_eq!(s.live_streams(), 1);
+  assert!(s.release(sid));
+  assert_eq!(s.live_streams(), 0);
+}
+
+#[test]
+fn mistake_12_discarded_level_never_blocks_queue() {
+  let limits = Limits::new().with_max_local_uni_streams(2);
+  let mut s = Streams::with_reserved(true, limits, Global).unwrap();
+  s.peer_limits(peer_limits_for(65_536, 16_384, 4, 4, None))
+    .unwrap();
+
+  // Put a Handshake CRYPTO item into wait[Handshake], and a Data stream item into wait[Data].
+  s.write_crypto(Level::Handshake, vec![0x11; 300]).unwrap();
+  let mut hs_items = Vec::new();
+  let mut out = [0u8; 600];
+  assert!(
+    s.write_new(Level::Handshake, &mut out, |it| {
+      hs_items.push(it);
+      true
+    }) > 0
+  );
+  s.settle(hs_items[0], Fate::Lost);
+  assert!(s.has_waiting(Level::Handshake));
+
+  let id = s.open(StreamDir::Uni).unwrap();
+  s.send(id, vec![0x22; 200]).unwrap();
+  let mut data_items = Vec::new();
+  assert!(
+    s.write_new(Level::Data, &mut out, |it| {
+      data_items.push(it);
+      true
+    }) > 0
+  );
+  s.settle(data_items[0], Fate::Lost);
+
+  // Discard Handshake keys: wait[Handshake] clears, write_crypto(Handshake) refused,
+  // and wait[Data] continues unimpeded!
+  s.discard(Level::Handshake);
+  assert!(!s.has_waiting(Level::Handshake));
+  assert!(matches!(
+    s.write_crypto(Level::Handshake, vec![1]),
+    Err((_, CryptoError::Discarded))
+  ));
+  assert!(s.has_waiting(Level::Data));
+  assert!(s.write_again(Level::Data, &mut out, |_| true) > 0);
+}
+
+#[test]
+fn mistake_13_begin_again_after_discard_vs_before_discard() {
+  let limits = Limits::new()
+    .with_max_packets_in_flight(16)
+    .with_max_items(64)
+    .with_max_local_uni_streams(4);
+
+  // 1. Correct order: recovery.discard(Data, settle) THEN streams.begin_again().
+  {
+    let mut rec: Recovery<Item, Global> = Recovery::with_reserved(true, limits, Global).unwrap();
+    let mut st: Streams<Vec<u8>, Global> = Streams::with_reserved(true, limits, Global).unwrap();
+    st.peer_limits(peer_limits_for(65_536, 16_384, 4, 4, None))
+      .unwrap();
+    let s0 = st.open(StreamDir::Uni).unwrap();
+    st.send(s0, vec![0xaa; 300]).unwrap();
+    let mut out = [0u8; 600];
+    let n = st.write_new(Level::Data, &mut out, |it| rec.item(Space::Data, it));
+    assert!(n > 0);
+    let _ = rec.sent(
+      Time::from_nanos(1_000),
+      Space::Data,
+      Sent {
+        size: n as u16,
+        eliciting: true,
+        padded: false,
+        ecn: false,
+        path_probe: false,
+      },
+    );
+    // Discard Data in Recovery FIRST, then begin_again().
+    rec.discard(Space::Data, |it, fate| st.settle(it, fate));
+    st.begin_again();
+    assert_eq!(st.live_streams(), 0);
+    assert_eq!(st.live_chunks(), 0);
+    assert_eq!(st.live_data_items(), 0);
+    // Re-apply handshake peer_limits and open fresh stream 0 with 500 bytes.
+    st.peer_limits(peer_limits_for(65_536, 16_384, 4, 4, None))
+      .unwrap();
+    let fresh = st.open(StreamDir::Uni).unwrap();
+    assert_eq!(fresh, s0);
+    st.send(fresh, vec![0xbb; 500]).unwrap();
+    assert_eq!(st.inspect_stream(fresh).unwrap().open_octets, 500);
+  }
+
+  // 2. Wrong order demonstration: begin_again() BEFORE recovery.discard(Data, settle)
+  // causes stale 0-RTT item (chunk 0, len 300) to hit the NEW chunk 0 (len 500)!
+  {
+    let mut rec: Recovery<Item, Global> = Recovery::with_reserved(true, limits, Global).unwrap();
+    let mut st: Streams<Vec<u8>, Global> = Streams::with_reserved(true, limits, Global).unwrap();
+    st.peer_limits(peer_limits_for(65_536, 16_384, 4, 4, None))
+      .unwrap();
+    let s0 = st.open(StreamDir::Uni).unwrap();
+    st.send(s0, vec![0xaa; 300]).unwrap();
+    let mut out = [0u8; 600];
+    let n = st.write_new(Level::Data, &mut out, |it| rec.item(Space::Data, it));
+    let _ = rec.sent(
+      Time::from_nanos(1_000),
+      Space::Data,
+      Sent {
+        size: n as u16,
+        eliciting: true,
+        padded: false,
+        ecn: false,
+        path_probe: false,
+      },
+    );
+    // Wrong order!
+    st.begin_again();
+    st.peer_limits(peer_limits_for(65_536, 16_384, 4, 4, None))
+      .unwrap();
+    let fresh = st.open(StreamDir::Uni).unwrap();
+    st.send(fresh, vec![0xbb; 500]).unwrap();
+    // Stale 0-RTT item settles against new chunk 0 -> corrupts open_octets from 500 to 200!
+    rec.discard(Space::Data, |it, fate| st.settle(it, fate));
+    assert_ne!(st.inspect_stream(fresh).unwrap().open_octets, 500);
+  }
+}
+
+#[test]
+fn mistake_14_refused_item_writes_nothing_to_out() {
+  let limits = Limits::new().with_max_local_uni_streams(2);
+  let mut s = Streams::with_reserved(true, limits, Global).unwrap();
+  s.peer_limits(peer_limits_for(65_536, 16_384, 4, 4, None))
+    .unwrap();
+  let id = s.open(StreamDir::Uni).unwrap();
+  s.send(id, vec![0x77; 200]).unwrap();
+
+  let mut out = [0xffu8; 256];
+  assert_eq!(s.write_new(Level::Data, &mut out, |_| false), 0);
+  assert_eq!(
+    out, [0xffu8; 256],
+    "out must remain untouched on item refusal"
+  );
+  assert_eq!(s.inspect_stream(id).unwrap().sent_end, 0);
+
+  // Also check write_control refusal leaves out untouched.
+  assert!(s.reset(id, 1));
+  assert_eq!(s.write_control(&mut out, |_| false), 0);
+  assert_eq!(out, [0xffu8; 256]);
+  assert!(s.has_control());
+}
+
+#[test]
+fn mistake_15_stopped_stream_repeat_gives_no_credit() {
+  let limits = Limits::new()
+    .with_max_peer_uni_streams(4)
+    .with_connection_window(8_192)
+    .with_stream_window(8_192)
+    .with_connection_update_threshold(1);
+  let mut s: Streams<Vec<u8>, Global> = Streams::with_reserved(false, limits, Global).unwrap();
+  let sid = StreamId::from_parts(0, true, StreamDir::Uni).unwrap();
+  s.receive(
+    &StreamFrame::new(sid.get(), 0, &[1u8; 1_000], false).unwrap(),
+    |_| 0,
+  )
+  .unwrap();
+  assert!(s.stop(sid, 12));
+  assert_eq!(s.conn_recv_consumed(), 1_000);
+  // Repeating [0..1000) grants zero additional credit.
+  for _ in 0..10 {
+    s.receive(
+      &StreamFrame::new(sid.get(), 0, &[1u8; 1_000], false).unwrap(),
+      |_| 0,
+    )
+    .unwrap();
+    assert_eq!(s.conn_recv_consumed(), 1_000);
+  }
+}
+
+// ── Additional §1, §2, §3, §6 contract tests ─────────────────────────────────
+
+#[test]
+fn peer_limits_shrink_is_protocol_violation_and_growth_wakes_room() {
+  let limits = Limits::new().with_max_local_bidi_streams(4);
+  let mut s = Streams::with_reserved(true, limits, Global).unwrap();
+  let remembered = peer_limits_for(1_000, 500, 1, 1, Some(500));
+  s.peer_limits(remembered).unwrap();
+  let id = s.open(StreamDir::Bidi).unwrap();
+  s.send(id, vec![1u8; 500]).unwrap();
+  assert_eq!(s.send_room(id).held(), Some(Held::Stream));
+
+  // Shrinking any remembered parameter is PROTOCOL_VIOLATION.
+  let mut shrunk = remembered;
+  shrunk.initial_max_data = 999;
+  assert_eq!(
+    s.peer_limits(shrunk),
+    Err(TransportError::ProtocolViolation)
+  );
+  let mut shrunk_dgram = remembered;
+  shrunk_dgram.max_datagram_frame_size = Some(499);
+  assert_eq!(
+    s.peer_limits(shrunk_dgram),
+    Err(TransportError::ProtocolViolation)
+  );
+
+  // Growing limits wakes StreamRoom and allows more sends.
+  let grown = peer_limits_for(2_000, 1_500, 2, 2, Some(1_000));
+  s.peer_limits(grown).unwrap();
+  assert_eq!(
+    drain_events(&mut s),
+    vec![StreamEvent::StreamRoom {
+      stream: id,
+      number: None,
+    }]
+  );
+  assert_eq!(s.send_room(id).octets(), 1_000);
+}
+
+#[test]
+fn peer_control_frames_state_and_stop_sending_idempotence() {
+  let limits = Limits::new()
+    .with_max_local_bidi_streams(4)
+    .with_max_local_uni_streams(4)
+    .with_max_peer_bidi_streams(4)
+    .with_max_peer_uni_streams(4);
+  let mut c = Streams::with_reserved(true, limits, Global).unwrap();
+  c.peer_limits(peer_limits_for(65_536, 16_384, 4, 4, None))
+    .unwrap();
+  let local_uni = c.open(StreamDir::Uni).unwrap();
+  let peer_uni = StreamId::from_parts(0, false, StreamDir::Uni).unwrap();
+  let unopened_local_bidi = StreamId::from_parts(0, true, StreamDir::Bidi).unwrap();
+
+  // MAX_STREAM_DATA / STOP_SENDING on peer-only stream or unopened local -> STREAM_STATE_ERROR.
+  assert_eq!(
+    c.handle_max_stream_data(&MaxStreamDataFrame::new(peer_uni.get(), 100).unwrap()),
+    Err(TransportError::StreamStateError)
+  );
+  assert_eq!(
+    c.handle_stop_sending(&StopSendingFrame::new(peer_uni.get(), 1).unwrap()),
+    Err(TransportError::StreamStateError)
+  );
+  assert_eq!(
+    c.handle_max_stream_data(&MaxStreamDataFrame::new(unopened_local_bidi.get(), 100).unwrap()),
+    Err(TransportError::StreamStateError)
+  );
+  // STREAM_DATA_BLOCKED on send-only stream -> STREAM_STATE_ERROR (RFC 9000 §19.13).
+  assert_eq!(
+    c.handle_stream_data_blocked(&StreamDataBlockedFrame::new(local_uni.get(), 0).unwrap()),
+    Err(TransportError::StreamStateError)
+  );
+  // DATA_BLOCKED and STREAMS_BLOCKED change nothing.
+  c.handle_data_blocked(&DataBlockedFrame::new(0).unwrap());
+  c.handle_streams_blocked(&StreamsBlockedFrame::new(StreamDir::Bidi, 0).unwrap());
+
+  // STOP_SENDING on local_uni resets with code 10 and emits Stopped once;
+  // a second STOP_SENDING with code 99 does nothing (reset code never changes!).
+  c.handle_stop_sending(&StopSendingFrame::new(local_uni.get(), 10).unwrap())
+    .unwrap();
+  assert_eq!(
+    drain_events(&mut c),
+    vec![StreamEvent::Stopped {
+      stream: local_uni,
+      number: None,
+      code: 10,
+    }]
+  );
+  c.handle_stop_sending(&StopSendingFrame::new(local_uni.get(), 99).unwrap())
+    .unwrap();
+  assert!(drain_events(&mut c).is_empty());
+  let mut out = [0u8; 64];
+  let n = c.write_control(&mut out, |_| true);
+  let frames: Vec<Frame<'_>> = decode_payload(&out[..n])
+    .unwrap()
+    .map(|r| r.unwrap())
+    .collect();
+  assert_eq!(
+    frames,
+    vec![Frame::ResetStream(
+      ResetStreamFrame::new(local_uni.get(), 10, 0).unwrap()
+    )]
+  );
+}
+
+#[test]
+fn datagrams_validation_and_drop_when_mtu_shrinks() {
+  let limits = Limits::new().with_max_datagrams(2);
+  let mut s = Streams::with_reserved(true, limits, Global).unwrap();
+
+  // Not agreed before peer_limits.
+  assert!(matches!(
+    s.send_datagram(vec![1, 2, 3], 1_200),
+    Err((_, DatagramError::NotAgreed))
+  ));
+
+  s.peer_limits(peer_limits_for(65_536, 16_384, 4, 4, Some(500)))
+    .unwrap();
+  // Too long for peer limit or empty packet.
+  assert!(matches!(
+    s.send_datagram(vec![0u8; 500], 1_200),
+    Err((_, DatagramError::TooLong))
+  ));
+  assert!(matches!(
+    s.send_datagram(vec![0u8; 200], 100),
+    Err((_, DatagramError::TooLong))
+  ));
+
+  // Queue two datagrams: 300 bytes then 50 bytes; third hits Full.
+  s.send_datagram(vec![0xaa; 300], 1_200).unwrap();
+  s.send_datagram(vec![0xbb; 50], 1_200).unwrap();
+  assert!(matches!(
+    s.send_datagram(vec![0xcc; 10], 1_200),
+    Err((_, DatagramError::Full))
+  ));
+
+  // Path shrinks to 200 bytes empty packet: front 300-byte datagram MUST be dropped
+  // and counted, allowing the 50-byte datagram behind it to be written!
+  let mut out = [0u8; 200];
+  let n = s.write_datagram(&mut out, 200);
+  assert_eq!(s.dropped_datagrams(), 1);
+  let frames: Vec<Frame<'_>> = decode_payload(&out[..n])
+    .unwrap()
+    .map(|r| r.unwrap())
+    .collect();
+  assert_eq!(frames.len(), 1);
+  assert!(matches!(frames[0], Frame::Datagram(d) if d.data() == [0xbb; 50]));
+  assert!(!s.has_datagrams());
+}
+
+#[test]
+fn set_window_and_set_peer_streams_never_retract_credit() {
+  let limits = Limits::new()
+    .with_max_peer_bidi_streams(10)
+    .with_stream_window(10_000);
+  let mut s: Streams<Vec<u8>, Global> = Streams::with_reserved(false, limits, Global).unwrap();
+  assert_eq!(s.peer_advertised_streams(StreamDir::Bidi), 10);
+  // Lowering concurrent target from 10 to 4 never lowers advertised credit.
+  s.set_peer_streams(StreamDir::Bidi, 4);
+  assert_eq!(s.peer_advertised_streams(StreamDir::Bidi), 10);
+
+  let sid = StreamId::from_parts(0, true, StreamDir::Bidi).unwrap();
+  s.receive(
+    &StreamFrame::new(sid.get(), 0, &[1u8; 100], false).unwrap(),
+    |p| p.octets.len(),
+  )
+  .unwrap();
+  // Lowering stream window to 500 never retracts 10,000; raising back to 10,000 updates cleanly.
+  s.set_window(sid, 500);
+  assert_eq!(s.inspect_stream(sid).unwrap().recv_max_data, 10_000);
+  s.set_window(sid, 10_000);
+  assert_eq!(s.inspect_stream(sid).unwrap().recv_max_data, 10_100);
+}
+
+#[test]
+fn send_refusal_returns_buffer_with_exact_held_reason() {
+  let limits = Limits::new()
+    .with_max_local_uni_streams(2)
+    .with_max_send_octets(300)
+    .with_max_chunks(2);
+  let mut s = Streams::with_reserved(true, limits, Global).unwrap();
+  s.peer_limits(peer_limits_for(250, 200, 2, 2, None))
+    .unwrap();
+  let id = s.open(StreamDir::Uni).unwrap();
+
+  // Over stream window (201 > 200) -> Held::Stream, buffer returned intact.
+  let (buf, err) = s.send(id, vec![0x11; 201]).unwrap_err();
+  assert_eq!(buf.len(), 201);
+  assert_eq!(err, SendError::Held(Held::Stream));
+
+  // Raise stream window to 500 -> over connection window (251 > 250) -> Held::Connection.
+  s.handle_max_stream_data(&MaxStreamDataFrame::new(id.get(), 500).unwrap())
+    .unwrap();
+  let (_, err) = s.send(id, vec![0x22; 251]).unwrap_err();
+  assert_eq!(err, SendError::Held(Held::Connection));
+
+  // Raise connection window to 500 -> over max_send_octets (301 > 300) -> Held::Memory.
+  s.handle_max_data(&MaxDataFrame::new(500).unwrap());
+  let (_, err) = s.send(id, vec![0x33; 301]).unwrap_err();
+  assert_eq!(err, SendError::Held(Held::Memory));
+}
+
+#[test]
+fn max_streams_wakes_open_after_peer_limit() {
+  let limits = Limits::new().with_max_local_bidi_streams(4);
+  let mut s = Streams::with_reserved(true, limits, Global).unwrap();
+  s.peer_limits(peer_limits_for(65_536, 16_384, 1, 0, None))
+    .unwrap();
+  let _ = s.open(StreamDir::Bidi).unwrap();
+  assert_eq!(s.open(StreamDir::Bidi), Err(OpenError::PeerLimit));
+  s.handle_max_streams(&MaxStreamsFrame::new(StreamDir::Bidi, 2).unwrap());
+  assert_eq!(
+    drain_events(&mut s),
+    vec![StreamEvent::Streams(StreamDir::Bidi)]
+  );
+  assert!(s.open(StreamDir::Bidi).is_ok());
+}
+
+#[test]
+fn crypto_buffer_exceeded_reassembly_and_discard() {
+  let limits = Limits::new().with_max_crypto_octets(256);
+  let mut s: Streams<Vec<u8>, Global> = Streams::with_reserved(true, limits, Global).unwrap();
+
+  // Out-of-order up to exact 256-octet bound succeeds.
+  s.receive_crypto(
+    Level::Initial,
+    &CryptoFrame::new(200, &[0xaa; 56]).unwrap(),
+    |_| 0,
+  )
+  .unwrap();
+  // One octet past 256 -> CRYPTO_BUFFER_EXCEEDED.
+  assert_eq!(
+    s.receive_crypto(
+      Level::Initial,
+      &CryptoFrame::new(256, &[0xbb]).unwrap(),
+      |_| 0
+    ),
+    Err(TransportError::CryptoBufferExceeded)
+  );
+  // Gap closes and caller takes partially via on, then finishes via read_crypto/consume_crypto.
+  let mut got = Vec::new();
+  s.receive_crypto(
+    Level::Initial,
+    &CryptoFrame::new(0, &[0x11; 200]).unwrap(),
+    |p| {
+      let take = p.octets.len().min(100);
+      got.extend_from_slice(&p.octets[..take]);
+      take
+    },
+  )
+  .unwrap();
+  assert_eq!(got.len(), 100);
+  while let Some(piece) = s.read_crypto(Level::Initial) {
+    let n = piece.octets.len();
+    got.extend_from_slice(piece.octets);
+    assert_eq!(s.consume_crypto(Level::Initial, n), n);
+  }
+  assert_eq!(got.len(), 256);
+  assert_eq!(&got[..200], &[0x11; 200][..]);
+  assert_eq!(&got[200..], &[0xaa; 56][..]);
+  assert_eq!(s.live_blocks(), 0);
+}
+
+#[test]
+fn release_holds_slot_and_max_streams_until_app_lets_go() {
+  // 1. Peer uni stream ends on wire, yet stays live and withholds MAX_STREAMS
+  //    until the application calls release().
+  let limits = Limits::new().with_max_peer_uni_streams(2);
+  let mut srv: Streams<Vec<u8>, Global> = Streams::with_reserved(false, limits, Global).unwrap();
+  let p0 = StreamId::from_parts(0, true, StreamDir::Uni).unwrap();
+  let p1 = StreamId::from_parts(1, true, StreamDir::Uni).unwrap();
+  let p2 = StreamId::from_parts(2, true, StreamDir::Uni).unwrap();
+
+  srv
+    .receive(&StreamFrame::new(p0.get(), 0, b"a", true).unwrap(), |p| {
+      p.octets.len()
+    })
+    .unwrap();
+  srv
+    .receive(&StreamFrame::new(p1.get(), 0, b"b", true).unwrap(), |p| {
+      p.octets.len()
+    })
+    .unwrap();
+  let _ = drain_events(&mut srv);
+
+  // Both streams ended cleanly, yet neither is released: slots remain taken
+  // and peer stream limit stays at 2 (p2 refused with STREAM_LIMIT_ERROR).
+  assert_eq!(srv.live_streams(), 2);
+  assert_eq!(srv.peer_advertised_streams(StreamDir::Uni), 2);
+  assert!(!srv.has_control());
+  assert_eq!(
+    srv.receive(&StreamFrame::new(p2.get(), 0, b"c", true).unwrap(), |_| 0),
+    Err(TransportError::StreamLimitError)
+  );
+
+  // Releasing p0 frees its slot and advances MAX_STREAMS to 3.
+  assert!(srv.release(p0));
+  assert!(!srv.release(p0));
+  assert_eq!(srv.live_streams(), 1);
+  assert_eq!(srv.peer_advertised_streams(StreamDir::Uni), 3);
+  assert!(srv.has_control());
+
+  // Peer can now open p2; releasing p2 BEFORE polling its Opened event drops
+  // the unpolled event cleanly and reclaims p2 immediately.
+  srv
+    .receive(&StreamFrame::new(p2.get(), 0, b"c", true).unwrap(), |p| {
+      p.octets.len()
+    })
+    .unwrap();
+  assert!(srv.release(p2));
+  assert!(drain_events(&mut srv).is_empty());
+  assert_eq!(srv.live_streams(), 1);
+  assert_eq!(srv.peer_advertised_streams(StreamDir::Uni), 4);
+
+  // 2. Local uni stream: slot stays held after FIN is ACKed until release(),
+  //    then fires Streams(Uni) once released.
+  let cli_limits = Limits::new().with_max_local_uni_streams(1);
+  let mut cli = Streams::<Vec<u8>, Global>::with_reserved(true, cli_limits, Global).unwrap();
+  cli
+    .peer_limits(peer_limits_for(65_536, 16_384, 4, 4, None))
+    .unwrap();
+  let l0 = cli.open(StreamDir::Uni).unwrap();
+  cli.finish(l0).unwrap();
+  let mut out = [0u8; 64];
+  let mut items = Vec::new();
+  assert!(
+    cli.write_new(Level::Data, &mut out, |it| {
+      items.push(it);
+      true
+    }) > 0
+  );
+  cli.settle(items[0], Fate::Acked);
+  let _ = drain_events(&mut cli);
+  assert_eq!(cli.live_streams(), 1);
+  assert_eq!(cli.open(StreamDir::Uni), Err(OpenError::NoPlace));
+  assert!(cli.release(l0));
+  assert_eq!(cli.live_streams(), 0);
+  assert_eq!(
+    drain_events(&mut cli),
+    vec![StreamEvent::Streams(StreamDir::Uni)]
+  );
+  assert!(cli.open(StreamDir::Uni).is_ok());
+}

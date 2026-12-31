@@ -6,10 +6,16 @@ use core::time::Duration;
 use std::alloc::Allocator;
 
 use crate::{
-  frame::{AckRange, EcnCounts, Frame, decode_frame, encode_ack},
+  frame::{
+    AckRange, EcnCounts, Frame, ResetStreamFrame, StreamDir, StreamFrame, decode_frame, encode_ack,
+  },
   limits::{CongestionAlgorithm, Limits},
   received::{EcnCodepoint, Received, Space},
-  recovery::{Recovery, Sent, View},
+  recovery::{Fate, Recovery, Sent, View},
+  stream::{
+    Streams,
+    types::{Item, Level, PeerLimits, StreamId},
+  },
   time::Time,
 };
 
@@ -68,6 +74,135 @@ pub fn exercise_q2_in<A: Allocator + Clone>(alloc: A) -> Result<usize, &'static 
   }
 
   Ok(bound)
+}
+
+/// Runs a full Q3 stream, CRYPTO, flow-control, retransmission, and datagram
+/// lifecycle over `alloc` (both pre-reserved via `with_reserved` and lazily
+/// growing via `new_in`), without touching the global allocator.
+///
+/// Returns `Ok(reserved_bound_octets)` on success, or `Err(reason)` if any
+/// invariant or allocation failed.
+pub fn exercise_q3_in<A: Allocator + Clone>(alloc: A) -> Result<usize, &'static str> {
+  let limits = Limits::new()
+    .with_max_local_bidi_streams(2)
+    .with_max_local_uni_streams(2)
+    .with_max_peer_bidi_streams(2)
+    .with_max_peer_uni_streams(2)
+    .with_max_chunks(8)
+    .with_max_items(64)
+    .with_max_crypto_octets(4_096)
+    .with_max_datagrams(4)
+    .with_connection_window(8_192)
+    .with_stream_window(4_096)
+    .with_stream_update_threshold(64)
+    .with_connection_update_threshold(64);
+  let bound = limits.max_memory().octets();
+
+  let mut reserved = Streams::<&'static [u8], A>::with_reserved(true, limits, alloc.clone())
+    .map_err(|_| "Streams::with_reserved failed on static arena")?;
+  drive_streams(&mut reserved, true)?;
+
+  let mut lazy = Streams::<&'static [u8], A>::new_in(false, limits, alloc);
+  drive_streams(&mut lazy, false)?;
+
+  Ok(bound)
+}
+
+fn drive_streams<A: Allocator>(
+  st: &mut Streams<&'static [u8], A>,
+  is_client: bool,
+) -> Result<(), &'static str> {
+  st.peer_limits(PeerLimits {
+    initial_max_data: 8_192,
+    initial_max_stream_data_bidi_local: 4_096,
+    initial_max_stream_data_bidi_remote: 4_096,
+    initial_max_stream_data_uni: 4_096,
+    initial_max_streams_bidi: 2,
+    initial_max_streams_uni: 2,
+    max_datagram_frame_size: Some(1_200),
+  })
+  .map_err(|_| "peer_limits failed")?;
+
+  let local = st.open(StreamDir::Bidi).map_err(|_| "open failed")?;
+  st.send(local, b"static-arena-payload".as_slice())
+    .map_err(|_| "send failed")?;
+  st.finish(local).map_err(|_| "finish failed")?;
+
+  let mut wire = [0u8; 256];
+  let mut items = [Item::Window; 16];
+  let mut item_len = 0usize;
+  let written = st.write_new(Level::Data, &mut wire, |it| {
+    if let Some(slot) = items.get_mut(item_len) {
+      *slot = it;
+      item_len = item_len.saturating_add(1);
+      true
+    } else {
+      false
+    }
+  });
+  if written == 0 || item_len == 0 {
+    return Err("write_new produced no output");
+  }
+
+  // Lose first item, retransmit via write_again, then acknowledge all items.
+  if let Some(&first) = items.first() {
+    st.settle(first, Fate::Lost);
+    let retrans = st.write_again(Level::Data, &mut wire, |_| true);
+    if retrans == 0 {
+      return Err("write_again produced no output");
+    }
+  }
+  for &it in items.get(..item_len).unwrap_or(&[]) {
+    st.settle(it, Fate::Acked);
+  }
+
+  // Receive out-of-order + in-order on a peer stream, then reset another peer stream.
+  let peer_id =
+    StreamId::from_parts(0, !is_client, StreamDir::Bidi).ok_or("peer stream id invalid")?;
+  st.make_room(peer_id, 0, 16)
+    .map_err(|_| "make_room failed")?;
+  let tail = StreamFrame::new(peer_id.get(), 8, b"89abcdef", true).map_err(|_| "tail frame")?;
+  st.receive(&tail, |p| p.octets.len())
+    .map_err(|_| "receive tail failed")?;
+  let head = StreamFrame::new(peer_id.get(), 0, b"01234567", false).map_err(|_| "head frame")?;
+  let mut got = 0usize;
+  st.receive(&head, |p| {
+    got = got.saturating_add(p.octets.len());
+    p.octets.len()
+  })
+  .map_err(|_| "receive head failed")?;
+  if got != 16 {
+    return Err("reassembled byte count mismatch");
+  }
+
+  let peer_uni =
+    StreamId::from_parts(0, !is_client, StreamDir::Uni).ok_or("peer uni stream id invalid")?;
+  st.make_room_peer_stream(peer_uni)
+    .map_err(|_| "make_room_peer_stream failed")?;
+  let rst = ResetStreamFrame::new(peer_uni.get(), 1, 64).map_err(|_| "reset frame")?;
+  st.handle_reset_stream(&rst)
+    .map_err(|_| "handle_reset_stream failed")?;
+
+  let _ = st.write_control(&mut wire, |_| true);
+  let _ = st.release(peer_uni);
+  let _ = st.release(local);
+  st.send_datagram(b"dgram".as_slice(), 1_200)
+    .map_err(|_| "send_datagram failed")?;
+  let _ = st.write_datagram(&mut wire, 1_200);
+  while st.poll_event().is_some() {}
+
+  #[cfg(feature = "simulation")]
+  {
+    st.check().map_err(|_| "Streams::check failed")?;
+    let _ = st.digest();
+    let _ = st.marks();
+  }
+  st.discard(Level::Initial);
+  st.begin_again();
+  #[cfg(feature = "simulation")]
+  st.check()
+    .map_err(|_| "Streams::check failed after begin_again")?;
+  Ok(())
 }
 
 fn drive_recovery<A: Allocator>(rec: &mut Recovery<u32, A>) -> Result<(), &'static str> {

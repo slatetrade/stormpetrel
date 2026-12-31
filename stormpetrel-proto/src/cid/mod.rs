@@ -15,20 +15,15 @@ pub struct CidTooLong {
 impl CidTooLong {
   /// Creates an error recording the offending length in octets.
   #[inline]
-  pub const fn new(len: usize) -> Self {
+  pub(crate) const fn new(len: usize) -> Self {
     Self { len }
   }
 
   /// Returns the rejected connection ID length in octets.
   #[inline]
+  #[allow(clippy::len_without_is_empty)] // Rejected lengths always exceed MAX_CID_LEN.
   pub const fn len(&self) -> usize {
     self.len
-  }
-
-  /// Returns `false` (an over-long connection ID is never empty).
-  #[inline]
-  pub const fn is_empty(&self) -> bool {
-    self.len == 0
   }
 }
 

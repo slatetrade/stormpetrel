@@ -12,7 +12,7 @@ use crate::{
   time::Time,
 };
 
-/// Opaque pre-reserved [`Recovery`] wrapper constructed outside `#[no_panic]`
+/// Opaque pre-reserved `Recovery` wrapper constructed outside `#[no_panic]`
 /// shims and passed by mutable reference through `black_box`.
 pub struct NoPanicRecovery(Recovery<u32, Global>);
 
@@ -51,8 +51,8 @@ const fn ecn_of(code: u8) -> EcnCodepoint {
   }
 }
 
-/// Forwards to [`Received::is_new`], [`Received::insert`], [`Received::should_ack`],
-/// [`Received::ack_deadline`], [`Received::write`], and [`Received::ack_acked`].
+/// Forwards to `Received::is_new`, `Received::insert`, `Received::should_ack`,
+/// `Received::ack_deadline`, `Received::write`, and `Received::ack_acked`.
 #[inline]
 pub fn received_insert_and_write(
   space: u8,
@@ -82,7 +82,7 @@ pub fn received_insert_and_write(
   acc.wrapping_add(rx.range_count())
 }
 
-/// Forwards to [`Recovery::sent`].
+/// Forwards to `Recovery::sent`.
 #[inline]
 pub fn recovery_sent(
   rec: &mut NoPanicRecovery,
@@ -105,7 +105,7 @@ pub fn recovery_sent(
   pn.wrapping_add(rec.0.in_flight())
 }
 
-/// Forwards to [`Recovery::handle_ack`].
+/// Forwards to `Recovery::handle_ack`.
 #[inline]
 pub fn recovery_handle_ack(
   rec: &mut NoPanicRecovery,
@@ -144,7 +144,7 @@ pub fn recovery_handle_ack(
     .wrapping_add(rec.0.rtt().as_nanos() as u64)
 }
 
-/// Forwards to [`Recovery::deadline`] and [`Recovery::handle_deadline`].
+/// Forwards to `Recovery::deadline` and `Recovery::handle_deadline`.
 #[inline]
 pub fn recovery_handle_deadline(
   rec: &mut NoPanicRecovery,
@@ -179,7 +179,7 @@ pub fn recovery_handle_deadline(
     .wrapping_add(u64::from(rec.0.pto_count()))
 }
 
-/// Forwards to non-allocating [`Recovery`] lifecycle and configuration calls.
+/// Forwards to non-allocating `Recovery` lifecycle and configuration calls.
 #[inline]
 pub fn recovery_lifecycle_ops(
   rec: &mut NoPanicRecovery,

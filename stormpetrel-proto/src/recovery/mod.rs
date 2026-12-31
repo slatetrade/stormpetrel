@@ -634,10 +634,6 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
         break;
       };
       if !front.has(FLAG_SETTLED) {
-        #[cfg(feature = "simulation")]
-        {
-          self.marks |= MARK_RECOVERY_PROBE_EVICTED_OLDEST;
-        }
         sp.settle_packet_items(front, Fate::Lost, &mut settle);
         if let Some(slot) = sp.packets.get_mut(0) {
           slot.items = 0;
@@ -645,6 +641,10 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
         }
         if front.has(FLAG_ELICITING) {
           sp.eliciting = sp.eliciting.saturating_sub(1);
+        }
+        #[cfg(feature = "simulation")]
+        {
+          self.marks |= MARK_RECOVERY_PROBE_EVICTED_OLDEST;
         }
         if front.has(FLAG_IN_FLIGHT) && front.has(FLAG_CURRENT_PATH) {
           self.in_flight = self.in_flight.saturating_sub(u64::from(front.size));

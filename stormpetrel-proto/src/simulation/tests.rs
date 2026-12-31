@@ -275,28 +275,23 @@ fn recovery_all_marks_are_reachable_and_named() {
     )
     .unwrap();
 
-  // Drain pacer burst to hit Room::Pace: grow cwnd above 12*1200 in slow start
-  // on a fresh recovery, then send 10 datagrams in the same instant so tokens
-  // drop to 0 while cwnd still has room for another datagram.
+  // Drain pacer burst to hit Room::Pace: grow cwnd above 10*1200 in slow start
+  // with 100 ms RTT (so pacer burst cap = 10*1200 < cwnd = 13*1200), then send
+  // 10 datagrams in the same instant so tokens hit 0 while cwnd still has room.
   let mut rec_pace = Recovery::<u32>::with_reserved(true, limits, std::alloc::Global).unwrap();
   for k in 0..3u64 {
-    let pn = rec_pace.sent(Time::from_nanos((k + 1) * 10 * MS), Space::Data, info);
+    let sent_t = Time::from_nanos((k + 1) * 200 * MS);
+    let ack_t = Time::from_nanos((k + 1) * 200 * MS + 100 * MS);
+    let pn = rec_pace.sent(sent_t, Space::Data, info);
     let wire = decode_ack(&[(pn, pn)], None);
     let (_, Frame::Ack(a)) = decode_frame(&wire).unwrap() else {
       unreachable!();
     };
     rec_pace
-      .handle_ack(
-        Time::from_nanos((k + 2) * 10 * MS),
-        Space::Data,
-        &a,
-        Duration::ZERO,
-        true,
-        |_, _| {},
-      )
+      .handle_ack(ack_t, Space::Data, &a, Duration::ZERO, true, |_, _| {})
       .unwrap();
   }
-  let burst_t = Time::from_nanos(500 * MS);
+  let burst_t = Time::from_nanos(1_000 * MS);
   let mut throttled = false;
   for _ in 0..20 {
     match rec_pace.room(burst_t, Space::Data, true) {

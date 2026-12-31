@@ -339,7 +339,6 @@ impl VerbatimRfc9002 {
     };
     let loss_delay = ((u128::from(self.latest_rtt.max(self.smoothed_rtt)) * 9) / 8)
       .max(u128::from(K_GRANULARITY_NS)) as u64;
-    let lost_send_time = now.saturating_sub(loss_delay);
 
     let mut lost_packets = Vec::new();
     let candidates: Vec<u64> = sp
@@ -350,7 +349,8 @@ impl VerbatimRfc9002 {
       .collect();
     for pn in candidates {
       let pkt = sp.sent_packets[&pn];
-      if pkt.time_sent <= lost_send_time || largest_acked >= pn + K_PACKET_THRESHOLD {
+      if now.saturating_sub(pkt.time_sent) >= loss_delay || largest_acked >= pn + K_PACKET_THRESHOLD
+      {
         sp.sent_packets.remove(&pn);
         lost_packets.push(pkt);
       } else {
@@ -608,8 +608,10 @@ fn witness_d1_initial_ack_delay() {
     ecn: false,
     path_probe: false,
   };
+  assert!(rec.item(Space::Initial, 0));
   let p0 = rec.sent(Time::from_nanos(0), Space::Initial, info);
   assert_eq!(p0, model.on_packet_sent(0, Space::Initial, info));
+  assert!(rec.item(Space::Initial, 1));
   let p1 = rec.sent(Time::from_nanos(10 * MS), Space::Initial, info);
   assert_eq!(p1, model.on_packet_sent(10 * MS, Space::Initial, info));
 
@@ -887,6 +889,65 @@ fn witness_d2c_acked_ack_only_packet_in_persistent_congestion_gap() {
   // halves cwnd (13200 / 2 = 6600).
   assert_eq!(rec.window(), 3_600);
   assert_eq!(model.cwnd_bc, 6_600);
+}
+
+/// D2d: Unacked ACK-only packet sitting below `largest_acked` within
+/// `kPacketThreshold` (found by the randomized witness shrinker on seed 91).
+/// Verbatim RFC 9002 Appendix A.10 sets `loss_time` on the non-in-flight
+/// ACK-only packet (waking up early solely to discard it), whereas `Recovery`
+/// omits ACK-only packets from `sp.packets` and arms `loss_at` only on the
+/// next in-flight packet (`pn 1`, 30 ms later).
+#[test]
+fn witness_d2d_unacked_ack_only_packet_loss_timer() {
+  let limits = Limits::new().with_congestion(CongestionAlgorithm::NewReno);
+  let mut rec = Recovery::<u32>::new(true, limits);
+  let mut model = VerbatimRfc9002::new(true);
+
+  let data = Sent {
+    size: 1200,
+    eliciting: true,
+    padded: false,
+    ecn: false,
+    path_probe: false,
+  };
+  let ack_only = Sent {
+    size: 40,
+    eliciting: false,
+    padded: false,
+    ecn: false,
+    path_probe: false,
+  };
+
+  // pn 0 (ACK-only) at 100 ms, pn 1 (eliciting) at 130 ms, pn 2 (eliciting) at 135 ms.
+  rec.sent(Time::from_nanos(100 * MS), Space::Data, ack_only);
+  model.on_packet_sent(100 * MS, Space::Data, ack_only);
+  assert!(rec.item(Space::Data, 1));
+  rec.sent(Time::from_nanos(130 * MS), Space::Data, data);
+  model.on_packet_sent(130 * MS, Space::Data, data);
+  assert!(rec.item(Space::Data, 2));
+  rec.sent(Time::from_nanos(135 * MS), Space::Data, data);
+  model.on_packet_sent(135 * MS, Space::Data, data);
+
+  // ACK {2} at 635 ms -> latest_rtt = 500 ms, loss_delay = 562.5 ms;
+  // pn 0 age = 535 ms < 562.5 ms and pn 1 age = 505 ms < 562.5 ms.
+  let ack2 = encode_ack_buf(&[(2, 2)], None);
+  rec
+    .handle_ack(
+      Time::from_nanos(635 * MS),
+      Space::Data,
+      &decode_ack_buf(&ack2),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  model.on_ack_received(635 * MS, Space::Data, &[(2, 2)], 0, None, true);
+
+  let view = confirmed_view(635 * MS, true);
+  // Verbatim Appendix A.10 sets loss_time = 100 + 562.5 = 662.5 ms (on pn 0);
+  // Recovery skips ACK-only pn 0 and sets loss_at = 130 + 562.5 = 692.5 ms (on pn 1).
+  assert_eq!(model.loss_detection_timer(&view), Some(662_500_000));
+  assert_eq!(rec.deadline(&view), Some(Time::from_nanos(692_500_000)));
 }
 
 /// D3a: Persistent congestion triggered on a loss timer (`OnLossDetectionTimeout`)
@@ -1617,11 +1678,13 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
           flags.initial_ack_delay = true;
         }
         let prev_largest = rec.largest_acked(*space);
+        let new_largest = prev_largest.map_or(ack_largest, |p| p.max(ack_largest));
         let raised = prev_largest.is_none_or(|p| ack_largest > p);
         if !quiet_pns[space.index()].is_empty() {
           let touches_quiet = chosen
             .iter()
-            .any(|pn| quiet_pns[space.index()].contains(pn));
+            .any(|pn| quiet_pns[space.index()].contains(pn))
+            || quiet_pns[space.index()].iter().any(|&q| q < new_largest);
           if touches_quiet {
             flags.quiet_overwrite_or_late_ack = true;
           }

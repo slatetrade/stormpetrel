@@ -502,6 +502,7 @@ fn callee_problems(item: &str, file: &str, modules: &HashMap<String, String>) ->
       }
       continue;
     }
+    let comment = "//";
     if matches!(module_half(modules, &path), ModuleHalf::Absent) {
       let module = path.rsplit("::").nth(1).unwrap_or_default();
       problems.push(format!(
@@ -509,7 +510,7 @@ fn callee_problems(item: &str, file: &str, modules: &HashMap<String, String>) ->
          `{module}`, but `{module}` never names `{name}`.\n  \
          Name the module that declares it, or — if the mention is deliberate \
          contrast — mark it:\n  \
-         `// gate-exempt: {path} — <why this path is written this way>`"
+         `{comment} gate-exempt: {path} — <why this path is written this way>`"
       ));
     }
     if !names_identifier(used, &name) {
@@ -517,7 +518,7 @@ fn callee_problems(item: &str, file: &str, modules: &HashMap<String, String>) ->
         "the comment names `{path}`, asserting it is what this item uses, but \
          the item never names `{name}`.\n  \
          If the mention is deliberate contrast, mark it:\n  \
-         `// gate-exempt: {path} — <why this is not the one called>`"
+         `{comment} gate-exempt: {path} — <why this is not the one called>`"
       ));
     }
   }
@@ -831,8 +832,10 @@ fn is_lint_namespace(span: &str) -> bool {
 /// regenerate it over the WHOLE set — reviewing, from the workspace root:
 /// `grep -rhoE '(^|[[:space:]])mod [a-z_][a-z0-9_]*' h1-proto/src http-semantics/src formdata-proto/src websocket-proto/src | awk '{print $NF}' | sort -u`
 const KNOWN_MODULES: &[&str] = &[
+  "__alloc_gate",
   "__bench",
   "__fuzz",
+  "alloc_gate_hooks",
   "bench_hooks",
   "block",
   "cid",
@@ -856,6 +859,7 @@ const KNOWN_MODULES: &[&str] = &[
   "recv",
   "ring",
   "send",
+  "simulation",
   "state",
   "store",
   "stream",
@@ -1006,7 +1010,7 @@ pub(crate) mod json {
     /// A non-negative, integral JSON number. rustdoc's item ids and
     /// `crate_id` are the only numbers this reader looks at, and both are
     /// always this shape.
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub fn as_u64(&self) -> Option<u64> {
       match self {
         Value::Number(value) if *value >= 0.0 && value.fract() == 0.0 => Some(*value as u64),

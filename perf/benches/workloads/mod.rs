@@ -7,6 +7,7 @@
 //! |---|---|---|
 //! | wire | `quic_short_header`, `quic_stream_frame`, `quic_ack_1`, `quic_ack_8`, `quic_ack_64` | short header decode, STREAM frame decode, and ACK decode + range walk |
 //! | recovery | `quic_recovery_ack_1000`, `quic_received_in_order` | 1,000-packet ACK/loss sweep and in-order ACK generation |
+//! | keys | `quic_seal_1200`, `quic_open_1200` | 1-RTT packets of 1,200 octets sealed and opened, without the cryptography |
 
 #![allow(dead_code)]
 
@@ -24,6 +25,8 @@ pub enum Family {
   Wire,
   /// Loss recovery and received-packet tracking hot paths.
   Recovery,
+  /// Packet protection, less the cryptography.
+  Keys,
 }
 
 impl Family {
@@ -32,6 +35,7 @@ impl Family {
     match self {
       Self::Wire => "wire",
       Self::Recovery => "recovery",
+      Self::Keys => "keys",
     }
   }
 }
@@ -95,6 +99,20 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 32,
     hi: 64,
     run: quic::received_in_order,
+  },
+  Workload {
+    name: "quic_seal_1200",
+    family: Family::Keys,
+    lo: 32,
+    hi: 64,
+    run: quic::seal_1200,
+  },
+  Workload {
+    name: "quic_open_1200",
+    family: Family::Keys,
+    lo: 32,
+    hi: 64,
+    run: quic::open_1200,
   },
 ];
 

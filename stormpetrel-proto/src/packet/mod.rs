@@ -86,8 +86,9 @@ pub enum PacketError {
   /// A Retry packet carried a zero-length Retry Token (RFC 9000 §17.2.5.2).
   #[error("retry packet carries an empty retry token")]
   EmptyRetryToken,
-  /// A Version Negotiation packet contained zero supported versions or a
-  /// truncated 32-bit version entry (RFC 8999 §6).
+  /// A Version Negotiation packet contained zero supported versions, a
+  /// truncated 32-bit version entry, or the reserved version 0
+  /// (RFC 8999 §6, RFC 9000 §17.2.1).
   #[error("invalid version negotiation supported-version list")]
   InvalidVersionNegotiation,
   /// A long-header Length field fell below the header-protection minimum or

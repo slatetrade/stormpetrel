@@ -213,6 +213,11 @@ fn decode_long(input: &[u8], first_byte: u8) -> Result<(usize, ProtectedPacket<'
     if versions_bytes.is_empty() || (versions_bytes.len() & 3) != 0 {
       return Err(PacketError::InvalidVersionNegotiation);
     }
+    for chunk in versions_bytes.chunks_exact(4) {
+      if chunk == [0, 0, 0, 0] {
+        return Err(PacketError::InvalidVersionNegotiation);
+      }
+    }
     return Ok((
       input.len(),
       ProtectedPacket::VersionNegotiation(VersionNegotiationPacket {

@@ -125,6 +125,42 @@ fn version_negotiation_allows_255_byte_cids() {
 }
 
 #[test]
+fn version_negotiation_rejects_version_zero() {
+  let mut out = [0xeeu8; 64];
+  for bad in [
+    [VERSION_NEGOTIATION].as_slice(),
+    [VERSION_1, VERSION_NEGOTIATION].as_slice(),
+    [VERSION_NEGOTIATION, VERSION_1].as_slice(),
+  ] {
+    let hdr = VersionNegotiationHeader::new(&[1, 2], &[3, 4], bad);
+    assert_eq!(
+      hdr.encoded_len(),
+      Err(PacketError::InvalidVersionNegotiation)
+    );
+    assert_eq!(
+      hdr.encode(&mut out),
+      Err(PacketError::InvalidVersionNegotiation)
+    );
+    assert!(out.iter().all(|&b| b == 0xee));
+
+    let mut wire = std::vec::Vec::new();
+    wire.push(0xc0);
+    wire.extend_from_slice(&VERSION_NEGOTIATION.to_be_bytes());
+    wire.push(2);
+    wire.extend_from_slice(&[1, 2]);
+    wire.push(2);
+    wire.extend_from_slice(&[3, 4]);
+    for &v in bad {
+      wire.extend_from_slice(&v.to_be_bytes());
+    }
+    assert_eq!(
+      decode_packet(&wire, 0),
+      Err(PacketError::InvalidVersionNegotiation)
+    );
+  }
+}
+
+#[test]
 fn v1_rejects_cid_over_20_bytes_and_preserves_fixed_and_reserved_bits() {
   let dcid = ConnectionId::from_slice(&[9u8; 8]).unwrap();
   let scid = ConnectionId::from_slice(&[8u8; 4]).unwrap();

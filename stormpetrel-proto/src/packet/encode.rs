@@ -526,7 +526,7 @@ impl<'a> VersionNegotiationHeader<'a> {
     if self.scid.len() > 255 {
       return Err(PacketError::CidTooLong(CidTooLong::new(self.scid.len())));
     }
-    if self.versions.is_empty() {
+    if self.versions.is_empty() || self.versions.contains(&VERSION_NEGOTIATION) {
       return Err(PacketError::InvalidVersionNegotiation);
     }
     let versions_len = self

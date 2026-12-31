@@ -216,7 +216,7 @@ pub fn write_token<C: Crypto>(
 /// Takes one thing behind another from what was sealed.
 struct Reader<'a>(&'a [u8]);
 
-impl<'a> Reader<'a> {
+impl Reader<'_> {
   fn array<const N: usize>(&mut self) -> Option<[u8; N]> {
     let (octets, behind) = self.0.split_first_chunk::<N>()?;
     self.0 = behind;

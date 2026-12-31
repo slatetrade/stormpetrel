@@ -31,7 +31,10 @@ const UNKNOWN_CACHE_CAP: usize = 64;
 /// without heap allocation across all known parameters and the first 64
 /// distinct unknown parameters; unknown parameters beyond the first 64 that
 /// do not repeat one of those 64 are skipped so decoding remains bounded in
-/// work per parameter (RFC 9000 §7.4).
+/// work per parameter (RFC 9000 §7.4). Missing connection ID parameters are
+/// not rejected here because their `Option` fields preserve absence (for
+/// example in remembered 0-RTT parameters); handshake validation compares and
+/// enforces them per RFC 9000 §7.3.
 pub fn decode(
   input: &[u8],
   sender: EndpointRole,

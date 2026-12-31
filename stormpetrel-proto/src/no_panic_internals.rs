@@ -291,7 +291,8 @@ pub fn keys_seal(
   }
 }
 
-/// Forwards to `Levels::open`, and on to what is told of an opened packet.
+/// Forwards to `Levels::open`, and for a 1-RTT packet on to `DataKeys::acked`, as if it had
+/// acknowledged itself.
 #[inline]
 pub fn keys_open(
   keys: &mut NoPanicKeys,
@@ -314,7 +315,7 @@ pub fn keys_open(
   let Some(frames) = packet.get(opened.payload()) else {
     return 0;
   };
-  let Some(data) = keys.0.data() else {
+  let Some(data) = keys.0.data().filter(|_| is_short) else {
     return frames.len();
   };
   match data.acked(now, pto, opened.number(), opened.generation()) {

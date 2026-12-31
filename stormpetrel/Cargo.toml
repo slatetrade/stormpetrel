@@ -1,0 +1,41 @@
+[package]
+name = "stormpetrel"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "QUIC protocol family umbrella crate; today re-exports the Sans-I/O wire codec (`stormpetrel-proto`) as `stormpetrel::proto`."
+repository.workspace = true
+documentation = "https://docs.rs/stormpetrel"
+readme = "README.md"
+keywords = ["quic", "no-std", "sans-io", "wire"]
+categories = ["network-programming", "no-std", "embedded", "encoding"]
+include = [
+  "/Cargo.toml",
+  "/CHANGELOG.md",
+  "/LICENSE-APACHE",
+  "/LICENSE-MIT",
+  "/README.md",
+  "/src/**",
+  "/examples/**",
+]
+
+[features]
+default = ["std"]
+std = ["stormpetrel-proto/std"]
+alloc = ["stormpetrel-proto/alloc"]
+
+[dependencies]
+stormpetrel-proto = { workspace = true }
+
+[[example]]
+name = "dissect_datagram"
+required-features = ["std"]
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[lints]
+workspace = true

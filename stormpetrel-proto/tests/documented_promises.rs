@@ -1187,16 +1187,43 @@ fn packet_wire_edges_length_zero_non_minimal_hp_sample_and_slices() {
   assert!(dit.remaining().is_empty());
   assert!(dit.next().is_none());
 
-  // Retry and VersionNegotiation also consume trailing bytes in DatagramIter.
-  for head in [&rbuf[..rn], &vbuf[..vn_n]] {
-    let mut joined = head.to_vec();
-    joined.extend_from_slice(&p1[..p1_len]);
-    let mut it = decode_datagram(&joined, 4);
-    let only = it.next().unwrap().unwrap();
-    assert_eq!(only.raw(), joined.as_slice());
-    assert!(it.remaining().is_empty());
-    assert!(it.next().is_none());
-  }
+  // Retry absorbs all trailing datagram bytes without yielding a second packet.
+  let mut retry_joined = rbuf[..rn].to_vec();
+  retry_joined.extend_from_slice(&p1[..p1_len]);
+  let mut rit = decode_datagram(&retry_joined, 4);
+  let only_retry = rit.next().unwrap().unwrap();
+  assert!(only_retry.is_retry());
+  assert_eq!(only_retry.raw(), retry_joined.as_slice());
+  assert!(rit.remaining().is_empty());
+  assert!(rit.next().is_none());
+
+  // VersionNegotiation absorbs all trailing bytes as 32-bit versions when the
+  // trailing length is a multiple of 4, and fails cleanly with
+  // InvalidVersionNegotiation otherwise (never yielding a coalesced packet).
+  let mut p1_aligned = [0u8; 64];
+  let w1a = InitialHeader::new(cid, cid, b"", 6, pn)
+    .encode(&mut p1_aligned)
+    .unwrap();
+  let p1a_len = w1a.len() + 6;
+  assert_eq!(p1a_len % 4, 0);
+  let mut vn_joined = vbuf[..vn_n].to_vec();
+  vn_joined.extend_from_slice(&p1_aligned[..p1a_len]);
+  let mut vnit = decode_datagram(&vn_joined, 4);
+  let only_vn = vnit.next().unwrap().unwrap();
+  assert!(only_vn.is_version_negotiation());
+  assert_eq!(only_vn.raw(), vn_joined.as_slice());
+  assert!(vnit.remaining().is_empty());
+  assert!(vnit.next().is_none());
+
+  let mut vn_misaligned = vbuf[..vn_n].to_vec();
+  vn_misaligned.extend_from_slice(&p1[..p1_len]);
+  let mut vn_bad_it = decode_datagram(&vn_misaligned, 4);
+  assert_eq!(
+    vn_bad_it.next(),
+    Some(Err(PacketError::InvalidVersionNegotiation))
+  );
+  assert!(vn_bad_it.remaining().is_empty());
+  assert!(vn_bad_it.next().is_none());
 }
 
 // ── Gap 9: Packet encoder errors & writes-nothing across all 5 encoders ─────

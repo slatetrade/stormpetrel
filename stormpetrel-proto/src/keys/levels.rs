@@ -228,7 +228,9 @@ impl<C: Crypto> Levels<C> {
   /// Seals one packet in place, or says how the connection has to end.
   ///
   /// `number` is larger than every one that was sealed at this level. A 1-RTT packet gets its Key
-  /// Phase here, and the keys may change before it.
+  /// Phase here, and the keys may change before it. Once there are 1-RTT keys, no early data is
+  /// sealed any more (RFC 9001 §5.6): an acknowledgement of it would look like one of a later
+  /// 1-RTT packet, and so of keys that the peer may not have.
   pub(crate) fn seal(
     &mut self,
     now: Time,
@@ -241,6 +243,9 @@ impl<C: Crypto> Levels<C> {
     if kind.is_one_rtt() {
       let data = self.data.as_mut().ok_or(TransportError::InternalError)?;
       return data.seal(now, self.is_confirmed, purpose, number, written, packet);
+    }
+    if kind.is_zero_rtt() && self.data.is_some() {
+      return Err(TransportError::InternalError);
     }
     let Fixed { headers, packets } = self.fixed(kind).ok_or(TransportError::InternalError)?;
     packets.seal(headers, purpose, number, written, packet)

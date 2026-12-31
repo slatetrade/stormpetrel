@@ -35,6 +35,16 @@ fn both_sides(plain: Plain) -> [Levels<Plain>; 2] {
   })
 }
 
+/// A client that has the keys to seal a packet of `kind`. For early data that is one without 1-RTT
+/// keys.
+fn client_for(kind: PacketType, plain: Plain) -> Levels<Plain> {
+  let mut client = all_levels(plain, EndpointRole::Client);
+  if kind.is_zero_rtt() {
+    client.forget(PacketType::OneRtt);
+  }
+  client
+}
+
 /// A packet, and where its number begins.
 fn seal(levels: &mut Levels<Plain>, kind: PacketType, number: u64) -> (Vec<u8>, usize) {
   let encoded = packet_number::encode(number, None).unwrap();
@@ -58,9 +68,10 @@ fn open(
 
 #[test]
 fn each_level_opens_what_the_other_side_has_sealed_there_and_nothing_else() {
-  let [mut client, mut server] = both_sides(Plain::new(0));
+  let plain = Plain::new(0);
+  let [mut client, mut server] = both_sides(plain);
   for kind in KINDS {
-    let sealed = seal(&mut client, kind, 5);
+    let sealed = seal(&mut client_for(kind, plain), kind, 5);
     for tried in KINDS {
       let mut packet = sealed.clone();
       let opened = open(&mut server, tried, &mut packet);
@@ -81,8 +92,9 @@ fn each_level_opens_what_the_other_side_has_sealed_there_and_nothing_else() {
 }
 
 #[test]
-fn early_data_goes_one_way() {
-  let [mut client, mut server] = both_sides(Plain::new(0));
+fn early_data_goes_one_way_and_ends_with_the_first_one_rtt_keys() {
+  let plain = Plain::new(0);
+  let [mut client, mut server] = both_sides(plain);
   let number = packet_number::encode(0, None).unwrap();
   let Unsealed {
     written,
@@ -99,15 +111,32 @@ fn early_data_goes_one_way() {
     ),
     Err(TransportError::InternalError)
   );
-  let mut sealed = seal(&mut client, PacketType::ZeroRtt, 0);
+  let mut early = client_for(PacketType::ZeroRtt, plain);
+  let mut sealed = seal(&mut early, PacketType::ZeroRtt, 0);
   assert!(open(&mut server, PacketType::ZeroRtt, &mut sealed).is_ok());
+
+  // With 1-RTT keys nothing more goes that way.
+  let number = packet_number::encode(1, None).unwrap();
+  let Unsealed {
+    written,
+    mut packet,
+  } = unsealed(PacketType::ZeroRtt, number, 0, b"frames");
+  let (kind, purpose) = (PacketType::ZeroRtt, Purpose::Traffic);
+  assert_eq!(
+    client.seal(ms(1), kind, purpose, 1, &written, &mut packet),
+    Err(TransportError::InternalError)
+  );
+  assert_eq!(
+    early.seal(ms(1), kind, purpose, 1, &written, &mut packet),
+    Ok(())
+  );
 }
 
 #[test]
 fn a_packet_for_which_there_are_no_keys_stays_as_it_is_and_is_no_failure() {
   for kind in KINDS {
-    let [mut client, mut server] = both_sides(Plain::new(0));
-    let mut packet = seal(&mut client, kind, 0);
+    let [_, mut server] = both_sides(Plain::new(0));
+    let mut packet = seal(&mut client_for(kind, Plain::new(0)), kind, 0);
     let came = packet.clone();
     assert!(server.has(kind));
     server.forget(kind);
@@ -219,7 +248,7 @@ fn failures_are_counted_for_the_whole_connection_and_with_whatever_key() {
 fn every_level_counts_what_it_seals() {
   let plain = Plain::new(0).with_limits(KeyLimits::new(8, 1));
   for kind in KINDS {
-    let [mut client, _] = both_sides(plain);
+    let mut client = client_for(kind, plain);
     for number in 0..8 {
       seal(&mut client, kind, number);
     }
@@ -246,8 +275,10 @@ fn check_and_digest_look_at_the_real_state() {
   // The keys themselves are no part of it, but whether they are there.
   let mut digests = std::vec![levels.digest()];
   for kind in KINDS {
-    seal(&mut levels, kind, 3);
-    digests.push(levels.digest());
+    if !kind.is_zero_rtt() {
+      seal(&mut levels, kind, 3);
+      digests.push(levels.digest());
+    }
   }
   levels.complete();
   digests.push(levels.digest());

@@ -25,6 +25,12 @@ include = [
 default = ["std"]
 std = ["thiserror/default"]
 alloc = []
+# Public hooks for deterministic simulation (`check`, `digest`, `marks`, `MARKS`).
+# Exempt from semver and free to change in any version; compiles away completely
+# (0 bytes, 0 instructions) when disabled.
+simulation = []
+# Internal: exposes `pub(crate)` leaf forwarders for `no-panic-shims`. Implies `std`.
+test-no-panic = ["std"]
 
 [dependencies]
 thiserror.workspace = true

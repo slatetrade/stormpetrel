@@ -1,0 +1,197 @@
+//! Deterministic simulation inspection hooks (`check`, `digest`, `marks`, and
+//! [`MARKS`]).
+//!
+//! These items are public so external deterministic simulators can verify
+//! real-state invariants after each step, hash state identically across
+//! architectures and pointer widths, and measure branch coverage across seeds.
+//!
+//! **Stability:** this module and its items are exempt from semver and may
+//! change in any version. When the `simulation` feature is disabled, none of
+//! this module or its per-struct mark words exist (zero bytes, zero
+//! instructions).
+
+#[cfg(any(feature = "alloc", feature = "std"))]
+use crate::time::Time;
+use core::time::Duration;
+
+/// An internal state invariant failed during a simulation `check()`.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, thiserror::Error)]
+#[error("simulation invariant violated: {reason}")]
+pub struct Broken {
+  reason: &'static str,
+}
+
+impl Broken {
+  /// Constructs a [`Broken`] naming the failed invariant.
+  #[inline]
+  pub(crate) const fn new(reason: &'static str) -> Self {
+    Self { reason }
+  }
+
+  /// Returns a short static description of the failed invariant.
+  #[inline]
+  pub const fn reason(self) -> &'static str {
+    self.reason
+  }
+}
+
+/// Names of the rare-branch mark bits reported by `marks() -> u128`.
+///
+/// Index `i` in `MARKS` corresponds to bit `1u128 << i`. A simulation corpus
+/// that never sets a bit in `MARKS` has not exercised that path.
+pub const MARKS: &[&str] = &[
+  "received.range_evicted",
+  "received.out_of_order_ack",
+  "received.ecn_ce",
+  "recovery.packet_threshold_loss",
+  "recovery.time_threshold_loss",
+  "recovery.pto_fired",
+  "recovery.probe_evicted_oldest",
+  "recovery.probe_stole_items",
+  "recovery.persistent_congestion",
+  "recovery.ecn_failed",
+  "recovery.ecn_ce_congestion",
+  "recovery.cubic_fast_convergence",
+  "recovery.cubic_epoch_start",
+  "recovery.pacer_throttled",
+  "recovery.optimistic_ack_rejected",
+  "recovery.retry_reset",
+  "recovery.new_path_reset",
+];
+
+const _: () = assert!(MARKS.len() <= 128);
+
+#[allow(dead_code)]
+pub(crate) const MARK_RECEIVED_RANGE_EVICTED: u128 = 1 << 0;
+#[allow(dead_code)]
+pub(crate) const MARK_RECEIVED_OUT_OF_ORDER_ACK: u128 = 1 << 1;
+#[allow(dead_code)]
+pub(crate) const MARK_RECEIVED_ECN_CE: u128 = 1 << 2;
+#[allow(dead_code)]
+pub(crate) const MARK_RECOVERY_PACKET_THRESHOLD_LOSS: u128 = 1 << 3;
+#[allow(dead_code)]
+pub(crate) const MARK_RECOVERY_TIME_THRESHOLD_LOSS: u128 = 1 << 4;
+#[allow(dead_code)]
+pub(crate) const MARK_RECOVERY_PTO_FIRED: u128 = 1 << 5;
+#[allow(dead_code)]
+pub(crate) const MARK_RECOVERY_PROBE_EVICTED_OLDEST: u128 = 1 << 6;
+#[allow(dead_code)]
+pub(crate) const MARK_RECOVERY_PROBE_STOLE_ITEMS: u128 = 1 << 7;
+#[allow(dead_code)]
+pub(crate) const MARK_RECOVERY_PERSISTENT_CONGESTION: u128 = 1 << 8;
+#[allow(dead_code)]
+pub(crate) const MARK_RECOVERY_ECN_FAILED: u128 = 1 << 9;
+#[allow(dead_code)]
+pub(crate) const MARK_RECOVERY_ECN_CE_CONGESTION: u128 = 1 << 10;
+#[allow(dead_code)]
+pub(crate) const MARK_RECOVERY_CUBIC_FAST_CONVERGENCE: u128 = 1 << 11;
+#[allow(dead_code)]
+pub(crate) const MARK_RECOVERY_CUBIC_EPOCH_START: u128 = 1 << 12;
+#[allow(dead_code)]
+pub(crate) const MARK_RECOVERY_PACER_THROTTLED: u128 = 1 << 13;
+#[allow(dead_code)]
+pub(crate) const MARK_RECOVERY_OPTIMISTIC_ACK_REJECTED: u128 = 1 << 14;
+#[allow(dead_code)]
+pub(crate) const MARK_RECOVERY_RETRY_RESET: u128 = 1 << 15;
+#[allow(dead_code)]
+pub(crate) const MARK_RECOVERY_NEW_PATH_RESET: u128 = 1 << 16;
+
+/// Architecture-independent 64-bit FNV-1a state digester.
+///
+/// Every input is fed in explicit fixed-width little-endian representation so
+/// `digest()` agrees across x86-64, Arm, 32-bit, and big-endian hosts, and
+/// never depends on pointer addresses, capacities, or struct padding.
+#[allow(dead_code)]
+pub(crate) struct Hasher(u64);
+
+#[allow(dead_code)]
+impl Hasher {
+  const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+  const PRIME: u64 = 0x0000_0100_0000_01b3;
+
+  #[inline]
+  pub(crate) const fn new() -> Self {
+    Self(Self::OFFSET)
+  }
+
+  #[inline]
+  pub(crate) fn write_bytes(&mut self, bytes: &[u8]) {
+    for &b in bytes {
+      self.0 ^= u64::from(b);
+      self.0 = self.0.wrapping_mul(Self::PRIME);
+    }
+  }
+
+  #[inline]
+  pub(crate) fn write_u8(&mut self, v: u8) {
+    self.write_bytes(&[v]);
+  }
+
+  #[inline]
+  pub(crate) fn write_bool(&mut self, v: bool) {
+    self.write_u8(u8::from(v));
+  }
+
+  #[inline]
+  pub(crate) fn write_u16(&mut self, v: u16) {
+    self.write_bytes(&v.to_le_bytes());
+  }
+
+  #[inline]
+  pub(crate) fn write_u32(&mut self, v: u32) {
+    self.write_bytes(&v.to_le_bytes());
+  }
+
+  #[inline]
+  pub(crate) fn write_u64(&mut self, v: u64) {
+    self.write_bytes(&v.to_le_bytes());
+  }
+
+  #[inline]
+  pub(crate) fn write_u128(&mut self, v: u128) {
+    self.write_bytes(&v.to_le_bytes());
+  }
+
+  #[inline]
+  pub(crate) fn write_duration(&mut self, d: Duration) {
+    self.write_u64(d.as_secs());
+    self.write_u32(d.subsec_nanos());
+  }
+
+  #[inline]
+  pub(crate) fn write_opt_u64(&mut self, v: Option<u64>) {
+    match v {
+      None => self.write_u8(0),
+      Some(n) => {
+        self.write_u8(1);
+        self.write_u64(n);
+      }
+    }
+  }
+
+  #[cfg(any(feature = "alloc", feature = "std"))]
+  #[inline]
+  pub(crate) fn write_time(&mut self, t: Time) {
+    self.write_u64(t.as_nanos());
+  }
+
+  #[cfg(any(feature = "alloc", feature = "std"))]
+  #[inline]
+  pub(crate) fn write_opt_time(&mut self, t: Option<Time>) {
+    match t {
+      None => self.write_u8(0),
+      Some(v) => {
+        self.write_u8(1);
+        self.write_u64(v.as_nanos());
+      }
+    }
+  }
+
+  #[inline]
+  pub(crate) const fn finish(self) -> u64 {
+    self.0
+  }
+}
+
+#[cfg(test)]
+mod tests;

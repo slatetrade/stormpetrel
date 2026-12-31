@@ -10,14 +10,15 @@ use crate::{
     Crypto, ResetToken,
     levels::Levels,
     protect::{Purpose, Unopened},
-    reset::{is_reset, last_octets, write_reset},
+    reset::{self, is_reset, last_octets, write_reset},
     retry::check_retry,
   },
   packet::{PacketError, PacketType, RetryPacket, WrittenHeader},
   time::Time,
 };
 
-pub use crate::keys::reset::RESET_CHANCE_LEN;
+/// How many random octets [`reset()`] wants.
+pub const RESET_CHANCE_LEN: usize = reset::RESET_CHANCE_LEN;
 
 /// A probe timeout for all that is done here.
 const PTO: Duration = Duration::from_millis(1);

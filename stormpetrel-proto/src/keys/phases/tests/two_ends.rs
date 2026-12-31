@@ -377,7 +377,7 @@ fn agree(side: &Side) {
 
 #[test]
 fn two_ends_always_find_the_right_key() {
-  let (seeds, steps) = if cfg!(miri) { (12, 120) } else { (1_500, 600) };
+  let (seeds, steps) = if cfg!(miri) { (12, 120) } else { (3_000, 600) };
   let mut seen = Seen::default();
   for seed in 0..seeds {
     run(seed, steps, &mut seen);

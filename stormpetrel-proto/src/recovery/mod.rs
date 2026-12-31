@@ -215,6 +215,7 @@ impl<T: Copy + Default, A: Allocator> InSpace<T, A> {
     lo
   }
 
+  #[inline]
   fn settle_packet_items(&self, pkt: Packet, fate: Fate, settle: &mut impl FnMut(T, Fate)) {
     let base = pkt.first_item.wrapping_sub(self.items_head) as usize;
     for k in 0..usize::from(pkt.items) {
@@ -930,6 +931,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     Ok(())
   }
 
+  #[inline]
   fn update_rtt(
     &mut self,
     now: Time,
@@ -960,7 +962,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       Some(rest) if rest >= self.min_rtt => rest,
       _ => latest,
     };
-    let diff_ns = self.smoothed_rtt.abs_diff(adjusted).as_nanos();
+    let diff_ns = self.smoothed_rtt.as_nanos().abs_diff(adjusted.as_nanos());
     let var_ns = self
       .rtt_var
       .as_nanos()
@@ -977,6 +979,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.smoothed_rtt = duration_from_ns(smoothed_ns);
   }
 
+  #[inline]
   fn process_ecn(
     &mut self,
     now: Time,
@@ -1050,6 +1053,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       .saturating_add(self.rtt_var.saturating_mul(4).max(GRANULARITY))
   }
 
+  #[inline]
   fn settle_lost(
     &mut self,
     now: Time,

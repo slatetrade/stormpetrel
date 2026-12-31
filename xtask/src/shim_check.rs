@@ -1263,10 +1263,24 @@ fn build(root: &Path, proof: &Proof) -> Result<PathBuf, String> {
     .output()
     .map_err(|err| format!("`{shown}` could not be run: {err}"))?;
   if !output.status.success() {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut rendered = String::new();
+    for line in stdout.lines() {
+      if line.contains(r#""reason":"compiler-message""#)
+        && let Some(msg) = json_string(line, "rendered")
+      {
+        rendered.push_str(&msg);
+      }
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let combined = if rendered.is_empty() {
+      stderr.trim_end().to_owned()
+    } else {
+      format!("{}\n{}", rendered.trim_end(), stderr.trim_end())
+    };
     return Err(format!(
-      "`{shown}` exited {}. Its own output:\n{}",
-      output.status,
-      String::from_utf8_lossy(&output.stderr).trim_end()
+      "`{shown}` exited {}. Its own output:\n{combined}",
+      output.status
     ));
   }
   executable(&String::from_utf8_lossy(&output.stdout), &shown)

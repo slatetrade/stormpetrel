@@ -141,6 +141,10 @@ fn run(seed: u64, steps: u64, seen: &mut Seen) {
     }
     let from = rng.below(2) as usize;
     let sent = send(&mut sides[from], ms(now), rng.per_mille(wishes), seen);
+    #[cfg(feature = "simulation")]
+    {
+      seen.marks |= sides[from].end.keys.take_marks();
+    }
     let Some((sealed, truth)) = sent else {
       // Nothing more can be sealed, and the connection would end here.
       return;
@@ -186,15 +190,15 @@ fn run(seed: u64, steps: u64, seen: &mut Seen) {
       && *at <= ms(now)
     {
       let ((at, _), flight) = line.pop_first().unwrap();
-      receive(&mut sides[flight.to], at, flight, seen);
-    }
-    for side in &mut sides {
-      agree(side);
+      let to = flight.to;
+      receive(&mut sides[to], at, flight, seen);
+      agree(&sides[to]);
       #[cfg(feature = "simulation")]
       {
-        seen.marks |= side.end.keys.take_marks();
+        seen.marks |= sides[to].end.keys.take_marks();
       }
     }
+    agree(&sides[from]);
   }
 }
 

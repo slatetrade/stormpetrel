@@ -313,7 +313,7 @@ fn both_ends_change_their_keys_over_a_real_library() {
   for suite in [Suite::Aes128Gcm, Suite::ChaCha20Poly1305] {
     let mut a = End::new(suite, [1; 32], [2; 32]);
     let mut b = End::new(suite, [2; 32], [1; 32]);
-    let mut late = Vec::new();
+    let mut late: Vec<(u64, Vec<u8>)> = Vec::new();
     for number in 0..40u64 {
       let now = Time::from_nanos(number * 10_000_000);
       // Each packet of `a` has the keys behind those of the one before it.
@@ -348,7 +348,7 @@ fn a_token_over_a_real_library() {
   let read = |crypto: &OverRing, token: &[u8], date| {
     read_token(crypto, token, home, &given, date, TokenAges::new())
   };
-  let write = |salt: u8, purpose| {
+  let write = |salt: u8, purpose: &TokenFor| {
     let mut out = [0; MAX_TOKEN_LEN];
     let len = write_token(&crypto, &[salt; 16], purpose, home, 1_000, &mut out).unwrap();
     out[..len].to_vec()

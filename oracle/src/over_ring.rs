@@ -192,7 +192,8 @@ impl OverRing {
   fn token_key(secret: &[u8; 32], salt: &[u8; 16]) -> LessSafeKey {
     let key = Prk::new_less_safe(HKDF_SHA256, secret);
     let mut octets = [0; 32];
-    let okm = key.expand(&[b"token", salt], Len(32)).unwrap();
+    let info: [&[u8]; 2] = [b"token", salt];
+    let okm = key.expand(&info, Len(32)).unwrap();
     okm.fill(&mut octets).unwrap();
     less_safe(&AES_256_GCM, &octets)
   }

@@ -154,3 +154,10 @@ pub mod __bench;
 #[doc(hidden)]
 #[path = "alloc_gate_hooks.rs"]
 pub mod __alloc_gate;
+
+/// Internal hooks for tests of the keys over a real cryptographic library.
+/// Doc-hidden and exempt from semver.
+#[cfg(any(feature = "alloc", feature = "std"))]
+#[doc(hidden)]
+#[path = "keys_hooks.rs"]
+pub mod __keys;

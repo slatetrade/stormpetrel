@@ -34,6 +34,20 @@ pub(crate) const fn min_window(datagram: u64) -> u64 {
   datagram.saturating_mul(2)
 }
 
+/// Clamps `val` to `[lo, hi]` without `Ord::clamp`'s panic branch when the
+/// caller upholds `lo <= hi`.
+#[inline]
+#[allow(clippy::manual_clamp)]
+const fn clamp_i128(val: i128, lo: i128, hi: i128) -> i128 {
+  if val < lo {
+    lo
+  } else if val > hi {
+    hi
+  } else {
+    val
+  }
+}
+
 /// Exact floor integer cube root of any `u128` (`root^3 <= n < (root + 1)^3`).
 ///
 /// Since `cbrt(u128::MAX) < 2^43`, a fixed 43-step bit search is exact,
@@ -450,9 +464,11 @@ impl Cubic {
     let target_i128 = match cube_term {
       Some(v) => {
         let delta = v.checked_div_euclid(CUBIC_TARGET_DIV).unwrap_or(0);
-        i128::from(self.w_max)
-          .saturating_add(delta)
-          .clamp(min_target, max_target)
+        clamp_i128(
+          i128::from(self.w_max).saturating_add(delta),
+          min_target,
+          max_target,
+        )
       }
       None => {
         if dt < 0 {

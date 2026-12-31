@@ -2,6 +2,7 @@
 members = [
   "stormpetrel-proto",
   "stormpetrel",
+  "line",
   "oracle",
   "no-panic-shims",
   "perf",

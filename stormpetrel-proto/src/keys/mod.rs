@@ -87,7 +87,7 @@ pub trait PacketKeys {
   /// Opens `payload` in place, and returns how long it is without the tag.
   ///
   /// If it refuses, what lies in `payload` is worthless: a library may have written over it before
-  /// it has compared the tag.
+  /// it has compared the tag. The time that this takes says nothing about where the tag is wrong.
   fn open(&self, number: u64, header: &[u8], payload: &mut [u8]) -> Result<usize, Refused>;
 
   /// Returns how often these keys may be used. Asked once, when the keys come into use.
@@ -139,6 +139,7 @@ pub trait Crypto {
   fn open_token(&self, salt: &[u8; 16], octets: &mut [u8]) -> Result<usize, Refused>;
 
   /// Returns the token that resets the connection to which `id` belongs: a pseudorandom function
-  /// of all octets of `id`, under a secret like that of the tokens (RFC 9000 §10.3.2).
+  /// of all octets of `id` (RFC 9000 §10.3.2). Its secret, too, is the same on all machines behind
+  /// one address and outlives a restart, for the token is there for the time after one.
   fn reset_token(&self, id: &ConnectionId) -> ResetToken;
 }

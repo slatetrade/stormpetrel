@@ -1,0 +1,17 @@
+# Standing instruction-count ratios: `ours / min(quinn_0_11_19, quinn_main)`.
+#
+# Rules enforced by `against/gate.py`:
+# - Red if measured ratio > limit * 1.01 (+1% regression).
+# - Ratchet prompt if measured ratio < limit * 0.98 (>2% improvement): update
+#   the line in this file in the same pull request so gains are never lost.
+# - Zero post-start allocations in every `stormpetrel` row (no tolerance).
+# - Peak memory <= `max_memory_bytes` in every `stormpetrel` connection row.
+#
+# Never raise a limit in this file without an explicit ruling.
+
+[ratios]
+quic_long_header = 1.0000
+quic_short_header = 1.0000
+quic_coalesced_3 = 1.0000
+quic_params_read = 1.0000
+quic_params_write = 1.0000

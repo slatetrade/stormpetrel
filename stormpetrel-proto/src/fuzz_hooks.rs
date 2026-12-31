@@ -369,6 +369,11 @@ const KEYS_PTO: Duration = Duration::from_millis(20);
 /// One end of a connection of which there is nothing but the keys.
 struct KeysEnd {
   levels: Levels<Plain>,
+  plain: Plain,
+  side: EndpointRole,
+  first_change: u64,
+  /// How far the handshake has come.
+  steps: u8,
   /// The 1-RTT keys that the engine brings next.
   coming: PlainPacket,
   /// For each packet number space, the next number, and the largest one that has come.
@@ -416,15 +421,33 @@ impl KeysEnd {
     levels.install_early(headers, packets);
     let (headers, packets) = plain.keys(PacketType::Handshake, side, 2);
     levels.install_handshake(headers, packets);
-    let (headers, now) = plain.keys(PacketType::OneRtt, side, 3);
-    let next = now.next_generation();
-    levels.install_data(headers, now, next, first_change);
+    let (_, now) = plain.keys(PacketType::OneRtt, side, 3);
     Self {
       levels,
-      coming: next.next_generation(),
+      plain,
+      side,
+      first_change,
+      steps: 0,
+      coming: now.next_generation().next_generation(),
       next: [0; 3],
       largest: [None; 3],
     }
+  }
+
+  /// The handshake goes on: there are 1-RTT keys, then it is complete, and then confirmed.
+  fn step(&mut self) {
+    match self.steps {
+      0 => {
+        let (headers, now) = self.plain.keys(PacketType::OneRtt, self.side, 3);
+        let next = now.next_generation();
+        self
+          .levels
+          .install_data(headers, now, next, self.first_change);
+      }
+      1 => self.levels.complete(),
+      _ => self.levels.confirm(),
+    }
+    self.steps = self.steps.saturating_add(1);
   }
 
   fn generation(&mut self) -> u64 {
@@ -567,8 +590,9 @@ pub fn fuzz_keys(data: &[u8]) -> Result<(), &'static str> {
     .map(|side| KeysEnd::new(plain, side, first_change));
   if (cfg & 2) != 0 {
     for end in &mut ends {
-      end.levels.complete();
-      end.levels.confirm();
+      end.step();
+      end.step();
+      end.step();
     }
   }
   let mut now_ns: u64 = 1_000_000;
@@ -704,14 +728,18 @@ pub fn fuzz_keys(data: &[u8]) -> Result<(), &'static str> {
       }
       14 => {
         if let Some(end) = ends.get_mut(side) {
-          end.levels.complete();
-          end.levels.confirm();
+          end.step();
         }
       }
       _ => {
-        let Some(kind) = cur.u8() else { break };
+        // The 1-RTT keys stay as long as the connection.
+        let kind = match cur.u8() {
+          Some(b) if !kind_of(b).is_one_rtt() => kind_of(b),
+          Some(_) => continue,
+          None => break,
+        };
         if let Some(end) = ends.get_mut(side) {
-          end.levels.forget(kind_of(kind));
+          end.levels.forget(kind);
         }
       }
     }

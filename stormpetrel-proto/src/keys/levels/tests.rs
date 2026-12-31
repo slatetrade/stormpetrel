@@ -133,6 +133,27 @@ fn early_data_goes_one_way_and_ends_with_the_first_one_rtt_keys() {
 }
 
 #[test]
+fn early_data_behind_a_one_rtt_packet_is_thrown_away_and_is_no_failure() {
+  let plain = Plain::new(0);
+  let [mut client, mut server] = both_sides(plain);
+  // This client goes on with early data, though it has 1-RTT keys.
+  let mut early = client_for(PacketType::ZeroRtt, plain);
+  let [mut zero, mut one, mut four] =
+    [0, 1, 4].map(|number| seal(&mut early, PacketType::ZeroRtt, number));
+  let [mut two, mut three] = [2, 3].map(|number| seal(&mut client, PacketType::OneRtt, number));
+  assert!(open(&mut server, PacketType::ZeroRtt, &mut zero).is_ok());
+  assert!(open(&mut server, PacketType::OneRtt, &mut three).is_ok());
+  assert!(open(&mut server, PacketType::OneRtt, &mut two).is_ok());
+  // One that was late is as good as before.
+  assert!(open(&mut server, PacketType::ZeroRtt, &mut one).is_ok());
+  assert_eq!(
+    open(&mut server, PacketType::ZeroRtt, &mut four),
+    Err(Unopened::Refused)
+  );
+  assert_eq!(server.failed, 0);
+}
+
+#[test]
 fn a_packet_for_which_there_are_no_keys_stays_as_it_is_and_is_no_failure() {
   for kind in KINDS {
     let [_, mut server] = both_sides(Plain::new(0));

@@ -125,8 +125,8 @@ pub(crate) enum Unopened {
   NoKeys,
   /// It is too short for a packet, and is thrown away (RFC 9001 §5.4.2).
   TooShort,
-  /// No key that we have opens it, and it is thrown away (RFC 9001 §5.5). Its octets are worthless
-  /// now.
+  /// No key opens it that its number allows, and it is thrown away (RFC 9001 §5.5). Its octets are
+  /// worthless now.
   Refused,
   /// The connection ends with this code.
   Broken(TransportError),

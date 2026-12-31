@@ -52,6 +52,8 @@ pub(crate) struct Levels<C: Crypto> {
   is_complete: bool,
   /// The handshake is confirmed, so we may change keys.
   is_confirmed: bool,
+  /// The lowest number that 1-RTT keys have opened.
+  first_data: Option<u64>,
   /// How many packets did not open, on the whole connection and with whatever key.
   failed: u64,
   /// There were more of them than there may be. Nothing is opened any more.
@@ -70,6 +72,7 @@ impl<C: Crypto> Levels<C> {
       data: None,
       is_complete: false,
       is_confirmed: false,
+      first_data: None,
       failed: 0,
       is_over: false,
       #[cfg(feature = "simulation")]
@@ -207,6 +210,13 @@ impl<C: Crypto> Levels<C> {
     if opened == Err(Unopened::Refused) {
       self.count_failure(limits)?;
     }
+    let number = opened?.number;
+    if kind.is_one_rtt() {
+      self.first_data = Some(self.first_data.map_or(number, |first| first.min(number)));
+    } else if kind.is_zero_rtt() && self.first_data.is_some_and(|first| number > first) {
+      // Behind the first 1-RTT packet nothing comes with older keys (RFC 9001 §5.5 and §5.6).
+      return Err(Unopened::Refused);
+    }
     opened
   }
 
@@ -291,6 +301,7 @@ impl<C: Crypto> Levels<C> {
     }
     h.write_bool(self.is_complete);
     h.write_bool(self.is_confirmed);
+    h.write_opt_u64(self.first_data);
     h.write_u64(self.failed);
     h.write_bool(self.is_over);
     h.finish()

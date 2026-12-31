@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-stormpetrel-proto = { path = "..", features = ["std"] }
+stormpetrel-proto = { path = "..", features = ["std", "simulation"] }
 
 [[bin]]
 name = "datagram"
@@ -35,6 +35,20 @@ bench = false
 [[bin]]
 name = "recovery"
 path = "fuzz_targets/recovery.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "keys"
+path = "fuzz_targets/keys.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "token"
+path = "fuzz_targets/token.rs"
 test = false
 doc = false
 bench = false

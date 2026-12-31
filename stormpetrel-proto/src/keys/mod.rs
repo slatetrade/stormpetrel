@@ -23,7 +23,7 @@ mod token;
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub(crate) mod hollow;
 
-#[cfg(any(test, feature = "simulation"))]
+#[cfg(any(test, fuzzing, feature = "simulation"))]
 #[allow(dead_code)]
 pub(crate) mod plain;
 

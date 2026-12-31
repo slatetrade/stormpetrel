@@ -66,6 +66,14 @@ pub(crate) mod received;
 #[allow(dead_code)]
 pub(crate) mod recovery;
 
+/// Packet protection, key updates, address tokens and stateless resets, over a cryptographic
+/// library that the caller brings (RFC 9001 §5 and §6; RFC 9000 §8.1 and §10.3).
+pub mod keys;
+pub use keys::{
+  Crypto, HeaderKeys, InvalidToken, KeyLimits, MAX_TOKEN_LEN, PacketKeys, RETRY_KEY, RETRY_NONCE,
+  Refused, ResetToken, TAG_LEN, Token, TokenAges, TokenFor, read_token, write_token,
+};
+
 /// Deterministic simulation inspection hooks (`check`, `digest`, `marks`, and
 /// [`simulation::MARKS`]).
 ///
@@ -146,3 +154,10 @@ pub mod __bench;
 #[doc(hidden)]
 #[path = "alloc_gate_hooks.rs"]
 pub mod __alloc_gate;
+
+/// Internal hooks for tests of the keys over a real cryptographic library.
+/// Doc-hidden and exempt from semver.
+#[cfg(any(feature = "alloc", feature = "std"))]
+#[doc(hidden)]
+#[path = "keys_hooks.rs"]
+pub mod __keys;

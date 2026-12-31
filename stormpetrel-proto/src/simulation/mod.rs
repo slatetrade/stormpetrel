@@ -10,9 +10,11 @@
 //! this module or its per-struct mark words exist (zero bytes, zero
 //! instructions).
 
-#[cfg(any(feature = "alloc", feature = "std"))]
-use crate::time::Time;
 use core::time::Duration;
+
+use crate::time::Time;
+
+pub use crate::keys::plain::{Plain, PlainHeader, PlainPacket};
 
 /// An internal state invariant failed during a simulation `check()`.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, thiserror::Error)]
@@ -57,6 +59,13 @@ pub const MARKS: &[&str] = &[
   "recovery.optimistic_ack_rejected",
   "recovery.retry_reset",
   "recovery.new_path_reset",
+  "keys.changed_by_us",
+  "keys.changed_by_peer",
+  "keys.changed_by_both",
+  "keys.old_behind_new",
+  "keys.next_missing",
+  "keys.used_up",
+  "keys.too_many_failed",
 ];
 
 const _: () = assert!(MARKS.len() <= 128);
@@ -95,6 +104,20 @@ pub(crate) const MARK_RECOVERY_OPTIMISTIC_ACK_REJECTED: u128 = 1 << 14;
 pub(crate) const MARK_RECOVERY_RETRY_RESET: u128 = 1 << 15;
 #[allow(dead_code)]
 pub(crate) const MARK_RECOVERY_NEW_PATH_RESET: u128 = 1 << 16;
+#[allow(dead_code)]
+pub(crate) const MARK_KEYS_CHANGED_BY_US: u128 = 1 << 17;
+#[allow(dead_code)]
+pub(crate) const MARK_KEYS_CHANGED_BY_PEER: u128 = 1 << 18;
+#[allow(dead_code)]
+pub(crate) const MARK_KEYS_CHANGED_BY_BOTH: u128 = 1 << 19;
+#[allow(dead_code)]
+pub(crate) const MARK_KEYS_OLD_BEHIND_NEW: u128 = 1 << 20;
+#[allow(dead_code)]
+pub(crate) const MARK_KEYS_NEXT_MISSING: u128 = 1 << 21;
+#[allow(dead_code)]
+pub(crate) const MARK_KEYS_USED_UP: u128 = 1 << 22;
+#[allow(dead_code)]
+pub(crate) const MARK_KEYS_TOO_MANY_FAILED: u128 = 1 << 23;
 
 /// Architecture-independent 64-bit FNV-1a state digester.
 ///
@@ -169,13 +192,11 @@ impl Hasher {
     }
   }
 
-  #[cfg(any(feature = "alloc", feature = "std"))]
   #[inline]
   pub(crate) fn write_time(&mut self, t: Time) {
     self.write_u64(t.as_nanos());
   }
 
-  #[cfg(any(feature = "alloc", feature = "std"))]
   #[inline]
   pub(crate) fn write_opt_time(&mut self, t: Option<Time>) {
     match t {

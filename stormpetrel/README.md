@@ -11,6 +11,7 @@ Today `stormpetrel` contains the Sans-I/O QUIC wire codec alone, re-exported as 
 - Frame decoding, validation, classification, and encoding for all RFC 9000 §19 frames and RFC 9221 `DATAGRAM` frames, with `PADDING` run merging and an infallible descending `ACK` range iterator.
 - Transport parameter decoding and encoding for all RFC 9000 §18.2 parameters and RFC 9221 `max_datagram_frame_size` (RFC 9000 §7.4, §18).
 - Transport error codes including `CRYPTO_ERROR` (RFC 9000 §20.1).
+- The trait through which a cryptographic library comes in, and the tokens with which a server validates an address (RFC 9001 §5, RFC 9000 §8.1).
 
 The crate is `no_std` without `std`, `forbid(unsafe_code)`, and allocation-free.
 

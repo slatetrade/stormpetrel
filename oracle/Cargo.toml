@@ -10,6 +10,7 @@ publish = false
 stormpetrel-proto = { workspace = true, features = ["std"] }
 s2n-quic-core = "0.94"
 s2n-codec = "0.94"
+ring = "0.17"
 
 [lints]
 workspace = true

@@ -1,12 +1,25 @@
 //! Leaf-path forwarders for `tests/no_panic.rs`. Gated behind
 //! `test-no-panic`, doc-hidden, and exempt from semver.
 
-use core::time::Duration;
+use core::{net::SocketAddr, time::Duration};
 use std::alloc::Global;
 
 use crate::{
+  cid::ConnectionId,
   frame::{Frame, decode_frame},
+  keys::{
+    MAX_TOKEN_LEN, Token, TokenAges, TokenFor,
+    hollow::{Hollow, HollowKeys},
+    levels::Levels,
+    protect::{Purpose, Unopened},
+    read_token,
+    reset::{RESET_CHANCE_LEN, is_reset, last_octets, write_reset},
+    retry::{check_retry, write_retry},
+    write_token,
+  },
   limits::Limits,
+  packet::{InitialHeader, PacketType, ProtectedPacket, ShortHeader, decode_packet},
+  packet_number,
   received::{EcnCodepoint, Received, Space},
   recovery::{Fate, Recovery, Sent, View},
   time::Time,
@@ -210,3 +223,184 @@ pub fn recovery_lifecycle_ops(
   }
   acc
 }
+
+/// Opaque keys of a whole connection, over a library whose answers the compiler cannot foresee.
+pub struct NoPanicKeys(Levels<Hollow>);
+
+impl NoPanicKeys {
+  /// Keys at the Initial and at the 1-RTT level, behind a handshake.
+  pub fn new(first_change: u64) -> Self {
+    let [now, next] = [HollowKeys::new(0), HollowKeys::new(1)];
+    let mut levels = Levels::new();
+    levels.install_initial(now, now);
+    levels.install_data(now, now, next, first_change);
+    levels.complete();
+    levels.confirm();
+    Self(levels)
+  }
+}
+
+#[inline]
+const fn kind_of(is_short: bool) -> PacketType {
+  if is_short {
+    PacketType::OneRtt
+  } else {
+    PacketType::Initial
+  }
+}
+
+/// Forwards to the header encoders and to `Levels::seal`.
+#[inline]
+pub fn keys_seal(
+  keys: &mut NoPanicKeys,
+  now_ns: u64,
+  is_short: bool,
+  is_close: bool,
+  number: u64,
+  packet: &mut [u8],
+) -> usize {
+  let Ok(encoded) = packet_number::encode(number, None) else {
+    return 0;
+  };
+  let id = ConnectionId::EMPTY;
+  let written = if is_short {
+    ShortHeader::new(id, false, false, encoded).encode(packet)
+  } else {
+    let room = packet.len().saturating_sub(13);
+    InitialHeader::new(id, id, &[], room, encoded).encode(packet)
+  };
+  let Ok(written) = written else {
+    return 0;
+  };
+  let purpose = if is_close {
+    Purpose::Close
+  } else {
+    Purpose::Traffic
+  };
+  let sealed = keys.0.seal(
+    Time::from_nanos(now_ns),
+    kind_of(is_short),
+    purpose,
+    number,
+    &written,
+    packet,
+  );
+  match sealed {
+    Ok(()) => written.pn_offset(),
+    Err(error) => error.code() as usize,
+  }
+}
+
+/// Forwards to `Levels::open`, and for a 1-RTT packet on to `DataKeys::acked`, as if it had
+/// acknowledged itself.
+#[inline]
+pub fn keys_open(
+  keys: &mut NoPanicKeys,
+  now_ns: u64,
+  pto_ns: u64,
+  is_short: bool,
+  at: usize,
+  largest: Option<u64>,
+  packet: &mut [u8],
+) -> usize {
+  let (now, pto) = (Time::from_nanos(now_ns), Duration::from_nanos(pto_ns));
+  let opened = match keys
+    .0
+    .open(now, pto, kind_of(is_short), at, largest, packet)
+  {
+    Ok(opened) => opened,
+    Err(Unopened::Broken(error)) => return error.code() as usize,
+    Err(_) => return usize::MAX,
+  };
+  let Some(frames) = packet.get(opened.payload()) else {
+    return 0;
+  };
+  let Some(data) = keys.0.data().filter(|_| is_short) else {
+    return frames.len();
+  };
+  match data.acked(now, pto, opened.number(), opened.generation()) {
+    Ok(()) => frames.len(),
+    Err(error) => error.code() as usize,
+  }
+}
+
+/// Forwards to the calls that move the 1-RTT keys on without a packet.
+#[inline]
+pub fn keys_move_on(keys: &mut NoPanicKeys, now_ns: u64, next: u64) -> usize {
+  let now = Time::from_nanos(now_ns);
+  let is_later = keys.0.deadline().is_some_and(|until| until > now);
+  keys.0.handle_deadline(now);
+  let Some(data) = keys.0.data() else {
+    return 0;
+  };
+  data.want_change();
+  usize::from(is_later)
+    .wrapping_add(usize::from(data.take_next_owed()))
+    .wrapping_add(usize::from(data.bring_next(HollowKeys::new(next))))
+    .wrapping_add(1)
+}
+
+/// Forwards to `write_token`, for a Retry or for later.
+#[inline]
+pub fn token_write(
+  salt: [u8; 16],
+  ids: Option<(&[u8], &[u8])>,
+  to: SocketAddr,
+  date: u64,
+  out: &mut [u8; MAX_TOKEN_LEN],
+) -> usize {
+  let purpose = match ids {
+    Some((first_id, id)) => TokenFor::Retry {
+      first_id: ConnectionId::from_slice(first_id).unwrap_or_default(),
+      id: ConnectionId::from_slice(id).unwrap_or_default(),
+    },
+    None => TokenFor::Address,
+  };
+  write_token(&Hollow, &salt, &purpose, to, date, out).unwrap_or(0)
+}
+
+/// Forwards to `read_token`.
+#[inline]
+pub fn token_read(token: &[u8], from: SocketAddr, id: &[u8], date: u64, age_secs: u64) -> usize {
+  let id = ConnectionId::from_slice(id).unwrap_or_default();
+  let age = Duration::from_secs(age_secs);
+  let ages = TokenAges::new().with_retry(age).with_address(age);
+  match read_token(&Hollow, token, from, &id, date, ages) {
+    None => 1,
+    Some(Err(_)) => 2,
+    Some(Ok(Token::Address { .. })) => 3,
+    Some(Ok(Token::Retry { first_id })) => first_id.len().wrapping_add(4),
+  }
+}
+
+/// Forwards to `write_retry` and `check_retry`.
+#[inline]
+pub fn retry_write_and_check(first_id: &[u8], id: &[u8], token: &[u8], out: &mut [u8]) -> usize {
+  let first_id = ConnectionId::from_slice(first_id).unwrap_or_default();
+  let id = ConnectionId::from_slice(id).unwrap_or_default();
+  let len = write_retry(&Hollow, &first_id, first_id, id, token, out).unwrap_or(0);
+  match decode_packet(out.get(..len).unwrap_or(&[]), 0) {
+    Ok((_, ProtectedPacket::Retry(retry))) => {
+      let is_taken = check_retry(&Hollow, &first_id, &retry).is_ok();
+      len.wrapping_add(usize::from(is_taken))
+    }
+    _ => usize::MAX,
+  }
+}
+
+/// Forwards to `write_reset`, `last_octets` and `is_reset`.
+#[inline]
+pub fn reset_write_and_find(
+  id: &[u8],
+  answered: usize,
+  chance: &[u8; RESET_CHANCE_LEN],
+  out: &mut [u8],
+) -> usize {
+  let id = ConnectionId::from_slice(id).unwrap_or_default();
+  let len = write_reset(&Hollow, &id, answered, chance, out).unwrap_or(0);
+  let is_found = last_octets(out).is_some_and(|last| is_reset(&last, &[last]));
+  len.wrapping_add(usize::from(is_found)).wrapping_add(1)
+}
+
+/// How many random octets [`reset_write_and_find`] takes.
+pub const RESET_CHANCE: usize = RESET_CHANCE_LEN;

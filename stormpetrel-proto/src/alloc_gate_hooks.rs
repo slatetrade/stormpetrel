@@ -1,13 +1,29 @@
 //! Internal hooks exercising Q2 state machines over a caller-supplied
-//! `Allocator` for the zero-global-allocation arena gate test.
-//! Doc-hidden and exempt from semver.
+//! `Allocator`, and the keys without any, for the zero-global-allocation arena
+//! gate test. Doc-hidden and exempt from semver.
 
-use core::time::Duration;
+use core::{
+  net::{IpAddr, Ipv4Addr, SocketAddr},
+  time::Duration,
+};
 use std::alloc::Allocator;
 
 use crate::{
+  cid::ConnectionId,
   frame::{AckRange, EcnCounts, Frame, decode_frame, encode_ack},
+  keys::{
+    Crypto, MAX_TOKEN_LEN, Token, TokenAges, TokenFor,
+    hollow::{Hollow, HollowKeys},
+    levels::Levels,
+    protect::Purpose,
+    read_token,
+    reset::{MIN_RESET_LEN, RESET_CHANCE_LEN, is_reset, last_octets, write_reset},
+    retry::{check_retry, write_retry},
+    write_token,
+  },
   limits::{CongestionAlgorithm, Limits},
+  packet::{PacketType, ProtectedPacket, ShortHeader, decode_packet},
+  packet_number,
   received::{EcnCodepoint, Received, Space},
   recovery::{Recovery, Sent, View},
   time::Time,
@@ -144,4 +160,104 @@ fn drive_recovery<A: Allocator>(rec: &mut Recovery<u32, A>) -> Result<(), &'stat
     let _ = rec.marks();
   }
   Ok(())
+}
+
+/// Seals a 1-RTT packet at one end and opens it at the other. Returns the generation of its keys.
+fn pass(
+  from: &mut Levels<Hollow>,
+  to: &mut Levels<Hollow>,
+  now: Time,
+  number: u64,
+) -> Result<u64, &'static str> {
+  let mut packet = [0u8; 64];
+  let encoded = packet_number::encode(number, None).map_err(|_| "number too large")?;
+  let written = ShortHeader::new(ConnectionId::EMPTY, false, false, encoded)
+    .encode(&mut packet)
+    .map_err(|_| "header too long")?;
+  let (kind, purpose) = (PacketType::OneRtt, Purpose::Traffic);
+  from
+    .seal(now, kind, purpose, number, &written, &mut packet)
+    .map_err(|_| "Levels::seal failed")?;
+  let (pto, largest) = (Duration::from_millis(1), number.checked_sub(1));
+  let opened = to
+    .open(now, pto, kind, written.pn_offset(), largest, &mut packet)
+    .map_err(|_| "Levels::open failed")?;
+  Ok(opened.generation())
+}
+
+/// Seals and opens packets while the keys change, and writes and reads a token, a Retry and a
+/// reset. None of it knows an allocator.
+///
+/// Returns how often the keys have changed, or `Err(reason)` if anything went wrong.
+pub fn exercise_keys() -> Result<u64, &'static str> {
+  let keys = HollowKeys::new;
+  let mut ends = [Levels::<Hollow>::new(), Levels::<Hollow>::new()];
+  for end in &mut ends {
+    end.install_data(keys(99), keys(0), keys(1), u64::MAX);
+    end.complete();
+    end.confirm();
+  }
+  let [us, them] = &mut ends;
+  let mut generation = 0;
+  for number in 0..32u64 {
+    let now = Time::from_nanos(number.saturating_mul(TEN_MS));
+    let sent = pass(us, them, now, number)?;
+    generation = pass(them, us, now, number)?;
+    if sent != generation {
+      return Err("the other end has not followed");
+    }
+    let data = us.data().ok_or("no 1-RTT keys")?;
+    data
+      .acked(now, Duration::from_millis(1), number, generation)
+      .map_err(|_| "DataKeys::acked failed")?;
+    data.want_change();
+    for end in [&mut *us, &mut *them] {
+      end.handle_deadline(now);
+      if let Some(data) = end.data()
+        && data.take_next_owed()
+        && !data.bring_next(keys(generation.saturating_add(1)))
+      {
+        return Err("DataKeys::bring_next refused a key that was missing");
+      }
+      #[cfg(feature = "simulation")]
+      {
+        end.check().map_err(|_| "Levels::check failed")?;
+        let _ = (end.digest(), end.marks());
+      }
+    }
+  }
+
+  let id = ConnectionId::from_slice(&[7; 8]).map_err(|_| "invalid connection ID")?;
+  let home = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 443);
+  let first_id = ConnectionId::from_slice(&[8; 8]).map_err(|_| "invalid connection ID")?;
+  let mut token = [0u8; MAX_TOKEN_LEN];
+  let purpose = TokenFor::Retry { first_id, id };
+  let len = write_token(&Hollow, &[3; 16], &purpose, home, 1, &mut token)
+    .map_err(|_| "write_token failed")?;
+  let token = token.get(..len).ok_or("token out of bounds")?;
+  let read = read_token(&Hollow, token, home, &id, 1, TokenAges::new());
+  if read != Some(Ok(Token::Retry { first_id })) {
+    return Err("read_token failed");
+  }
+
+  let mut out = [0u8; 256];
+  let len = write_retry(&Hollow, &first_id, first_id, id, token, &mut out)
+    .map_err(|_| "write_retry failed")?;
+  let retry = out.get(..len).ok_or("Retry out of bounds")?;
+  let Ok((_, ProtectedPacket::Retry(retry))) = decode_packet(retry, 0) else {
+    return Err("write_retry wrote something else");
+  };
+  check_retry(&Hollow, &first_id, &retry).map_err(|_| "check_retry failed")?;
+
+  let len = write_reset(&Hollow, &id, 1_200, &[0x55; RESET_CHANCE_LEN], &mut out)
+    .filter(|len| *len >= MIN_RESET_LEN)
+    .ok_or("write_reset failed")?;
+  let last = out
+    .get(..len)
+    .and_then(last_octets)
+    .ok_or("reset too short")?;
+  if !is_reset(&last, &[Hollow.reset_token(&id)]) {
+    return Err("is_reset failed");
+  }
+  Ok(generation)
 }

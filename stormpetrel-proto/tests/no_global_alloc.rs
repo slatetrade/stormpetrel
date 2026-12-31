@@ -1,7 +1,7 @@
 //! Zero-global-allocation gate: runs Q2 recovery and received-packet tracking
-//! over a bump arena backed by a static byte array while a counting global
-//! allocator observes every global allocation on the test thread and asserts
-//! that the count is 0.
+//! over a bump arena backed by a static byte array, and the keys, which know no
+//! allocator, while a counting global allocator observes every global
+//! allocation on the test thread and asserts that the count is 0.
 
 #[cfg(any(feature = "alloc", feature = "std"))]
 mod gate {
@@ -147,12 +147,14 @@ mod gate {
     COUNTING_ENABLED.store(true, Ordering::SeqCst);
 
     let res = stormpetrel_proto::__alloc_gate::exercise_q2_in(arena);
+    let keys = stormpetrel_proto::__alloc_gate::exercise_keys();
 
     COUNTING_ENABLED.store(false, Ordering::SeqCst);
     COUNTING_THIS_THREAD.with(|flag| flag.set(false));
     let global_calls = GLOBAL_ALLOC_CALLS.load(Ordering::SeqCst);
 
     let bound = res.expect("Q2 static-arena exercise succeeded");
+    assert_eq!(keys, Ok(31), "each packet but the first has new keys");
     assert_eq!(
       global_calls, 0,
       "expected 0 global allocator calls when running over static-array arena, saw {global_calls}"

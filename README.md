@@ -18,6 +18,13 @@ It is written for [`fulmar`](https://github.com/slatetrade/fulmar), whose HTTP/3
 - All memory is given at the start, and everything that a peer can make grow has a limit with a name.
 - RFC 9000, RFC 9001, RFC 9002, RFC 9221 and RFC 9287.
 
+## Crates
+
+- [`stormpetrel-proto`](stormpetrel-proto): the Sans-I/O QUIC protocol core (currently the wire codec: packet headers, frames, transport parameters, and error codes).
+- [`stormpetrel`](stormpetrel): the top-level crate programs depend on, re-exporting `stormpetrel-proto` as `stormpetrel::proto`.
+
+Drivers for `tokio`, `smol`, and `io_uring` follow when the core is finished.
+
 The name: a storm petrel is a small seabird that lives where the weather is bad. It is a relative of the fulmar.
 
 ## License

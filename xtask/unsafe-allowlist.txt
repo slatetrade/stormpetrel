@@ -1,0 +1,2 @@
+# Modules allowed to lower `unsafe_code`, one `<crate> <module path>` per line.
+# `stormpetrel` forbids `unsafe` everywhere, so this list is intentionally empty.

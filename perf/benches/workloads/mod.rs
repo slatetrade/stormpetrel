@@ -7,6 +7,7 @@
 //! |---|---|---|
 //! | wire | `quic_short_header`, `quic_stream_frame`, `quic_ack_1`, `quic_ack_8`, `quic_ack_64` | short header decode, STREAM frame decode, and ACK decode + range walk |
 //! | recovery | `quic_recovery_ack_1000`, `quic_recovery_full_ring_1000`, `quic_received_in_order` | 1,000-packet ACK/loss sweep, full-ring churn at bound, and in-order ACK generation |
+//! | streams | `quic_stream_in_order_take`, `quic_stream_gap_64k`, `quic_stream_send_1m_in_order`, `quic_stream_send_1m_reverse_ack` | stream reassembly and 1 MiB chunked send/ack hot paths |
 
 #![allow(dead_code)]
 
@@ -24,6 +25,8 @@ pub enum Family {
   Wire,
   /// Loss recovery and received-packet tracking hot paths.
   Recovery,
+  /// Stream receive reassembly and chunked send/settlement hot paths.
+  Streams,
 }
 
 impl Family {
@@ -32,6 +35,7 @@ impl Family {
     match self {
       Self::Wire => "wire",
       Self::Recovery => "recovery",
+      Self::Streams => "streams",
     }
   }
 }
@@ -102,6 +106,34 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 32,
     hi: 64,
     run: quic::received_in_order,
+  },
+  Workload {
+    name: "quic_stream_in_order_take",
+    family: Family::Streams,
+    lo: 32,
+    hi: 64,
+    run: quic::stream_in_order_take,
+  },
+  Workload {
+    name: "quic_stream_gap_64k",
+    family: Family::Streams,
+    lo: 2,
+    hi: 4,
+    run: quic::stream_gap_64k,
+  },
+  Workload {
+    name: "quic_stream_send_1m_in_order",
+    family: Family::Streams,
+    lo: 32,
+    hi: 64,
+    run: quic::stream_send_1m_in_order,
+  },
+  Workload {
+    name: "quic_stream_send_1m_reverse_ack",
+    family: Family::Streams,
+    lo: 32,
+    hi: 64,
+    run: quic::stream_send_1m_reverse_ack,
   },
 ];
 

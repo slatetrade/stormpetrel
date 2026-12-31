@@ -16,11 +16,19 @@
 //!   two replacements, and query `room` against the full ring.
 //! - `quic_received_in_order`: `n` pairs of in-order eliciting packets received,
 //!   each followed by encoding an `ACK` for two and pruning the range.
+//! - `quic_stream_in_order_take`: `n` contiguous 1 KiB `STREAM` pieces received
+//!   in order and taken immediately.
+//! - `quic_stream_gap_64k`: `n` rounds buffering 64 KiB behind a 1 KiB gap then
+//!   closing the gap to flush all 65 KiB.
+//! - `quic_stream_send_1m_in_order`: `n` x 16 KiB chunks (512 KiB at `lo`, 1 MiB
+//!   at `hi`) written as `STREAM` frames and settled in packet order.
+//! - `quic_stream_send_1m_reverse_ack`: same `n` x 16 KiB chunks settled from
+//!   the last packet back to the first.
 
 use std::hint::black_box;
 
 use stormpetrel_proto::{
-  __bench::{BenchFullRing, BenchReceived, BenchRecovery},
+  __bench::{BenchFullRing, BenchReceived, BenchRecovery, BenchStreamRecv, BenchStreamSend},
   AckRange, ConnectionId, EncodedPacketNumber, Frame, PacketNumberLen, ShortHeader, StreamFrame,
   frame::{decode_frame, encode_ack},
   packet::decode_packet,
@@ -181,5 +189,44 @@ pub(super) fn received_in_order(n: usize, region: &mut Region<'_>) {
       acc = acc.wrapping_add(bench.run_in_order_pair(black_box(now_ns), black_box(&mut out)));
     }
     black_box(acc);
+  });
+}
+
+static STREAM_CHUNK_1K: [u8; 1_024] = [0x5au8; 1_024];
+static STREAM_CHUNK_16K: [u8; 16_384] = [0x3cu8; 16_384];
+
+pub(super) fn stream_in_order_take(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchStreamRecv::new().expect("reserve stream recv");
+  assert_eq!(bench.run_in_order_take(1, &STREAM_CHUNK_1K), 1_024);
+
+  region(&mut || {
+    black_box(bench.run_in_order_take(black_box(n), black_box(&STREAM_CHUNK_1K)));
+  });
+}
+
+pub(super) fn stream_gap_64k(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchStreamRecv::new().expect("reserve stream recv");
+  assert_eq!(bench.run_gap_64k(1, &STREAM_CHUNK_1K), 65 * 1_024);
+
+  region(&mut || {
+    black_box(bench.run_gap_64k(black_box(n), black_box(&STREAM_CHUNK_1K)));
+  });
+}
+
+pub(super) fn stream_send_1m_in_order(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchStreamSend::new().expect("reserve stream send");
+  assert!(bench.run_chunks(1, &STREAM_CHUNK_16K, false) >= 16_384);
+
+  region(&mut || {
+    black_box(bench.run_chunks(black_box(n), black_box(&STREAM_CHUNK_16K), false));
+  });
+}
+
+pub(super) fn stream_send_1m_reverse_ack(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchStreamSend::new().expect("reserve stream send");
+  assert!(bench.run_chunks(1, &STREAM_CHUNK_16K, true) >= 16_384);
+
+  region(&mut || {
+    black_box(bench.run_chunks(black_box(n), black_box(&STREAM_CHUNK_16K), true));
   });
 }

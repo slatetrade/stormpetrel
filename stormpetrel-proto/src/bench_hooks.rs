@@ -2,13 +2,17 @@
 //! Doc-hidden and exempt from semver.
 
 use core::time::Duration;
-use std::alloc::Global;
+use std::{alloc::Global, vec::Vec};
 
 use crate::{
-  frame::{AckFrame, AckRange, Frame, decode_frame, encode_ack},
+  frame::{AckFrame, AckRange, Frame, StreamDir, StreamFrame, decode_frame, encode_ack},
   limits::Limits,
   received::{EcnCodepoint, Received, Space},
-  recovery::{Recovery, Room, Sent},
+  recovery::{Fate, Recovery, Room, Sent},
+  stream::{
+    Streams,
+    types::{Item, Level, PeerLimits, StreamId},
+  },
   time::Time,
 };
 
@@ -201,5 +205,203 @@ impl BenchReceived {
     } else {
       0
     }
+  }
+}
+
+/// Zero-allocation stream receive benchmark harness (`in_order_take` and `gap_64k`).
+pub struct BenchStreamRecv {
+  st: Streams<&'static [u8], Global>,
+  stream_id: StreamId,
+  next_offset: u64,
+}
+
+impl BenchStreamRecv {
+  /// Pre-allocates receive buffers for stream benchmarks.
+  pub fn new() -> Option<Self> {
+    let limits = Limits::new()
+      .with_max_local_bidi_streams(2)
+      .with_max_local_uni_streams(2)
+      .with_max_peer_bidi_streams(2)
+      .with_max_peer_uni_streams(2)
+      .with_max_chunks(8)
+      .with_max_items(64)
+      .with_max_crypto_octets(4_096)
+      .with_max_datagrams(4)
+      .with_connection_window(262_144)
+      .with_stream_window(131_072)
+      .with_stream_update_threshold(32_768)
+      .with_connection_update_threshold(32_768);
+    let mut st = Streams::with_reserved(true, limits, Global).ok()?;
+    let stream_id = StreamId::from_parts(0, false, StreamDir::Uni)?;
+    st.make_room(stream_id, 0, 131_072).ok()?;
+    Some(Self {
+      st,
+      stream_id,
+      next_offset: 0,
+    })
+  }
+
+  /// Receives `n` contiguous 1 KiB pieces in order and takes each immediately.
+  pub fn run_in_order_take(&mut self, n: usize, payload: &[u8]) -> usize {
+    let mut taken = 0usize;
+    let mut ctrl = [0u8; 64];
+    for _ in 0..n {
+      let Ok(sf) = StreamFrame::new(self.stream_id.get(), self.next_offset, payload, false) else {
+        break;
+      };
+      if self
+        .st
+        .receive(&sf, |p| {
+          let len = p.octets.len();
+          taken = taken.saturating_add(len);
+          len
+        })
+        .is_err()
+      {
+        break;
+      }
+      self.next_offset = self.next_offset.saturating_add(payload.len() as u64);
+      self.flush_control(&mut ctrl);
+    }
+    taken
+  }
+
+  fn flush_control(&mut self, ctrl: &mut [u8; 64]) {
+    if !self.st.has_control() {
+      return;
+    }
+    let mut items = [Item::Window; 4];
+    let mut len = 0usize;
+    let _ = self.st.write_control(ctrl, |it| {
+      if let Some(slot) = items.get_mut(len) {
+        *slot = it;
+        len = len.saturating_add(1);
+        true
+      } else {
+        false
+      }
+    });
+    for &it in items.get(..len).unwrap_or(&[]) {
+      self.st.settle(it, Fate::Acked);
+    }
+  }
+
+  /// For `n` rounds, buffers 64 KiB (64 x 1 KiB) ahead of a 1 KiB gap, then
+  /// delivers the missing head piece so all 65 KiB flush in order.
+  pub fn run_gap_64k(&mut self, n: usize, chunk_1k: &[u8]) -> usize {
+    let mut taken = 0usize;
+    let mut ctrl = [0u8; 64];
+    let step = chunk_1k.len() as u64;
+    for _ in 0..n {
+      let base = self.next_offset;
+      for i in 1..=64u64 {
+        let off = base.saturating_add(i.saturating_mul(step));
+        let Ok(sf) = StreamFrame::new(self.stream_id.get(), off, chunk_1k, false) else {
+          return taken;
+        };
+        if self.st.receive(&sf, |p| p.octets.len()).is_err() {
+          return taken;
+        }
+      }
+      let Ok(head) = StreamFrame::new(self.stream_id.get(), base, chunk_1k, false) else {
+        return taken;
+      };
+      if self
+        .st
+        .receive(&head, |p| {
+          let len = p.octets.len();
+          taken = taken.saturating_add(len);
+          len
+        })
+        .is_err()
+      {
+        return taken;
+      }
+      self.next_offset = base.saturating_add(65u64.saturating_mul(step));
+      self.flush_control(&mut ctrl);
+    }
+    taken
+  }
+}
+
+/// Zero-allocation stream send + settlement benchmark harness (in-order vs
+/// reverse-order acknowledgment of 16 KiB chunks up to 1 MiB).
+pub struct BenchStreamSend {
+  st: Streams<&'static [u8], Global>,
+  stream_id: StreamId,
+  items: Vec<Item>,
+  pkt: [u8; 1_200],
+}
+
+impl BenchStreamSend {
+  /// Pre-allocates send rings, chunks, and item buffer for up to 1 MiB in flight.
+  pub fn new() -> Option<Self> {
+    let limits = Limits::new()
+      .with_max_local_bidi_streams(2)
+      .with_max_local_uni_streams(2)
+      .with_max_peer_bidi_streams(2)
+      .with_max_peer_uni_streams(2)
+      .with_max_send_octets(2_097_152)
+      .with_max_chunks(128)
+      .with_max_items(2_048)
+      .with_max_crypto_octets(4_096)
+      .with_max_datagrams(4)
+      .with_connection_window(65_536)
+      .with_stream_window(65_536);
+    let mut st = Streams::with_reserved(true, limits, Global).ok()?;
+    st.peer_limits(PeerLimits {
+      initial_max_data: crate::varint::MAX,
+      initial_max_stream_data_bidi_local: crate::varint::MAX,
+      initial_max_stream_data_bidi_remote: crate::varint::MAX,
+      initial_max_stream_data_uni: crate::varint::MAX,
+      initial_max_streams_bidi: 4,
+      initial_max_streams_uni: 4,
+      max_datagram_frame_size: None,
+    })
+    .ok()?;
+    let stream_id = st.open(StreamDir::Uni).ok()?;
+    Some(Self {
+      st,
+      stream_id,
+      items: Vec::with_capacity(2_048),
+      pkt: [0u8; 1_200],
+    })
+  }
+
+  /// Queues `chunk_count` chunks of `chunk_16k`, writes every packet out via
+  /// `write_new`, and settles all emitted items either in order or in reverse.
+  pub fn run_chunks(
+    &mut self,
+    chunk_count: usize,
+    chunk_16k: &'static [u8],
+    reverse_ack: bool,
+  ) -> usize {
+    self.items.clear();
+    for _ in 0..chunk_count {
+      if self.st.send(self.stream_id, chunk_16k).is_err() {
+        break;
+      }
+    }
+    let mut bytes_written = 0usize;
+    loop {
+      let n = self.st.write_new(Level::Data, &mut self.pkt, |it| {
+        self.items.push(it);
+        true
+      });
+      if n == 0 {
+        break;
+      }
+      bytes_written = bytes_written.saturating_add(n);
+    }
+    if reverse_ack {
+      while let Some(it) = self.items.pop() {
+        self.st.settle(it, Fate::Acked);
+      }
+    } else {
+      for it in self.items.drain(..) {
+        self.st.settle(it, Fate::Acked);
+      }
+    }
+    bytes_written
   }
 }

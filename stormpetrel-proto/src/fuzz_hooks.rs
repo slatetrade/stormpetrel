@@ -5,10 +5,14 @@ use core::time::Duration;
 use std::{alloc::Global, collections::BTreeSet, vec::Vec};
 
 use crate::{
-  frame::{AckRange, EcnCounts, Frame, decode_frame, encode_ack},
+  frame::{AckRange, EcnCounts, Frame, StreamDir, decode_frame, decode_payload, encode_ack},
   limits::{CongestionAlgorithm, Limits},
   received::{EcnCodepoint, Received, Space},
-  recovery::{Recovery, Room, Sent, View},
+  recovery::{Fate, Recovery, Room, Sent, View},
+  stream::{
+    Streams,
+    types::{Item, Level, PeerLimits, Rank, StreamId},
+  },
   time::Time,
 };
 
@@ -345,5 +349,329 @@ pub fn fuzz_recovery(data: &[u8]) -> Result<(), &'static str> {
   if rec.in_flight() != 0 {
     return Err("in_flight non-zero after draining all spaces");
   }
+  Ok(())
+}
+
+#[inline]
+const fn level_of(b: u8) -> Level {
+  match b & 3 {
+    0 => Level::Initial,
+    1 => Level::Handshake,
+    _ => Level::Data,
+  }
+}
+
+/// Fuzzes inbound peer frames decoded from arbitrary bytes against `Streams`.
+pub fn fuzz_stream_frames(data: &[u8]) -> Result<(), &'static str> {
+  let Some(&cfg) = data.first() else {
+    return Ok(());
+  };
+  let rest = data.get(1..).unwrap_or(&[]);
+  let is_client = (cfg & 1) != 0;
+  let reserved = (cfg & 2) != 0;
+  let limits = Limits::new()
+    .with_max_local_bidi_streams(4)
+    .with_max_local_uni_streams(4)
+    .with_max_peer_bidi_streams(4)
+    .with_max_peer_uni_streams(4)
+    .with_max_chunks(32)
+    .with_max_items(64)
+    .with_max_crypto_octets(8_192)
+    .with_max_datagrams(8)
+    .with_connection_window(16_384)
+    .with_stream_window(8_192);
+  let mut st = if reserved {
+    match Streams::<&'static [u8], Global>::with_reserved(is_client, limits, Global) {
+      Ok(s) => s,
+      Err(_) => return Ok(()),
+    }
+  } else {
+    Streams::<&'static [u8], Global>::new_in(is_client, limits, Global)
+  };
+  let _ = st.peer_limits(PeerLimits {
+    initial_max_data: 16_384,
+    initial_max_stream_data_bidi_local: 8_192,
+    initial_max_stream_data_bidi_remote: 8_192,
+    initial_max_stream_data_uni: 8_192,
+    initial_max_streams_bidi: 4,
+    initial_max_streams_uni: 4,
+    max_datagram_frame_size: Some(1_200),
+  });
+  // Open one local bidi stream so peer frames targeting a local stream also execute.
+  let _ = st.open(StreamDir::Bidi);
+
+  let level = level_of(cfg >> 2);
+  let take_cap = usize::from(cfg >> 4).saturating_mul(64);
+  let Ok(iter) = decode_payload(rest) else {
+    return Ok(());
+  };
+  let mut out = [0u8; 256];
+  for decoded in iter {
+    let Ok(frame) = decoded else {
+      break;
+    };
+    match frame {
+      Frame::Stream(sf) => {
+        if let Some(id) = StreamId::new(sf.stream_id()) {
+          if st.make_room(id, sf.offset(), sf.data().len()).is_ok() {
+            let _ = st.receive(&sf, |p| p.octets.len().min(take_cap));
+          }
+          if let Some(piece) = st.read(id) {
+            let n = piece.octets.len().min(take_cap);
+            let _ = st.consume(id, n);
+          }
+        }
+      }
+      Frame::Crypto(cf) => {
+        if st
+          .make_room_crypto(level, cf.offset(), cf.data().len())
+          .is_ok()
+        {
+          let _ = st.receive_crypto(level, &cf, |p| p.octets.len().min(take_cap));
+        }
+        if let Some(piece) = st.read_crypto(level) {
+          let n = piece.octets.len().min(take_cap);
+          let _ = st.consume_crypto(level, n);
+        }
+      }
+      Frame::ResetStream(rf) => {
+        if let Some(id) = StreamId::new(rf.stream_id())
+          && st.make_room_peer_stream(id).is_ok()
+        {
+          let _ = st.handle_reset_stream(&rf);
+        }
+      }
+      Frame::StopSending(ssf) => {
+        if let Some(id) = StreamId::new(ssf.stream_id())
+          && st.make_room_peer_stream(id).is_ok()
+        {
+          let _ = st.handle_stop_sending(&ssf);
+        }
+      }
+      Frame::MaxData(md) => st.handle_max_data(&md),
+      Frame::MaxStreamData(msd) => {
+        if let Some(id) = StreamId::new(msd.stream_id())
+          && st.make_room_peer_stream(id).is_ok()
+        {
+          let _ = st.handle_max_stream_data(&msd);
+        }
+      }
+      Frame::MaxStreams(ms) => st.handle_max_streams(&ms),
+      Frame::DataBlocked(db) => st.handle_data_blocked(&db),
+      Frame::StreamDataBlocked(sdb) => {
+        let _ = st.handle_stream_data_blocked(&sdb);
+      }
+      Frame::StreamsBlocked(sb) => st.handle_streams_blocked(&sb),
+      _ => {}
+    }
+    let _ = st.write_control(&mut out, |_| true);
+    while st.poll_event().is_some() {}
+  }
+  Ok(())
+}
+
+/// Fuzzes caller operations and random packet settlement fates against `Streams`.
+pub fn fuzz_stream_calls(data: &[u8]) -> Result<(), &'static str> {
+  let mut cur = Cursor::new(data);
+  let Some(cfg) = cur.u8() else {
+    return Ok(());
+  };
+  let is_client = (cfg & 1) != 0;
+  let reserved = (cfg & 2) != 0;
+  let limits = Limits::new()
+    .with_max_local_bidi_streams(4)
+    .with_max_local_uni_streams(4)
+    .with_max_peer_bidi_streams(4)
+    .with_max_peer_uni_streams(4)
+    .with_max_chunks(16)
+    .with_max_items(32)
+    .with_max_crypto_octets(4_096)
+    .with_max_datagrams(4)
+    .with_connection_window(8_192)
+    .with_stream_window(4_096);
+  let mut st = if reserved {
+    match Streams::<Vec<u8>, Global>::with_reserved(is_client, limits, Global) {
+      Ok(s) => s,
+      Err(_) => return Ok(()),
+    }
+  } else {
+    Streams::<Vec<u8>, Global>::new_in(is_client, limits, Global)
+  };
+  let _ = st.peer_limits(PeerLimits {
+    initial_max_data: 8_192,
+    initial_max_stream_data_bidi_local: 4_096,
+    initial_max_stream_data_bidi_remote: 4_096,
+    initial_max_stream_data_uni: 4_096,
+    initial_max_streams_bidi: 4,
+    initial_max_streams_uni: 4,
+    max_datagram_frame_size: Some(1_200),
+  });
+
+  let mut opened: Vec<StreamId> = Vec::new();
+  let mut in_flight: Vec<Item> = Vec::new();
+  let mut out = [0u8; 512];
+
+  while let Some(op) = cur.u8() {
+    match op & 0x0f {
+      0 => {
+        let dir = if (op & 0x10) == 0 {
+          StreamDir::Bidi
+        } else {
+          StreamDir::Uni
+        };
+        if let Ok(id) = st.open(dir) {
+          opened.push(id);
+        }
+      }
+      1 | 2 => {
+        let Some(sel) = cur.u8() else { break };
+        let Some(len_b) = cur.u8() else { break };
+        if !opened.is_empty()
+          && let Some(&id) = opened.get(usize::from(sel).checked_rem(opened.len()).unwrap_or(0))
+        {
+          let room = st.send_room(id);
+          let want = usize::from(len_b).saturating_add(1);
+          if u64::try_from(want).is_ok_and(|w| w <= room.octets()) {
+            let _ = st.send(id, std::vec![sel; want]);
+          }
+        }
+      }
+      3 => {
+        let Some(sel) = cur.u8() else { break };
+        if !opened.is_empty()
+          && let Some(&id) = opened.get(usize::from(sel).checked_rem(opened.len()).unwrap_or(0))
+        {
+          let _ = st.finish(id);
+        }
+      }
+      4 => {
+        let Some(sel) = cur.u8() else { break };
+        if !opened.is_empty()
+          && let Some(&id) = opened.get(usize::from(sel).checked_rem(opened.len()).unwrap_or(0))
+        {
+          let _ = st.reset(id, u64::from(sel));
+        }
+      }
+      5 => {
+        let Some(sel) = cur.u8() else { break };
+        if !opened.is_empty()
+          && let Some(&id) = opened.get(usize::from(sel).checked_rem(opened.len()).unwrap_or(0))
+        {
+          if (op & 0x10) == 0 {
+            let _ = st.stop(id, u64::from(sel));
+          } else {
+            let _ = st.release(id);
+          }
+        }
+      }
+      6 => {
+        let Some(sel) = cur.u8() else { break };
+        if !opened.is_empty()
+          && let Some(&id) = opened.get(usize::from(sel).checked_rem(opened.len()).unwrap_or(0))
+        {
+          if let Some(rank) = Rank::new(sel & 31) {
+            st.set_rank(id, rank, (sel & 32) != 0);
+          }
+          st.set_window(id, u64::from(sel).saturating_mul(64));
+          let _ = st.attach(id, u32::from(sel));
+        }
+      }
+      7 => {
+        let Some(b) = cur.u8() else { break };
+        let lvl = level_of(b);
+        let len = usize::from(b >> 2).saturating_add(1);
+        let _ = st.write_crypto(lvl, std::vec![b; len]);
+      }
+      8 => {
+        let Some(b) = cur.u8() else { break };
+        let len = usize::from(b).saturating_add(1);
+        let _ = st.send_datagram(std::vec![b; len], 1_200);
+      }
+      9 | 10 => {
+        let Some(b) = cur.u8() else { break };
+        let lvl = level_of(b);
+        let room = usize::from(b >> 2).saturating_mul(8).min(out.len());
+        let mut cap = usize::from(op >> 4).saturating_add(1);
+        if let Some(buf) = out.get_mut(..room) {
+          let n1 = st.write_again(lvl, buf, |it| {
+            if cap == 0 {
+              return false;
+            }
+            cap = cap.saturating_sub(1);
+            in_flight.push(it);
+            true
+          });
+          if let Some(rem) = buf.get_mut(n1..) {
+            let _ = st.write_new(lvl, rem, |it| {
+              if cap == 0 {
+                return false;
+              }
+              cap = cap.saturating_sub(1);
+              in_flight.push(it);
+              true
+            });
+          }
+        }
+      }
+      11 => {
+        let Some(b) = cur.u8() else { break };
+        let room = usize::from(b).saturating_mul(2).min(out.len());
+        if let Some(buf) = out.get_mut(..room) {
+          let n = st.write_control(buf, |it| {
+            in_flight.push(it);
+            true
+          });
+          if let Some(rem) = buf.get_mut(n..) {
+            let _ = st.write_datagram(rem, usize::from(b).saturating_mul(8));
+          }
+        }
+      }
+      12 | 13 => {
+        let Some(b) = cur.u8() else { break };
+        if !in_flight.is_empty() {
+          let idx = usize::from(b).checked_rem(in_flight.len()).unwrap_or(0);
+          let it = in_flight.swap_remove(idx);
+          let fate = if (op & 1) == 0 {
+            Fate::Acked
+          } else {
+            Fate::Lost
+          };
+          st.settle(it, fate);
+        }
+      }
+      14 => {
+        let Some(b) = cur.u8() else { break };
+        let lvl = level_of(b);
+        // Mirror connection order: settle all in-flight items first, then discard.
+        for it in in_flight.drain(..) {
+          st.settle(it, Fate::Acked);
+        }
+        st.discard(lvl);
+      }
+      _ => {
+        // Mirror connection order: settle all in-flight items first, then begin_again.
+        for it in in_flight.drain(..) {
+          st.settle(it, Fate::Acked);
+        }
+        st.begin_again();
+        opened.clear();
+        let _ = st.peer_limits(PeerLimits {
+          initial_max_data: 8_192,
+          initial_max_stream_data_bidi_local: 4_096,
+          initial_max_stream_data_bidi_remote: 4_096,
+          initial_max_stream_data_uni: 4_096,
+          initial_max_streams_bidi: 4,
+          initial_max_streams_uni: 4,
+          max_datagram_frame_size: Some(1_200),
+        });
+      }
+    }
+    while st.poll_event().is_some() {}
+  }
+
+  for it in in_flight.drain(..) {
+    st.settle(it, Fate::Acked);
+  }
+  while st.poll_event().is_some() {}
   Ok(())
 }

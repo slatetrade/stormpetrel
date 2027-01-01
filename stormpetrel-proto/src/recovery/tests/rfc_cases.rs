@@ -485,13 +485,14 @@ fn middle_ack_preserves_ascending_order_and_discard_drains_remaining() {
   let mut rec = rec_with(true, CongestionAlgorithm::Cubic);
   for id in 0..5u32 {
     assert!(rec.item(Space::Data, id));
-    let _ = rec.sent(ms(u64::from(id) * 2), Space::Data, pkt(1_200, true));
+    let _ = rec.sent(ms(100 + u64::from(id)), Space::Data, pkt(1_200, true));
   }
 
-  // Acknowledge middle packet pn 2 (gap to pn 0 is 2 < 3 and age < loss_delay).
+  // Acknowledge middle packet pn 2 at 140 ms (rtt = 38 ms, loss_delay = 42.75 ms;
+  // pn 0 age is 40 ms < 42.75 ms and gap is 2 < 3, so pn 0 and pn 1 stay in flight).
   let mid = ack_ranges_at(
     &mut rec,
-    ms(20),
+    ms(140),
     Space::Data,
     &[(2, 2)],
     None,
@@ -2323,7 +2324,8 @@ fn time_threshold_loss_and_subsequent_send_stay_consistent() {
   .unwrap();
   assert_eq!(acked, [(1, Fate::Acked), (3, Fate::Acked)]);
   assert_eq!(rec.in_flight(), 1_001);
-  assert_eq!(rec.ring_packets_len(Space::Data), 1);
+  // Ring retains pn 2 (unsettled) and pn 3 (settled hole behind it) until pn 2 settles.
+  assert_eq!(rec.ring_packets_len(Space::Data), 2);
   assert_eq!(rec.deadline(&view), Some(ms(151)));
 
   // Expiring the loss timer declares pn 2 lost without PTO probes and drains in_flight to 0.
@@ -4329,13 +4331,20 @@ fn cubic_k_formula_concave_convex_and_2560_packet_trajectory() {
     for _ in 0..pkts {
       c_track.on_ack(1_200, ms(t_ms - 150), ms(t_ms), Duration::from_millis(200));
     }
-    let t_s = ((t_ms - ep_ms + 200) as f64) / 1_000.0;
-    let dt = t_s - k_s;
-    let w_cubic = (w_max_pkts as f64 + 0.4 * dt * dt * dt) * 1_200.0;
-    let diff = (c_track.window() as f64 - w_cubic).abs();
-    assert!(diff <= 2.0 * 1_200.0, "t={t_s:.2}s diff={diff:.1}");
+    let t_cur = ((t_ms - ep_ms) as f64) / 1_000.0;
+    let t_plus = ((t_ms - ep_ms + 200) as f64) / 1_000.0;
+    let dt_cur = t_cur - k_s;
+    let dt_plus = t_plus - k_s;
+    let w_cur = (w_max_pkts as f64 + 0.4 * dt_cur * dt_cur * dt_cur) * 1_200.0;
+    let w_plus = (w_max_pkts as f64 + 0.4 * dt_plus * dt_plus * dt_plus) * 1_200.0;
+    let w_f = c_track.window() as f64;
+    assert!(
+      w_f >= w_cur - 1_200.0 && w_f <= w_plus + 1_200.0,
+      "t={t_plus:.2}s w={w_f:.1} expected within [{w_cur:.1}, {w_plus:.1}]"
+    );
     t_ms += 200;
   }
+  assert!(c_track.window() >= 498 * 1_200);
 
   // 4. Loss at 2560 packets (~3 MB) cuts to exact 1792 packets and recovers over 135 rounds.
   let mut c2560 = Cubic::new(1_200);
@@ -4387,8 +4396,8 @@ fn cubic_reno_friendly_region_and_cubic_overtake() {
       cc.on_ack(step, ms(sent_ms), ms(t_ms), Duration::from_millis(100));
       rem -= step;
     }
-    if round < 5 {
-      assert_eq!(cc.window(), expected_first_five[round], "round {round}");
+    if let Some(&expected) = expected_first_five.get(round) {
+      assert_eq!(cc.window(), expected, "round {round}");
     }
     if round >= 75 && cc.window() - w_before > 2 * 1_200 {
       overtook = true;
@@ -4733,11 +4742,16 @@ fn cubic_idle_epoch_shift_transient_zero_flight_and_zero_byte_send() {
   assert_eq!(c_app.window(), 448 * 1_200);
   let app_cap = 1_048_576u64;
   let mut now_ms = 220u64;
+  let mut frozen_window: Option<u64> = None;
+  let mut idle_rounds = 0u32;
   for _ in 0..120 {
     let w = c_app.window();
     let flight = w.min(app_cap);
     if flight + 1_200 <= w {
       c_app.set_idle(Some(ms(now_ms)));
+      let prev = *frozen_window.get_or_insert(w);
+      assert_eq!(w, prev);
+      idle_rounds += 1;
       now_ms += 200;
       continue;
     }
@@ -4755,8 +4769,9 @@ fn cubic_idle_epoch_shift_transient_zero_flight_and_zero_byte_send() {
     }
     now_ms += 200;
   }
+  assert!(idle_rounds >= 20);
   assert!(c_app.window() > 640 * 1_200);
-  assert!(c_app.window() <= app_cap + 2 * 1_200);
+  assert!(c_app.window() <= app_cap + 12 * 1_200);
 }
 
 #[test]

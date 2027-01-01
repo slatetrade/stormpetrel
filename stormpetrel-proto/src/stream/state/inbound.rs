@@ -182,6 +182,7 @@ impl<B, A: Allocator> Streams<B, A> {
 
   // ── Inbound Frames (Non-Allocating) ────────────────────────────────────────
 
+  #[inline]
   pub(crate) fn receive(
     &mut self,
     frame: &StreamFrame<'_>,
@@ -335,6 +336,7 @@ impl<B, A: Allocator> Streams<B, A> {
     }
   }
 
+  #[cold]
   fn finish_stream_recv(&mut self, place: u32) {
     if let Some((_, s)) = self.stores.get_mut(place) {
       s.recv.end_delivered = true;

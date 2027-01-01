@@ -290,10 +290,15 @@ fn ecn_to_bits(ecn: EcnCodepoint) -> u8 {
   }
 }
 
-fn side_view(p: &Packets<Plain, Vec<u8>>, is_client: bool, heard: Time) -> View {
+fn side_view(
+  p: &Packets<Plain, Vec<u8>>,
+  is_client: bool,
+  confirmed: bool,
+  heard: Time,
+) -> View {
   View {
     client: is_client,
-    confirmed: true,
+    confirmed,
     keys: [
       p.levels().has(PacketType::Initial),
       p.levels().has(PacketType::Handshake),
@@ -305,8 +310,13 @@ fn side_view(p: &Packets<Plain, Vec<u8>>, is_client: bool, heard: Time) -> View 
   }
 }
 
-fn next_deadline(p: &Packets<Plain, Vec<u8>>, is_client: bool, heard: Time) -> Option<Time> {
-  let view = side_view(p, is_client, heard);
+fn next_deadline(
+  p: &Packets<Plain, Vec<u8>>,
+  is_client: bool,
+  confirmed: bool,
+  heard: Time,
+) -> Option<Time> {
+  let view = side_view(p, is_client, confirmed, heard);
   let mut best = p.recovery().deadline(&view);
   for sp in [Space::Initial, Space::Handshake, Space::Data] {
     if let Some(d) = p.received().ack_deadline(sp) {
@@ -465,12 +475,29 @@ fn run_one_seed(seed: u64) -> (u128, u64) {
   }
 
   let mut phase_clean = false;
+  let mut confirmed = false;
   let mut steps = 0usize;
-  let max_steps = 400usize;
+  let max_steps = 2_000usize;
   let mut marks = 0u128;
 
   while steps < max_steps {
     steps += 1;
+    if !confirmed
+      && recv_crypto[0][0] == sent_crypto[1][0]
+      && recv_crypto[1][0] == sent_crypto[0][0]
+      && recv_crypto[0][1] == sent_crypto[1][1]
+      && recv_crypto[1][1] == sent_crypto[0][1]
+    {
+      confirmed = true;
+      pair.client.end_level(PacketType::Initial, &mut ctrls[0]);
+      pair.client.end_level(PacketType::Handshake, &mut ctrls[0]);
+      pair.server.end_level(PacketType::Initial, &mut ctrls[1]);
+      pair.server.end_level(PacketType::Handshake, &mut ctrls[1]);
+      probes[0][0] = 0;
+      probes[0][1] = 0;
+      probes[1][0] = 0;
+      probes[1][1] = 0;
+    }
     if !phase_clean && steps == 60 {
       phase_clean = true;
       line.set_plan(
@@ -550,6 +577,7 @@ fn run_one_seed(seed: u64) -> (u128, u64) {
 
     // 2. Check completion when on clean wire with nothing in flight.
     if phase_clean
+      && confirmed
       && !sent_any
       && line.in_flight() == 0
       && pair.client.recovery().in_flight() == 0
@@ -574,13 +602,13 @@ fn run_one_seed(seed: u64) -> (u128, u64) {
 
     // 3. Advance virtual clock to earliest network arrival or protocol deadline.
     let mut next_at: Option<Duration> = line.next();
-    for side in 0..2 {
+    for (side, &heard_at) in heard.iter().enumerate() {
       let ep = if side == 0 {
         &pair.client
       } else {
         &pair.server
       };
-      if let Some(t) = next_deadline(ep, side == 0, heard[side]) {
+      if let Some(t) = next_deadline(ep, side == 0, confirmed, heard_at) {
         let d = Duration::from_nanos(t.as_nanos());
         next_at = Some(next_at.map_or(d, |cur| cur.min(d)));
       }
@@ -645,7 +673,7 @@ fn run_one_seed(seed: u64) -> (u128, u64) {
       } else {
         &mut pair.server
       };
-      let view = side_view(ep, side == 0, heard[side]);
+      let view = side_view(ep, side == 0, confirmed, heard[side]);
       if ep.recovery().deadline(&view).is_some_and(|d| d <= now) {
         let back = crate::connection::item::Back {
           streams: &mut ep.streams,

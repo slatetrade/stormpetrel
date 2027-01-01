@@ -436,6 +436,7 @@ impl<A: Allocator> RecvPool<A> {
     Ok(())
   }
 
+  #[inline]
   fn alloc_block_no_grow(&mut self, is_crypto: bool) -> Option<u32> {
     let over = if is_crypto {
       self.live_crypto_blocks >= self.bounds.crypto_blocks_cap
@@ -466,6 +467,7 @@ impl<A: Allocator> RecvPool<A> {
     Some(idx_u32)
   }
 
+  #[inline]
   fn free_block(&mut self, idx: u32, is_crypto: bool) {
     if let Ok(i) = usize::try_from(idx)
       && let Some(slot) = self.block_next.as_mut().get_mut(i)
@@ -480,6 +482,7 @@ impl<A: Allocator> RecvPool<A> {
     }
   }
 
+  #[inline]
   fn alloc_row_no_grow(&mut self) -> Option<u32> {
     let row_len = self.bounds.stream_row_len;
     let idx = if self.free_row != NONE {
@@ -506,6 +509,7 @@ impl<A: Allocator> RecvPool<A> {
     Some(idx_u32)
   }
 
+  #[inline]
   fn free_row(&mut self, row: u32) {
     if let Ok(i) = usize::try_from(row)
       && let Some(slot) = self.row_next.as_mut().get_mut(i)

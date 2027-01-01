@@ -6,15 +6,7 @@ use std::alloc::Global;
 
 use crate::{
   cid::ConnectionId,
-  connection::{
-    Path,
-    config::Config,
-    end::{End, Reason},
-    ids::{IdFrame, Ids},
-    parameters::{Eight, Seen, peers, remembered},
-    paths::{Origin, Outcome, Paths, Spot},
-  },
-  frame::{Frame, NewConnectionIdFrame, StreamDir, decode_frame},
+connection::{config::Config, end::{End, Reason}, ids::{IdFrame, Ids}, parameters::{Eight, Seen, peers, remembered}, paths::{Origin, Outcome, Paths, Spot}, Path}, frame::{Frame, NewConnectionIdFrame, StreamDir, decode_frame}, endpoint::{table::{Added, TOKENS_EACH, Table}, Handle},
   keys::{
     MAX_TOKEN_LEN, ResetToken, Token, TokenAges, TokenFor,
     hollow::{Hollow, HollowKeys},
@@ -951,4 +943,80 @@ pub fn paths_packet_ops(
     .wrapping_add(u64::from(paths.0.path(spot).is_some()))
     .wrapping_add(paths.0.theirs(spot).unwrap_or(0))
     .wrapping_add(paths.0.deadline().map_or(0, Time::as_nanos))
+}
+
+/// Opaque pre-allocated `Table` wrapper constructed outside `#[no_panic]` shims
+/// and passed by mutable reference through `black_box`.
+pub struct NoPanicTable(Table<Global>);
+
+impl NoPanicTable {
+  /// Allocates a fixed-capacity `Table` outside the `#[no_panic]` shim so all
+  /// runtime lookup and mutation operations are verified panic-free at link time.
+  pub fn new(most: u32, key: [u8; 16]) -> Option<Self> {
+    Table::new_in(most, key, Global).ok().map(Self)
+  }
+}
+
+/// Forwards to every post-construction `Table` operation.
+#[inline]
+pub fn table_packet_ops(
+  table: &mut NoPanicTable,
+  place: u32,
+  generation: u32,
+  peer: SocketAddr,
+  id_bytes: &[u8],
+  token_bytes: [u8; 16],
+  op: u8,
+) -> u64 {
+  let handle = Handle::new(place, generation);
+  let cid = ConnectionId::from_slice(id_bytes).unwrap_or(ConnectionId::EMPTY);
+  let token = ResetToken::new(token_bytes);
+  let mut acc = 0u64;
+  match op & 0x0f {
+    0 => {
+      if let Some(h) = table.0.open() {
+        acc = acc.wrapping_add(u64::from(h.place()));
+      }
+    }
+    1 => acc = acc.wrapping_add(u64::from(table.0.close(handle))),
+    2 => {
+      acc = acc.wrapping_add(match table.0.add_id(handle, &cid) {
+        Added::Yes => 1,
+        Added::Taken => 2,
+        Added::Full => 3,
+        Added::Gone => 4,
+      });
+    }
+    3 => acc = acc.wrapping_add(u64::from(table.0.remove_id(handle, &cid))),
+    4 => {
+      acc = acc.wrapping_add(match table.0.set_first(handle, peer, &cid) {
+        Added::Yes => 1,
+        Added::Taken => 2,
+        Added::Full => 3,
+        Added::Gone => 4,
+      });
+    }
+    5 => {
+      let arr: [Option<ResetToken>; TOKENS_EACH] = [Some(token), None, None];
+      table.0.set_tokens(handle, arr);
+    }
+    6 => {
+      if let Some(h) = table.0.find_id(id_bytes) {
+        acc = acc.wrapping_add(u64::from(h.place()));
+      }
+    }
+    7 => {
+      if let Some(h) = table.0.find_first(peer, id_bytes) {
+        acc = acc.wrapping_add(u64::from(h.place()));
+      }
+    }
+    8 => {
+      if let Some(h) = table.0.find_token(&token) {
+        acc = acc.wrapping_add(u64::from(h.place()));
+      }
+    }
+    9 => table.0.set_note(handle, place),
+    _ => acc = acc.wrapping_add(u64::from(table.0.note(handle).unwrap_or(0))),
+  }
+  acc.wrapping_add(u64::from(table.0.live()))
 }

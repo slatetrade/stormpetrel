@@ -34,6 +34,8 @@ pub enum Family {
   Keys,
   /// Connection state machine hot paths.
   Connection,
+  /// Endpoint lookup and admission state machines.
+  Endpoint,
 }
 
 impl Family {
@@ -45,6 +47,7 @@ impl Family {
       Self::Streams => "streams",
       Self::Keys => "keys",
       Self::Connection => "connection",
+      Self::Endpoint => "endpoint",
     }
   }
 }
@@ -220,6 +223,20 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 500,
     hi: 1_000,
     run: quic::paths_came_1000,
+  },
+  Workload {
+    name: "quic_table_find_1000",
+    family: Family::Endpoint,
+    lo: 500,
+    hi: 1_000,
+    run: quic::table_find_1000,
+  },
+  Workload {
+    name: "quic_table_open_close_1000",
+    family: Family::Endpoint,
+    lo: 500,
+    hi: 1_000,
+    run: quic::table_open_close_1000,
   },
 ];
 

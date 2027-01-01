@@ -122,11 +122,11 @@ pub const MARKS: &[&str] = &[
   "",
   "",
   // 69..74: table
-  "",
-  "",
-  "",
-  "",
-  "",
+  "table.full_open_rejected",
+  "table.stale_handle_rejected",
+  "table.backward_shift_moved",
+  "table.first_replaced",
+  "table.probe_collision_step",
   // 74..79: nobody
   "",
   "",
@@ -278,6 +278,16 @@ pub(crate) const MARK_PATHS_VALIDATION_LOST: u128 = 1 << 61;
 pub(crate) const MARK_PATHS_PROBED_KEPT_UNDER_FLOOD: u128 = 1 << 62;
 #[allow(dead_code)]
 pub(crate) const MARK_PATHS_CLIENT_PACKET_TO_OLD_LOCAL: u128 = 1 << 63;
+#[allow(dead_code)]
+pub(crate) const MARK_TABLE_FULL_OPEN_REJECTED: u128 = 1 << 69;
+#[allow(dead_code)]
+pub(crate) const MARK_TABLE_STALE_HANDLE_REJECTED: u128 = 1 << 70;
+#[allow(dead_code)]
+pub(crate) const MARK_TABLE_BACKWARD_SHIFT_MOVED: u128 = 1 << 71;
+#[allow(dead_code)]
+pub(crate) const MARK_TABLE_FIRST_REPLACED: u128 = 1 << 72;
+#[allow(dead_code)]
+pub(crate) const MARK_TABLE_PROBE_COLLISION_STEP: u128 = 1 << 73;
 
 /// Architecture-independent 64-bit FNV-1a state digester.
 ///

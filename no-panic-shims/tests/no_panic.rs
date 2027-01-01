@@ -42,11 +42,11 @@ use stormpetrel_proto::{
   TransportParameters, TruncatedDetail, VERSION_1, VersionNegotiationHeader,
   frame::{ack_encoded_len, decode_frame, decode_payload, encode_ack},
   no_panic_internals::{
-    NoPanicKeys, NoPanicRecovery, NoPanicStreams, RESET_CHANCE, keys_move_on, keys_open, keys_seal,
-    received_insert_and_write, recovery_handle_ack, recovery_handle_deadline,
-    recovery_lifecycle_ops, recovery_sent, reset_write_and_find, retry_write_and_check,
-    streams_receive, streams_settle, streams_write_control, streams_write_octets, token_read,
-    token_write,
+    NoPanicKeys, NoPanicNobody, NoPanicRecovery, NoPanicStreams, RESET_CHANCE, keys_move_on,
+    keys_open, keys_seal, nobody_answer, nobody_destination, received_insert_and_write,
+    recovery_handle_ack, recovery_handle_deadline, recovery_lifecycle_ops, recovery_sent,
+    reset_write_and_find, retry_write_and_check, streams_receive, streams_settle,
+    streams_write_control, streams_write_octets, token_read, token_write,
   },
   packet::{decode_datagram, decode_packet, decode_unprotected_long, decode_unprotected_short},
   packet_number, transport_params, varint,
@@ -1173,6 +1173,85 @@ fn tokens_retries_and_resets_are_panic_free() {
       black_box([].as_mut_slice()),
     ),
     1
+  );
+}
+
+// ── endpoint stranger handling (Nobody & destination) ───────────────────────
+
+no_panic_shim! {
+  /// Shim over `endpoint::nobody::destination`.
+  fn shim_nobody_destination(datagram: &[u8], id_len: usize) -> usize {
+    nobody_destination(datagram, id_len)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Nobody::answer` (Version Negotiation and stateless resets).
+  fn shim_nobody_answer(
+    nobody: &mut NoPanicNobody,
+    now_ns: u64,
+    datagram: &[u8],
+    id_len: usize,
+    seed: u8,
+    out: &mut [u8],
+  ) -> usize {
+    nobody_answer(nobody, now_ns, datagram, id_len, seed, out)
+  }
+}
+
+#[test]
+fn nobody_is_panic_free() {
+  let mut nobody = NoPanicNobody::new();
+  let mut out = [0u8; 600];
+
+  // Short header reset path.
+  let mut short = [0x41u8; 64];
+  short[1..9].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+  assert!(shim_nobody_destination(black_box(short.as_slice()), black_box(8)) > 0);
+  assert!(
+    shim_nobody_answer(
+      black_box(&mut nobody),
+      black_box(0),
+      black_box(short.as_slice()),
+      black_box(8),
+      black_box(0x5a),
+      black_box(out.as_mut_slice()),
+    ) >= 21
+  );
+
+  // Unknown-version long header Version Negotiation path.
+  let mut unk = [0xaa; 1_200];
+  unk[0] = 0xc0;
+  unk[1..5].copy_from_slice(&0x1a2a_3a4au32.to_be_bytes());
+  unk[5] = 8;
+  unk[14] = 8;
+  assert!(shim_nobody_destination(black_box(unk.as_slice()), black_box(8)) > 0);
+  assert!(
+    shim_nobody_answer(
+      black_box(&mut nobody),
+      black_box(1_000_000),
+      black_box(unk.as_slice()),
+      black_box(8),
+      black_box(0x11),
+      black_box(out.as_mut_slice()),
+    ) > 0
+  );
+
+  // Empty & tiny buffer failure paths.
+  assert_eq!(
+    shim_nobody_destination(black_box([].as_slice()), black_box(8)),
+    0
+  );
+  assert_eq!(
+    shim_nobody_answer(
+      black_box(&mut nobody),
+      black_box(u64::MAX),
+      black_box([].as_slice()),
+      black_box(25),
+      black_box(0),
+      black_box([].as_mut_slice()),
+    ),
+    0
   );
 }
 

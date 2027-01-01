@@ -6,6 +6,7 @@ use std::alloc::Global;
 
 use crate::{
   cid::ConnectionId,
+  endpoint::nobody::{Nobody, destination},
   frame::{Frame, StreamDir, decode_frame},
   keys::{
     MAX_TOKEN_LEN, Token, TokenAges, TokenFor,
@@ -600,3 +601,59 @@ pub fn reset_write_and_find(
 
 /// How many random octets [`reset_write_and_find`] takes.
 pub const RESET_CHANCE: usize = RESET_CHANCE_LEN;
+
+/// Opaque stranger-datagram responder for `#[no_panic]` link verification.
+pub struct NoPanicNobody(Nobody);
+
+impl Default for NoPanicNobody {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl NoPanicNobody {
+  /// Constructs a fresh stranger responder.
+  #[inline]
+  pub const fn new() -> Self {
+    Self(Nobody::new())
+  }
+}
+
+/// Forwards to `endpoint::nobody::destination`.
+#[inline]
+pub fn nobody_destination(datagram: &[u8], id_len: usize) -> usize {
+  match destination(datagram, id_len) {
+    Some(id) => id
+      .len()
+      .wrapping_add(usize::from(id.first().copied().unwrap_or(0)))
+      .wrapping_add(1),
+    None => 0,
+  }
+}
+
+/// Forwards to `Nobody::answer` over the opaque `Hollow` crypto backend.
+#[inline]
+pub fn nobody_answer(
+  nobody: &mut NoPanicNobody,
+  now_ns: u64,
+  datagram: &[u8],
+  id_len: usize,
+  seed: u8,
+  out: &mut [u8],
+) -> usize {
+  let mut s = seed;
+  nobody.0.answer(
+    Time::from_nanos(now_ns),
+    datagram,
+    id_len,
+    &Hollow,
+    |buf| {
+      for b in buf.iter_mut() {
+        s = s.wrapping_mul(31).wrapping_add(17);
+        *b = s;
+      }
+    },
+    out,
+  )
+}

@@ -367,20 +367,17 @@ impl Rfc9002Model {
       newly_acked.push(p);
     }
 
-    let largest_sent = newly_acked
-      .iter()
-      .find(|p| p.number == ack_largest)
-      .map(|p| p.sent_ns)
-      .or_else(|| {
-        quiet_hit
-          .filter(|&(qn, _)| qn == ack_largest)
-          .map(|(_, t)| t)
-      })
-      .or_else(|| {
-        (raised && space == Space::Data)
-          .then(|| self.quiet_marks.when(ack_largest))
-          .flatten()
-      });
+    let largest_sent = match newly_acked.iter().find(|p| p.number == ack_largest) {
+      Some(p) => (!p.path_probe).then_some(p.sent_ns),
+      None => quiet_hit
+        .filter(|&(qn, _)| qn == ack_largest)
+        .map(|(_, t)| t)
+        .or_else(|| {
+          (raised && space == Space::Data)
+            .then(|| self.quiet_marks.when(ack_largest))
+            .flatten()
+        }),
+    };
     let any_eliciting = newly_acked.iter().any(|p| p.eliciting);
     if let Some(sent_ns) = largest_sent
       && any_eliciting

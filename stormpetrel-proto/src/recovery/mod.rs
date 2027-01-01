@@ -871,7 +871,10 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
               Some(newest_acked_current_path.map_or(pkt.at, |prev| prev.max(pkt.at)));
           }
           if pkt.number == ack_largest {
-            largest_newly_acked_at = Some((pkt.at, pkt.has(FLAG_CURRENT_PATH)));
+            largest_newly_acked_at = Some((
+              pkt.at,
+              pkt.has(FLAG_CURRENT_PATH) && !pkt.has(FLAG_PATH_PROBE),
+            ));
           }
         } else if new_largest >= pkt.number.saturating_add(PACKET_THRESHOLD) {
           if let Some(slot) = sp.packets.get_mut(idx) {

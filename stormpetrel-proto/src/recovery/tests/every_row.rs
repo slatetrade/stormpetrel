@@ -467,6 +467,55 @@ fn sec3_point3_rtt_ignored_when_largest_not_newly_acked() {
 }
 
 #[test]
+fn sec3_point3_path_probe_ack_does_not_move_rtt_estimate() {
+  let mut rec = new_rec(true, Limits::new());
+  for i in 0..4u64 {
+    let sent_at = ms(i * 20);
+    let pn = rec.sent(sent_at, Space::Data, pkt(1200, true));
+    let b = encode_ack_buf(&[(pn, pn)], None);
+    rec
+      .handle_ack(
+        ms(i * 20 + 10),
+        Space::Data,
+        &decode_ack_buf(&b),
+        Duration::ZERO,
+        true,
+        |_, _| {},
+      )
+      .unwrap();
+  }
+  let srtt_before = rec.rtt();
+  let var_before = rec.rtt_var();
+  let latest_before = rec.latest_rtt();
+  let min_before = rec.min_rtt();
+  assert_eq!(srtt_before, Duration::from_millis(10));
+
+  let mut probe = pkt(1200, true);
+  probe.path_probe = true;
+  let probe_pn = rec.sent(ms(100), Space::Data, probe);
+  assert_eq!(rec.in_flight(), 1200);
+
+  // ACK arrives 200 ms later naming the path probe as largest_acked:
+  // in-flight octets drop to 0, while the current path's RTT estimate does not move.
+  let b_probe = encode_ack_buf(&[(probe_pn, probe_pn)], None);
+  rec
+    .handle_ack(
+      ms(300),
+      Space::Data,
+      &decode_ack_buf(&b_probe),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  assert_eq!(rec.in_flight(), 0);
+  assert_eq!(rec.rtt(), srtt_before);
+  assert_eq!(rec.rtt_var(), var_before);
+  assert_eq!(rec.latest_rtt(), latest_before);
+  assert_eq!(rec.min_rtt(), min_before);
+}
+
+#[test]
 fn sec3_point3_ack_delay_rules_and_not_subtracted_below_min_rtt() {
   let mut rec = new_rec(true, Limits::new());
   rec.set_peer_max_ack_delay(Duration::from_millis(25));

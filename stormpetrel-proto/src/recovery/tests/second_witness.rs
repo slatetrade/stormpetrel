@@ -2289,11 +2289,15 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
         {
           flags.quiet_ce_boundary = true;
         }
+        let quiet_marked_hit =
+          last_quiet[si].is_some_and(|q| in_ranges(q) && marked_pns[si].contains(&q));
+        let model_has_last_quiet =
+          last_quiet[si].is_some_and(|q| newly_acked_model.iter().any(|p| p.packet_number == q));
         if ce_will_rise
           && model.old_path_until.is_some_and(|u| now_ns < u)
-          && newly_acked_model.iter().any(|p| {
+          && (newly_acked_model.iter().any(|p| {
             !p.in_flight && p.current_path && p.ecn && last_quiet[si] != Some(p.packet_number)
-          })
+          }) || (quiet_marked_hit && !model_has_last_quiet))
         {
           flags.quiet_overwritten_ecn_count = true;
         }

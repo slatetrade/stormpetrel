@@ -1312,9 +1312,10 @@ pub fn fuzz_attempts(data: &[u8]) -> Result<(), &'static str> {
   let Some((&cfg, mut rest)) = data.split_first() else {
     return Ok(());
   };
-  let max_att = u32::from(cfg & 0x0f).saturating_add(1);
+  let max_att_u8 = (cfg & 0x0f).saturating_add(1);
+  let max_att = u32::from(max_att_u8);
   let max_dg = ((cfg >> 4) & 0x03).saturating_add(1);
-  let max_octets = usize::from(max_att).saturating_mul(2_400);
+  let max_octets = usize::from(max_att_u8).saturating_mul(2_400);
   let limits = AttemptLimits::new()
     .with_attempts(max_att)
     .with_datagrams(max_dg)

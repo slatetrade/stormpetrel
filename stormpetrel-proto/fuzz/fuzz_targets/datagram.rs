@@ -4,8 +4,9 @@
 
 use libfuzzer_sys::fuzz_target;
 use stormpetrel_proto::{
-  EncodedPacketNumber, InitialHeader, LongHeader, LongHeaderKind, MAX_CID_LEN, ProtectedPacket,
-  RetryHeader, ShortHeader, VersionNegotiationHeader, packet::decode_datagram,
+  EncodedPacketNumber, HP_SAMPLE_LEN, HP_SAMPLE_OFFSET, InitialHeader, LongHeader, LongHeaderKind,
+  MAX_CID_LEN, PacketError, ProtectedPacket, RetryHeader, ShortHeader, VersionNegotiationHeader,
+  packet::decode_datagram,
 };
 
 fuzz_target!(|data: &[u8]| {
@@ -34,12 +35,17 @@ fuzz_target!(|data: &[u8]| {
           )
           .with_fixed_bit(unprot.fixed_bit())
           .with_reserved_bits(unprot.reserved_bits());
-          let needed = hdr
-            .encoded_len()
-            .expect("decoded Initial header must be encodable");
-          let mut buf = vec![0u8; needed];
-          let w = hdr.encode(&mut buf).expect("re-encode Initial header");
-          assert_eq!(w.len(), needed);
+          if unprot.pn_len().as_usize() + unprot.payload().len() < HP_SAMPLE_OFFSET + HP_SAMPLE_LEN
+          {
+            assert_eq!(hdr.encoded_len(), Err(PacketError::InvalidLength));
+          } else {
+            let needed = hdr
+              .encoded_len()
+              .expect("decoded Initial header must be encodable");
+            let mut buf = vec![0u8; needed];
+            let w = hdr.encode(&mut buf).expect("re-encode Initial header");
+            assert_eq!(w.len(), needed);
+          }
         }
       }
       ProtectedPacket::ZeroRtt(long) | ProtectedPacket::Handshake(long) => {
@@ -58,12 +64,17 @@ fuzz_target!(|data: &[u8]| {
           )
           .with_fixed_bit(unprot.fixed_bit())
           .with_reserved_bits(unprot.reserved_bits());
-          let needed = hdr
-            .encoded_len()
-            .expect("decoded Long header must be encodable");
-          let mut buf = vec![0u8; needed];
-          let w = hdr.encode(&mut buf).expect("re-encode Long header");
-          assert_eq!(w.len(), needed);
+          if unprot.pn_len().as_usize() + unprot.payload().len() < HP_SAMPLE_OFFSET + HP_SAMPLE_LEN
+          {
+            assert_eq!(hdr.encoded_len(), Err(PacketError::InvalidLength));
+          } else {
+            let needed = hdr
+              .encoded_len()
+              .expect("decoded Long header must be encodable");
+            let mut buf = vec![0u8; needed];
+            let w = hdr.encode(&mut buf).expect("re-encode Long header");
+            assert_eq!(w.len(), needed);
+          }
         }
       }
       ProtectedPacket::Short(short) => {
@@ -106,7 +117,8 @@ fuzz_target!(|data: &[u8]| {
         let n = hdr.encode(&mut buf).expect("re-encode VN");
         assert_eq!(&buf[..n], vn.raw());
       }
-      ProtectedPacket::UnknownVersion(_) => {}
+      // UnknownVersion and future packet variants carry no v1 header to re-encode.
+      _ => {}
     }
   }
 });

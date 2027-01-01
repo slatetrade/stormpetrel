@@ -1210,7 +1210,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       || counts.ect0() < prev.ect0()
       || counts.ect1() < prev.ect1()
       || counts.ecn_ce() < prev.ecn_ce()
-      || counts.ect0() > marked
+      || counts.ect0().saturating_add(counts.ecn_ce()) > marked
     {
       self.ecn_capable = false;
       #[cfg(feature = "simulation")]

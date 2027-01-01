@@ -1073,14 +1073,14 @@ fn sec3_point4_ce_with_untracked_largest_cuts_window_once_per_rtt() {
     }
   }
 
-  // An ACK with CE that acknowledges only an untracked ACK-only packet (no
-  // current-path record) must not trigger a congestion event.
+  // An ACK with CE that acknowledges only an untracked ACK-only packet in Data
+  // still dates the congestion event from QuietMarks (RFC 9002 §7.3.1).
   let mut rec = new_rec(
     true,
     Limits::new().with_congestion(CongestionAlgorithm::Cubic),
   );
   let w0 = rec.window();
-  let _ = rec.sent(ms(10), Space::Data, ecn_quiet); // pn 0 (evicted from quiet)
+  let _ = rec.sent(ms(10), Space::Data, ecn_quiet); // pn 0 (recorded in QuietMarks)
   let _ = rec.sent(ms(15), Space::Data, ecn_quiet); // pn 1 (now quiet)
   let b = encode_ack_buf(&[(0, 0)], Some(EcnCounts::new(0, 0, 1).unwrap()));
   rec
@@ -1094,7 +1094,126 @@ fn sec3_point4_ce_with_untracked_largest_cuts_window_once_per_rtt() {
     )
     .unwrap();
   assert!(rec.ecn_capable());
+  assert!(rec.window() < w0);
+}
+
+#[test]
+fn sec3_point4_ce_rise_on_ack_only_packets_is_never_lost() {
+  let mut ecn_elicit = pkt(1200, true);
+  ecn_elicit.ecn = true;
+  let mut ecn_quiet = pkt(40, false);
+  ecn_quiet.ecn = true;
+
+  for alg in [CongestionAlgorithm::Cubic, CongestionAlgorithm::NewReno] {
+    let mut rec = new_rec(true, Limits::new().with_congestion(alg));
+    // 0..=9 carry data; 10..=12 are ACK-only (12 overwrites `quiet`).
+    for k in 0..10u64 {
+      let _ = rec.sent(Time::from_nanos(k * 100_000), Space::Data, ecn_elicit);
+    }
+    let _ = rec.sent(ms(2), Space::Data, ecn_quiet); // pn 10
+    let _ = rec.sent(ms(3), Space::Data, ecn_quiet); // pn 11
+    let _ = rec.sent(ms(4), Space::Data, ecn_quiet); // pn 12
+
+    // ACK 0..=9 with CE = 0.
+    let b0 = encode_ack_buf(&[(0, 9)], Some(EcnCounts::new(10, 0, 0).unwrap()));
+    rec
+      .handle_ack(
+        ms(40),
+        Space::Data,
+        &decode_ack_buf(&b0),
+        Duration::ZERO,
+        true,
+        |_, _| {},
+      )
+      .unwrap();
+    let w_before = rec.window();
+
+    // 13..=22 carry data in flight.
+    for k in 0..10u64 {
+      let _ = rec.sent(
+        Time::from_nanos(40_000_000 + k * 100_000),
+        Space::Data,
+        ecn_elicit,
+      );
+    }
+
+    // ACK 0..=11 with CE = 2 newly names only untracked ACK-only packets 10..=11:
+    // QuietMarks dates the signal and fires one congestion event.
+    let b1 = encode_ack_buf(&[(0, 11)], Some(EcnCounts::new(10, 0, 2).unwrap()));
+    rec
+      .handle_ack(
+        ms(42),
+        Space::Data,
+        &decode_ack_buf(&b1),
+        Duration::ZERO,
+        true,
+        |_, _| {},
+      )
+      .unwrap();
+    let w_after = rec.window();
+    assert!(
+      w_after < w_before,
+      "{alg:?} must cut window on CE rise for ACK-only packets 10..=11"
+    );
+
+    // ACK 0..=22 with CE still 2 must not trigger a second congestion event.
+    let b2 = encode_ack_buf(&[(0, 22)], Some(EcnCounts::new(21, 0, 2).unwrap()));
+    rec
+      .handle_ack(
+        ms(80),
+        Space::Data,
+        &decode_ack_buf(&b2),
+        Duration::ZERO,
+        true,
+        |_, _| {},
+      )
+      .unwrap();
+    assert!(rec.ecn_capable());
+    assert_eq!(
+      rec.window(),
+      w_after,
+      "{alg:?} must not cut window a second time on unchanged CE"
+    );
+  }
+
+  // In Handshake (no QuietMarks), an ACK naming only an overwritten ACK-only
+  // packet preserves the previous CE count so the next ACK acts on the rise.
+  let mut rec = new_rec(
+    true,
+    Limits::new().with_congestion(CongestionAlgorithm::NewReno),
+  );
+  let w0 = rec.window();
+  let _ = rec.sent(ms(10), Space::Handshake, ecn_quiet); // pn 0 (overwritten)
+  let _ = rec.sent(ms(15), Space::Handshake, ecn_quiet); // pn 1 (now quiet)
+  let _ = rec.sent(ms(20), Space::Handshake, ecn_elicit); // pn 2
+
+  let b0 = encode_ack_buf(&[(0, 0)], Some(EcnCounts::new(0, 0, 1).unwrap()));
+  rec
+    .handle_ack(
+      ms(40),
+      Space::Handshake,
+      &decode_ack_buf(&b0),
+      Duration::ZERO,
+      false,
+      |_, _| {},
+    )
+    .unwrap();
+  assert!(rec.ecn_capable());
   assert_eq!(rec.window(), w0);
+
+  let b1 = encode_ack_buf(&[(0, 2)], Some(EcnCounts::new(2, 0, 1).unwrap()));
+  rec
+    .handle_ack(
+      ms(60),
+      Space::Handshake,
+      &decode_ack_buf(&b1),
+      Duration::ZERO,
+      false,
+      |_, _| {},
+    )
+    .unwrap();
+  assert!(rec.ecn_capable());
+  assert_eq!(rec.window(), w0 / 2);
 }
 
 #[test]

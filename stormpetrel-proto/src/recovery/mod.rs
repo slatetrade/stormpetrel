@@ -955,13 +955,13 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
 
     // 4. ECN validation (RFC 9000 §13.4.2), only when largest_acked rose.
     if raised_largest {
-      self.process_ecn(
-        now,
-        space,
-        ack.ecn(),
-        newly_acked_marked,
-        newest_acked_current_path,
-      );
+      let ecn_sent_at = match (newest_acked_current_path, largest_newly_acked_at) {
+        (Some(a), Some((b, true))) => Some(a.max(b)),
+        (Some(a), _) => Some(a),
+        (None, Some((b, true))) => Some(b),
+        (None, _) => None,
+      };
+      self.process_ecn(now, space, ack.ecn(), newly_acked_marked, ecn_sent_at);
     }
 
     // 5. Time-threshold losses (with the updated RTT), congestion event, then
@@ -1095,7 +1095,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     space: Space,
     ecn: Option<EcnCounts>,
     newly_acked_marked: u64,
-    newest_acked_current_path: Option<Time>,
+    ecn_sent_at: Option<Time>,
   ) {
     let Some(counts) = ecn else {
       if self.ecn_capable && newly_acked_marked > 0 {
@@ -1142,14 +1142,16 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     if newly_acked_marked > 0 {
       self.ecn_validated = true;
     }
-    if d_ce > 0
-      && let Some(sent_at) = newest_acked_current_path
-    {
-      #[cfg(feature = "simulation")]
-      {
-        self.marks |= MARK_RECOVERY_ECN_CE_CONGESTION;
+    if d_ce > 0 {
+      if let Some(sent_at) = ecn_sent_at {
+        #[cfg(feature = "simulation")]
+        {
+          self.marks |= MARK_RECOVERY_ECN_CE_CONGESTION;
+        }
+        self.congestion.on_congestion_event(sent_at, now);
+      } else if let Ok(kept) = EcnCounts::new(counts.ect0(), counts.ect1(), prev.ecn_ce()) {
+        self.space_mut(space).counted = kept;
       }
-      self.congestion.on_congestion_event(sent_at, now);
     }
   }
 

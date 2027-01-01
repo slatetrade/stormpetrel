@@ -1,0 +1,19 @@
+diff --git a/stormpetrel-proto/src/connection/packet.rs b/stormpetrel-proto/src/connection/packet.rs
+index 369647a..8af626d 100644
+--- a/stormpetrel-proto/src/connection/packet.rs
++++ b/stormpetrel-proto/src/connection/packet.rs
+@@ -695,13 +695,13 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
+     match kind {
+       PacketType::Initial | PacketType::Handshake => {
+         let space = space_of(kind);
++        self.streams.discard(space);
+         let back = Back {
+           streams: &mut self.streams,
+           received: &mut self.received,
+           control,
+         };
+         self.recovery.discard(space, back);
+-        self.streams.discard(space);
+         self.levels.forget(kind);
+         if kind == PacketType::Initial {
+           self.received.clear_initial();

@@ -1,0 +1,13 @@
+diff --git a/stormpetrel-proto/src/connection/build.rs b/stormpetrel-proto/src/connection/build.rs
+index 1c0c564..35b44d1 100644
+--- a/stormpetrel-proto/src/connection/build.rs
++++ b/stormpetrel-proto/src/connection/build.rs
+@@ -316,7 +316,7 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
+     if draft.end >= target_end {
+       return;
+     }
+-    if space_of(draft.kind) == Space::Data && draft.has_place && !draft.asks {
++    if false && space_of(draft.kind) == Space::Data && draft.has_place && !draft.asks {
+       if let Some(slot) = out.get_mut(draft.end) {
+         *slot = 0x01; // PING
+         draft.end = draft.end.saturating_add(1);

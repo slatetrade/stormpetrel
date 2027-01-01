@@ -1,0 +1,29 @@
+diff --git a/stormpetrel-proto/src/connection/build.rs b/stormpetrel-proto/src/connection/build.rs
+index 1c0c564..e199641 100644
+--- a/stormpetrel-proto/src/connection/build.rs
++++ b/stormpetrel-proto/src/connection/build.rs
+@@ -787,14 +787,7 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
+       let ack_room = payload_limit.saturating_sub(draft.end);
+       let ack_alone_1rtt = is_one_rtt && draft.end == frame_start;
+       let pn_len = draft.header.len().saturating_sub(draft.header.pn_offset());
+-      let least = if ack_alone_1rtt {
+-        5usize
+-          .saturating_add(usize::from(self.our_id_len))
+-          .saturating_sub(ask.to.len())
+-          .saturating_sub(pn_len)
+-      } else {
+-        0
+-      };
++      let least = 0usize;
+       let dst = out.get_mut(draft.end..payload_limit).unwrap_or(&mut []);
+       if let Some((written, largest)) = self.received.write(space, now, ack_room, least, dst) {
+         draft.end = draft.end.saturating_add(written);
+@@ -814,7 +807,7 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
+ 
+     // Step 8: pad packets with a tracked place to minimum stateless-reset and HP
+     // sample length (never padding an ACK alone in Application Data).
+-    if draft.has_place && !(space == Space::Data && !draft.asks) {
++    if true {
+       let min_hp_end = draft
+         .at
+         .saturating_add(draft.header.pn_offset())

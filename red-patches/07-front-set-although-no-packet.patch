@@ -1,0 +1,20 @@
+diff --git a/stormpetrel-proto/src/connection/build.rs b/stormpetrel-proto/src/connection/build.rs
+index 1c0c564..4a1130e 100644
+--- a/stormpetrel-proto/src/connection/build.rs
++++ b/stormpetrel-proto/src/connection/build.rs
+@@ -806,6 +806,15 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
+ 
+     // Step 7: if no frame stood, declare idle only when nothing still waits.
+     if draft.end == frame_start {
++      if space == Space::Data && draft.has_place && !ack_only_forced {
++        if self.streams.has_waiting(Space::Data) && !wrote_again {
++          self.front = Front::Again;
++        } else if self.streams.has_datagrams() && !wrote_datagram {
++          self.front = Front::Datagram;
++        } else {
++          self.front = Front::Usual;
++        }
++      }
+       if draft.has_place && !self.something_waits(ask.kind, control) {
+         self.recovery.idle();
+       }

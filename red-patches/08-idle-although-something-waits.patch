@@ -1,0 +1,13 @@
+diff --git a/stormpetrel-proto/src/connection/build.rs b/stormpetrel-proto/src/connection/build.rs
+index 1c0c564..e828a60 100644
+--- a/stormpetrel-proto/src/connection/build.rs
++++ b/stormpetrel-proto/src/connection/build.rs
+@@ -806,7 +806,7 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
+ 
+     // Step 7: if no frame stood, declare idle only when nothing still waits.
+     if draft.end == frame_start {
+-      if draft.has_place && !self.something_waits(ask.kind, control) {
++      if draft.has_place {
+         self.recovery.idle();
+       }
+       return None;

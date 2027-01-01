@@ -1,0 +1,13 @@
+diff --git a/stormpetrel-proto/src/connection/build.rs b/stormpetrel-proto/src/connection/build.rs
+index 1c0c564..ee8c7b1 100644
+--- a/stormpetrel-proto/src/connection/build.rs
++++ b/stormpetrel-proto/src/connection/build.rs
+@@ -667,7 +667,7 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
+ 
+     // Front priority override at the start of a Data datagram (`at == 0`) so
+     // an ACK never permanently starves a large retransmission or datagram.
+-    if space == Space::Data && has_place && !ack_only_forced && at == 0 {
++    if false && space == Space::Data && has_place && !ack_only_forced && at == 0 {
+       match self.front {
+         Front::Again => {
+           let dst = out.get_mut(draft.end..payload_limit).unwrap_or(&mut []);

@@ -493,7 +493,7 @@ fn row_write_refusal_seals_decodable_initial_close_including_20_byte_cids() {
         t_s(0),
         Duration::ZERO,
         PacketType::Initial,
-        init.pn_offset(),
+        init.protected_offset(),
         None,
         &mut work[..len],
       )

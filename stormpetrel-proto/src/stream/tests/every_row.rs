@@ -1258,21 +1258,21 @@ fn max_streams_wakes_open_after_peer_limit() {
 
 #[test]
 fn crypto_buffer_exceeded_reassembly_and_discard() {
-  let limits = Limits::new().with_max_crypto_octets(256);
+  let limits = Limits::new().with_max_crypto_octets(4_096);
   let mut s: Streams<Vec<u8>, Global> = Streams::with_reserved(true, limits, Global).unwrap();
 
-  // Out-of-order up to exact 256-octet bound succeeds.
+  // Out-of-order up to exact 4,096-octet bound succeeds.
   s.receive_crypto(
     Level::Initial,
-    &CryptoFrame::new(200, &[0xaa; 56]).unwrap(),
+    &CryptoFrame::new(4_000, &[0xaa; 96]).unwrap(),
     |_| 0,
   )
   .unwrap();
-  // One octet past 256 -> CRYPTO_BUFFER_EXCEEDED.
+  // One octet past 4,096 -> CRYPTO_BUFFER_EXCEEDED.
   assert_eq!(
     s.receive_crypto(
       Level::Initial,
-      &CryptoFrame::new(256, &[0xbb]).unwrap(),
+      &CryptoFrame::new(4_096, &[0xbb]).unwrap(),
       |_| 0
     ),
     Err(TransportError::CryptoBufferExceeded)
@@ -1281,7 +1281,7 @@ fn crypto_buffer_exceeded_reassembly_and_discard() {
   let mut got = Vec::new();
   s.receive_crypto(
     Level::Initial,
-    &CryptoFrame::new(0, &[0x11; 200]).unwrap(),
+    &CryptoFrame::new(0, &[0x11; 4_000]).unwrap(),
     |p| {
       let take = p.octets.len().min(100);
       got.extend_from_slice(&p.octets[..take]);
@@ -1295,9 +1295,9 @@ fn crypto_buffer_exceeded_reassembly_and_discard() {
     got.extend_from_slice(piece.octets);
     assert_eq!(s.consume_crypto(Level::Initial, n), n);
   }
-  assert_eq!(got.len(), 256);
-  assert_eq!(&got[..200], &[0x11; 200][..]);
-  assert_eq!(&got[200..], &[0xaa; 56][..]);
+  assert_eq!(got.len(), 4_096);
+  assert_eq!(&got[..4_000], &[0x11; 4_000][..]);
+  assert_eq!(&got[4_000..], &[0xaa; 96][..]);
   assert_eq!(s.live_blocks(), 0);
 }
 

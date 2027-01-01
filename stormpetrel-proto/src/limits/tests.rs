@@ -80,6 +80,38 @@ fn defaults_and_builders() {
   );
   assert_eq!(Limits::new().with_max_items(63).max_items(), 64);
   assert_eq!(Limits::new().with_max_items(65).max_items(), 65);
+  assert_eq!(
+    Limits::new().with_max_crypto_octets(0).max_crypto_octets(),
+    MIN_MAX_CRYPTO_OCTETS
+  );
+  assert_eq!(
+    Limits::new()
+      .with_max_crypto_octets(MIN_MAX_CRYPTO_OCTETS - 1)
+      .max_crypto_octets(),
+    MIN_MAX_CRYPTO_OCTETS
+  );
+  assert_eq!(
+    Limits::new()
+      .with_max_crypto_octets(MIN_MAX_CRYPTO_OCTETS + 1)
+      .max_crypto_octets(),
+    MIN_MAX_CRYPTO_OCTETS + 1
+  );
+  assert_eq!(Limits::new().with_max_send_octets(0).max_send_octets(), 1);
+  assert_eq!(Limits::new().with_max_send_octets(1).max_send_octets(), 1);
+  assert_eq!(Limits::new().with_max_chunks(0).max_chunks(), 1);
+  assert_eq!(Limits::new().with_max_chunks(1).max_chunks(), 1);
+  assert_eq!(
+    Limits::new()
+      .with_stream_window(MAX_STREAM_WINDOW + 1)
+      .stream_window(),
+    MAX_STREAM_WINDOW
+  );
+  assert_eq!(
+    Limits::new()
+      .with_stream_window(MAX_STREAM_WINDOW)
+      .stream_window(),
+    MAX_STREAM_WINDOW
+  );
 
   #[cfg(any(feature = "alloc", feature = "std"))]
   {
@@ -99,9 +131,14 @@ fn max_memory_counts_recovery_and_streams() {
   let limits = Limits::new();
   let rec = limits.recovery_memory::<crate::stream::types::Item>();
   assert_eq!(rec.pieces(), 6);
-  let total = limits.max_memory();
+  let total = limits.max_memory::<[usize; 4]>();
   let expected = crate::stream::streams_memory::<[usize; 4]>(&limits, rec);
   assert_eq!(total, expected);
   assert!(total.octets() > rec.octets());
   assert!(total.pieces() > rec.pieces());
+
+  // A larger outbound buffer type B increases max_memory::<B>().octets().
+  let wider = limits.max_memory::<[u64; 16]>();
+  assert!(wider.octets() > total.octets());
+  assert_eq!(wider.pieces(), total.pieces());
 }

@@ -403,7 +403,6 @@ impl End {
     let is_app_level = match kind {
       PacketType::Initial | PacketType::Handshake => false,
       PacketType::ZeroRtt | PacketType::OneRtt => true,
-      _ => return None,
     };
 
     match (self.state, reason) {

@@ -486,8 +486,6 @@ fn frame_table_all_packet_types_and_close_kinds() {
     assert_eq!(f.frame_type(), None);
     assert_eq!(f.reason(), b"app reason");
   }
-  assert_eq!(e_app.frame(PacketType::VersionNegotiation, 128, b"x"), None);
-  assert_eq!(e_app.frame(PacketType::Retry, 128, b"x"), None);
 
   // 2. OursTransport (including TLS CRYPTO_ERROR 0x0178 ALPN alert)
   for (err, ft) in [

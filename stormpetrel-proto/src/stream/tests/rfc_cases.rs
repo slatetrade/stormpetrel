@@ -1559,11 +1559,13 @@ fn multi_write_reassembles_across_packets_and_rejects_write_after_finish() {
   let mut delivered = Vec::new();
   let mut fin_packets = 0usize;
   let mut pkt_count = 0usize;
+  let mut frame_count = 0usize;
   while cli.has_new(Level::Data) {
     let (wire, items) = write_new_pkt(&mut cli, Level::Data, 100);
     assert!(!wire.is_empty());
     pkt_count += 1;
     let frames = decode_frames(&wire);
+    frame_count += frames.len();
     for f in &frames {
       if let Frame::Stream(sf) = f
         && sf.fin()
@@ -1584,9 +1586,11 @@ fn multi_write_reassembles_across_packets_and_rejects_write_after_finish() {
     .unwrap();
     all_items.extend(items);
   }
-  assert!(pkt_count >= 1);
+  assert_eq!(pkt_count, 1);
+  assert_eq!(frame_count, 1);
   assert_eq!(fin_packets, 1);
   assert_eq!(delivered, b"hello world12345678");
+  assert_eq!(all_items.len(), 4); // 3 coalesced chunk items + 1 End item in 1 packet
   assert_eq!(
     drain_events(&mut srv),
     [StreamEvent::Opened {
@@ -2063,6 +2067,48 @@ fn selective_loss_retransmits_only_lost_slices_and_respects_acked_fin() {
     cli.settle(it, Fate::Acked);
   }
   assert!(cli.inspect_stream(s1).unwrap().send_ended);
+  assert_eq!(cli.live_chunks(), 0);
+
+  // Part 3: single chunk split into 3 slices; losing middle slice (at > 0) retransmits exact slice.
+  let s2 = cli.open(StreamDir::Uni).unwrap();
+  let mut payload = Vec::with_capacity(300);
+  for i in 0..300usize {
+    payload.push((i % 251) as u8);
+  }
+  cli.send(s2, payload.clone()).unwrap();
+  let (w_a, i_a) = write_new_pkt(&mut cli, Level::Data, 110);
+  let (w_b, i_b) = write_new_pkt(&mut cli, Level::Data, 110);
+  let (w_c, i_c) = write_new_pkt(&mut cli, Level::Data, 200);
+  assert!(!cli.has_new(Level::Data));
+  let fa_frames = decode_frames(&w_a);
+  let [Frame::Stream(fa)] = fa_frames.as_slice() else {
+    panic!("expected single STREAM frame in slice A");
+  };
+  let fb_frames = decode_frames(&w_b);
+  let [Frame::Stream(fb)] = fb_frames.as_slice() else {
+    panic!("expected single STREAM frame in slice B");
+  };
+  let fc_frames = decode_frames(&w_c);
+  let [Frame::Stream(fc)] = fc_frames.as_slice() else {
+    panic!("expected single STREAM frame in slice C");
+  };
+  let mid_off = fb.offset();
+  let mid_len = fb.data().len();
+  assert!(mid_off > 0);
+  assert_eq!(fa.data().len() + mid_len + fc.data().len(), 300);
+  for it in i_a.into_iter().chain(i_c) {
+    cli.settle(it, Fate::Acked);
+  }
+  assert_eq!(i_b.len(), 1);
+  cli.settle(i_b[0], Fate::Lost);
+  let (re3_wire, re3_it) = write_again_pkt(&mut cli, Level::Data, 200);
+  assert_eq!(re3_it.len(), 1);
+  let mid_start = mid_off as usize;
+  assert!(matches!(
+    decode_frames(&re3_wire).as_slice(),
+    [Frame::Stream(sf)] if sf.offset() == mid_off && sf.data() == &payload[mid_start..mid_start + mid_len] && !sf.fin()
+  ));
+  cli.settle(re3_it[0], Fate::Acked);
   assert_eq!(cli.live_chunks(), 0);
   check_invariants(&cli);
 }
@@ -5090,6 +5136,20 @@ fn reset_stream_ack_ends_send_and_lost_requeues_until_acked() {
   // Loss after stream closed/reclaimed is a no-op.
   cli.settle(c2[0], Fate::Lost);
   assert!(!cli.has_control());
+
+  // Queued RESET_STREAM retry is suppressed in write_control once send_ended becomes true.
+  let id2 = cli.open(StreamDir::Uni).unwrap();
+  assert!(cli.reset(id2, 77));
+  let (_, r1) = take_control(&mut cli);
+  cli.settle(r1[0], Fate::Lost);
+  assert!(cli.has_control());
+  cli.settle(r1[0], Fate::Acked);
+  assert!(cli.inspect_stream(id2).unwrap().send_ended);
+  let (w_sup, c_sup) = take_control(&mut cli);
+  assert!(w_sup.is_empty());
+  assert!(c_sup.is_empty());
+  assert!(cli.release(id2));
+  assert_eq!(cli.live_streams(), 0);
   check_invariants(&cli);
 }
 

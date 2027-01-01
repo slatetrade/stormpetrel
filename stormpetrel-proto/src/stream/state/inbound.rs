@@ -976,6 +976,7 @@ impl<B, A: Allocator> Streams<B, A> {
     *self.peer_advertised_streams.get(dir)
   }
 
+  #[cfg(feature = "__alloc_gate")]
   pub(crate) fn for_each_open_recv_window(&self, mut f: impl FnMut(StreamId, u64)) {
     for st in &self.stores.by_kind {
       st.for_each(|_, id, s| {

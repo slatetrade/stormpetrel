@@ -177,7 +177,7 @@ mod gate {
 
   #[test]
   fn q2_runs_over_static_array_arena_with_zero_global_allocations() {
-    let _guard = STORAGE_LOCK.lock().unwrap();
+    let _guard = STORAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cursor = Cell::new(0usize);
     let allocs = Cell::new(0usize);
     let attempts = Cell::new(0usize);
@@ -263,7 +263,7 @@ mod gate {
 
   #[test]
   fn recv_make_room_survives_every_kth_allocation_refusal() {
-    let _guard = STORAGE_LOCK.lock().unwrap();
+    let _guard = STORAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cursor = Cell::new(0usize);
     let allocs = Cell::new(0usize);
     let attempts = Cell::new(0usize);
@@ -302,7 +302,7 @@ mod gate {
 
   #[test]
   fn streams_rest_releases_all_octets_to_zero_on_counting_allocator() {
-    let _guard = STORAGE_LOCK.lock().unwrap();
+    let _guard = STORAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut samples = [usize::MAX; 8];
     GLOBAL_ALLOC_CALLS.store(0, Ordering::SeqCst);
     GLOBAL_LIVE_BYTES.store(0, Ordering::SeqCst);
@@ -348,7 +348,7 @@ mod gate {
 
   #[test]
   fn a_limit_is_told_without_any_memory() {
-    let _guard = STORAGE_LOCK.lock().unwrap();
+    let _guard = STORAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cursor = Cell::new(0usize);
     let allocs = Cell::new(0usize);
     let attempts = Cell::new(0usize);
@@ -372,7 +372,7 @@ mod gate {
 
   #[test]
   fn a_lost_limit_comes_again_beside_a_blocked_open() {
-    let _guard = STORAGE_LOCK.lock().unwrap();
+    let _guard = STORAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let cursor = Cell::new(0usize);
     let allocs = Cell::new(0usize);
     let attempts = Cell::new(0usize);
@@ -400,7 +400,7 @@ mod gate {
 
   #[test]
   fn rest_gives_the_ring_back_while_a_limit_is_in_flight() {
-    let _guard = STORAGE_LOCK.lock().unwrap();
+    let _guard = STORAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut samples = [usize::MAX; 4];
     GLOBAL_ALLOC_CALLS.store(0, Ordering::SeqCst);
     GLOBAL_LIVE_BYTES.store(0, Ordering::SeqCst);
@@ -437,7 +437,7 @@ mod gate {
 
   #[test]
   fn every_limit_arrives_in_the_end() {
-    let _guard = STORAGE_LOCK.lock().unwrap();
+    let _guard = STORAGE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let seeds: u64 = if cfg!(miri) { 16 } else { 128 };
     let cursor = Cell::new(0usize);
     let allocs = Cell::new(0usize);

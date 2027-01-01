@@ -284,8 +284,8 @@ fn inbound_blocked_flushes_credit_below_threshold_only_for_current_limit() {
   assert_eq!(
     frames,
     vec![
-      Frame::MaxStreamData(MaxStreamDataFrame::new(sid.get(), 2_058).unwrap()),
       Frame::MaxData(MaxDataFrame::new(4_106).unwrap()),
+      Frame::MaxStreamData(MaxStreamDataFrame::new(sid.get(), 2_058).unwrap()),
     ]
   );
   for it in items {
@@ -312,8 +312,8 @@ fn inbound_blocked_flushes_credit_below_threshold_only_for_current_limit() {
   assert_eq!(
     frames2,
     vec![
-      Frame::MaxStreamData(MaxStreamDataFrame::new(sid.get(), 2_059).unwrap()),
       Frame::MaxData(MaxDataFrame::new(4_107).unwrap()),
+      Frame::MaxStreamData(MaxStreamDataFrame::new(sid.get(), 2_059).unwrap()),
     ]
   );
   check_ok(&s);

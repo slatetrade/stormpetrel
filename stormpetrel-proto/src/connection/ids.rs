@@ -15,19 +15,7 @@ use crate::simulation::{
   MARK_IDS_PEER_LIMIT_EXCEEDED, MARK_IDS_PROTOCOL_VIOLATION, MARK_IDS_RETIRED_IN_USE_ASKED_BACK,
 };
 
-/// Outcome of a packet carrying a connection ID management frame.
-#[cfg(any(feature = "alloc", feature = "std"))]
-pub(crate) use crate::recovery::Fate;
-
-/// Outcome of a packet carrying a connection ID management frame (bare `no_std` tier).
-#[cfg(not(any(feature = "alloc", feature = "std")))]
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) enum Fate {
-  /// The packet (or its key space) was acknowledged or discarded.
-  Acked,
-  /// The packet was declared lost, evicted, retried, or stolen for a probe.
-  Lost,
-}
+pub(crate) use crate::fate::Fate;
 
 /// Maximum number of local connection IDs kept active at once: one in use,
 /// one for a path being probed, and one in reserve.

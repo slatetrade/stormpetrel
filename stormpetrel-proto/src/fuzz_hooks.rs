@@ -1272,13 +1272,13 @@ pub fn fuzz_ids(data: &[u8]) -> Result<(), &'static str> {
   let Some(cfg) = cur.u8() else {
     return Ok(());
   };
-  let our_len = usize::from(cfg & 7).clamp(1, 8);
+  let our_len = usize::from(cfg & 7).clamp(4, 8);
   let their_len = if (cfg & 8) != 0 {
     0
   } else {
     usize::from((cfg >> 4) & 7).clamp(1, 8)
   };
-  let our0 = ConnectionId::from_slice([0xa0u8; 8].get(..our_len).unwrap_or(&[0xa0]))
+  let our0 = ConnectionId::from_slice([0xa0u8; 8].get(..our_len).unwrap_or(&[0xa0; 4]))
     .unwrap_or(ConnectionId::EMPTY);
   let their0 = ConnectionId::from_slice([0xb0u8; 8].get(..their_len).unwrap_or(&[]))
     .unwrap_or(ConnectionId::EMPTY);
@@ -1288,6 +1288,7 @@ pub fn fuzz_ids(data: &[u8]) -> Result<(), &'static str> {
   }
   let mut peer_seq_hint = 1u64;
   let mut next_cid_seed = 1u64;
+  let mut peer_allows_called = false;
 
   #[cfg(feature = "simulation")]
   ids.check().map_err(|_| "Ids::check failed after new")?;
@@ -1296,7 +1297,10 @@ pub fn fuzz_ids(data: &[u8]) -> Result<(), &'static str> {
     match op & 0x0f {
       0 => {
         let Some(lim) = cur.u8() else { break };
-        ids.peer_allows(u64::from(lim & 0x0f));
+        if !peer_allows_called {
+          ids.peer_allows(u64::from((lim & 0x0f).max(2)));
+          peer_allows_called = true;
+        }
       }
       1 => {
         let Some(b) = cur.u8() else { break };

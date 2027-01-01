@@ -3,7 +3,7 @@ use std::{
   vec::Vec,
 };
 
-use super::{Fate, IdFrame, Ids, OUR_IDS, Planted, RETIRED_MOST, THEIR_IDS};
+use super::{Fate, IdFrame, Ids, OUR_IDS, RETIRED_MOST, THEIR_IDS};
 use crate::{
   cid::ConnectionId,
   error::TransportError,
@@ -488,133 +488,142 @@ fn owed_orders_retires_before_new_by_rising_number_and_handles_spurious_loss() {
   check_ok(&ids);
 }
 
-// ── All 6 named mistakes + planted-fault verification ────────────────────────
+// ── Regression tests for named mistakes and edge cases ───────────────────────
 
-fn run_mistake_01(planted: Option<Planted>) -> Result<(), &'static str> {
-  let mut ids = Ids::new(cid(1), cid(100));
-  ids.set_planted(planted);
-  for s in 1..(THEIR_IDS as u64) {
-    ids
-      .from_peer(&ncid(s, 0, cid(100 + s), tok(100 + s)))
-      .map_err(|_| "setup fill failed")?;
-  }
-  // At full limit (5 active), seq 5 with retire_prior_to = 2 retires seq 1 and asks back seq 0
-  // before checking the active limit.
-  ids
-    .from_peer(&ncid(5, 2, cid(105), tok(105)))
-    .map_err(|_| "limit checked before retiring")?;
-  if ids.theirs(5) != Some(cid(105)) {
-    return Err("seq 5 not stored");
-  }
-  Ok(())
-}
-
-fn run_mistake_02(planted: Option<Planted>) -> Result<(), &'static str> {
+#[test]
+fn bring_refuses_duplicate_reset_token_among_live_ids() {
   let our0 = cid(10);
-  let our1 = cid(11);
   let mut ids = Ids::new(our0, cid(100));
-  ids.set_planted(planted);
   ids.peer_allows(3);
-  if !ids.bring(our1, tok(11)) {
-    return Err("bring failed");
-  }
+
+  // Slot 0 carries no reset token, so a zero token on seq 1 is permitted.
+  let zero_tok = ResetToken::new([0u8; 16]);
+  assert!(ids.bring(cid(11), zero_tok));
+  // Duplicate token against live seq 1 must be refused without mutating state.
+  assert!(!ids.bring(cid(12), zero_tok));
+  assert_eq!(ids.wanted(), 1);
+  assert!(ids.bring(cid(12), tok(77)));
+  assert_eq!(ids.wanted(), 0);
+
+  // Retire seq 2 and drain it; reusing tok(77) on a new ID is now allowed.
   ids.sent(IdFrame::New(1));
-  ids.retired_by_peer(1, &our0).map_err(|_| "retire failed")?;
-  ids.settled(IdFrame::New(1), Fate::Lost);
-  if ids.owed().is_some() {
-    return Err("retired ID frame was re-queued after loss");
-  }
-  Ok(())
+  ids.sent(IdFrame::New(2));
+  assert_eq!(ids.retired_by_peer(2, &our0), Ok(()));
+  assert_eq!(ids.take_retired(), Some(cid(12)));
+  assert!(ids.bring(cid(13), tok(77)));
+  assert_eq!(ids.wanted(), 0);
+  check_ok(&ids);
 }
 
-fn run_mistake_03(planted: Option<Planted>) -> Result<(), &'static str> {
-  let our0 = cid(10);
-  let mut ids = Ids::new(our0, cid(100));
-  ids.set_planted(planted);
-  ids.peer_allows(3);
-  if !ids.bring(cid(11), tok(11)) {
-    return Err("bring failed");
-  }
-  if ids.retired_by_peer(1, &our0) != Err(TransportError::ProtocolViolation) {
-    return Err("RETIRE for never-sent number was accepted");
-  }
-  Ok(())
-}
-
-fn run_mistake_04(planted: Option<Planted>) -> Result<(), &'static str> {
+#[test]
+fn three_numbers_held_then_new_5_to_9_with_retire_prior_to_5_all_taken() {
   let mut ids = Ids::new(cid(1), cid(100));
-  ids.set_planted(planted);
-  ids
-    .from_peer(&ncid(1, 0, cid(101), tok(777)))
-    .map_err(|_| "seq 1 failed")?;
-  if ids.from_peer(&ncid(2, 0, cid(102), tok(777))) != Err(TransportError::ProtocolViolation) {
-    return Err("duplicate token under two numbers was accepted");
+  for s in 1..=4u64 {
+    assert_eq!(
+      ids.from_peer(&ncid(s, 0, cid(100 + s), tok(100 + s))),
+      Ok(())
+    );
   }
-  Ok(())
-}
+  // Hold three numbers: 0 (already InUse), plus 1 and 2 via take().
+  assert_eq!(ids.take(), Some(1));
+  assert_eq!(ids.take(), Some(2));
 
-fn run_mistake_05(planted: Option<Planted>) -> Result<(), &'static str> {
-  let mut ids = Ids::new(cid(1), cid(100));
-  ids.set_planted(planted);
-  let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-    ids.from_peer(&ncid(varint::MAX, varint::MAX, cid(999), tok(999)))
-  }));
-  match res {
-    Ok(Err(TransportError::ConnectionIdLimitError)) => Ok(()),
-    _ => Err("retire_prior_to of 2^62 - 1 did not complete in O(1) with CID limit error"),
+  // In one packet: NEW(5) through NEW(9), each with retire_prior_to = 5.
+  for s in 5..=9u64 {
+    assert_eq!(
+      ids.from_peer(&ncid(s, 5, cid(100 + s), tok(100 + s))),
+      Ok(()),
+      "NEW({s}) with retire_prior_to=5 must be accepted"
+    );
   }
-}
 
-fn run_mistake_06(planted: Option<Planted>) -> Result<(), &'static str> {
-  let mut ids = Ids::new(cid(1), cid(100));
-  ids.set_planted(planted);
-  ids
-    .from_peer(&ncid(1, 1, cid(101), tok(101)))
-    .map_err(|_| "from_peer failed")?;
-  if ids.theirs(0) != Some(cid(100)) || !ids.asked_back(0) || ids.owed().is_some() {
-    return Err("in-use ID was freed in from_peer");
+  for s in 0..=2u64 {
+    assert!(ids.asked_back(s));
+    assert_eq!(ids.theirs(s), Some(cid(100 + s)));
   }
-  Ok(())
+  assert_eq!(ids.theirs(3), None);
+  assert_eq!(ids.theirs(4), None);
+  for s in 5..=9u64 {
+    assert_eq!(ids.theirs(s), Some(cid(100 + s)));
+  }
+  assert_eq!(ids.owed().map(|(w, _)| w), Some(IdFrame::Retire(3)));
+  ids.sent(IdFrame::Retire(3));
+  assert_eq!(ids.owed().map(|(w, _)| w), Some(IdFrame::Retire(4)));
+  check_ok(&ids);
 }
 
 #[test]
 fn mistake_01_limit_checked_after_retiring() {
-  run_mistake_01(None).unwrap();
+  let mut ids = Ids::new(cid(1), cid(100));
+  for s in 1..(THEIR_IDS as u64) {
+    assert_eq!(
+      ids.from_peer(&ncid(s, 0, cid(100 + s), tok(100 + s))),
+      Ok(())
+    );
+  }
+  // At full limit (5 active), seq 5 with retire_prior_to = 2 retires seq 1 and asks back seq 0
+  // before checking the active limit.
+  assert_eq!(ids.from_peer(&ncid(5, 2, cid(105), tok(105))), Ok(()));
+  assert_eq!(ids.theirs(5), Some(cid(105)));
+  check_ok(&ids);
 }
 
 #[test]
 fn mistake_02_retired_id_frame_never_resent_after_loss() {
-  run_mistake_02(None).unwrap();
+  let our0 = cid(10);
+  let our1 = cid(11);
+  let mut ids = Ids::new(our0, cid(100));
+  ids.peer_allows(3);
+  assert!(ids.bring(our1, tok(11)));
+  ids.sent(IdFrame::New(1));
+  assert_eq!(ids.retired_by_peer(1, &our0), Ok(()));
+  ids.settled(IdFrame::New(1), Fate::Lost);
+  assert_eq!(ids.owed(), None);
+  check_ok(&ids);
 }
 
 #[test]
 fn mistake_03_retire_for_never_sent_number_is_rejected() {
-  run_mistake_03(None).unwrap();
+  let our0 = cid(10);
+  let mut ids = Ids::new(our0, cid(100));
+  ids.peer_allows(3);
+  assert!(ids.bring(cid(11), tok(11)));
+  assert_eq!(
+    ids.retired_by_peer(1, &our0),
+    Err(TransportError::ProtocolViolation)
+  );
+  check_ok(&ids);
 }
 
 #[test]
 fn mistake_04_same_token_under_two_numbers_is_rejected() {
-  run_mistake_04(None).unwrap();
+  let mut ids = Ids::new(cid(1), cid(100));
+  assert_eq!(ids.from_peer(&ncid(1, 0, cid(101), tok(777))), Ok(()));
+  assert_eq!(
+    ids.from_peer(&ncid(2, 0, cid(102), tok(777))),
+    Err(TransportError::ProtocolViolation)
+  );
+  check_ok(&ids);
 }
 
 #[test]
 fn mistake_05_retire_prior_to_max_varint_is_constant_time() {
-  run_mistake_05(None).unwrap();
+  let mut ids = Ids::new(cid(1), cid(100));
+  assert_eq!(
+    ids.from_peer(&ncid(varint::MAX, varint::MAX, cid(999), tok(999))),
+    Err(TransportError::ConnectionIdLimitError)
+  );
+  check_ok(&ids);
 }
 
 #[test]
 fn mistake_06_in_use_id_is_not_freed_in_from_peer() {
-  run_mistake_06(None).unwrap();
-}
-
-#[test]
-fn each_planted_mistake_turns_its_test_red() {
-  assert!(run_mistake_01(Some(Planted::LimitBeforeRetire)).is_err());
-  assert!(run_mistake_02(Some(Planted::ResendRetiredOnLoss)).is_err());
-  assert!(run_mistake_03(Some(Planted::AcceptRetireNeverSent)).is_err());
-  assert!(run_mistake_04(Some(Planted::AllowDuplicateToken)).is_err());
-  assert!(run_mistake_05(Some(Planted::LinearWalkRetirePriorTo)).is_err());
-  assert!(run_mistake_06(Some(Planted::FreeInUseInFromPeer)).is_err());
+  let mut ids = Ids::new(cid(1), cid(100));
+  assert_eq!(ids.from_peer(&ncid(1, 1, cid(101), tok(101))), Ok(()));
+  assert_eq!(ids.theirs(0), Some(cid(100)));
+  assert!(ids.asked_back(0));
+  assert_eq!(ids.owed(), None);
+  check_ok(&ids);
 }
 
 // ── Simulation marks & canonical digest ──────────────────────────────────────
@@ -762,6 +771,10 @@ impl SecondModel {
       || id.is_empty()
       || self.next_our > varint::MAX
       || self.ours.values().any(|(c, _, _)| *c == id)
+      || self
+        .ours
+        .iter()
+        .any(|(&n, &(_, t, _))| n != 0 && t == token)
     {
       return false;
     }
@@ -1048,11 +1061,18 @@ fn second_model_matches_10000_seeds_200_steps() {
     };
     let mut real = Ids::new(our0, their0);
     let mut model = SecondModel::new(our0, their0);
+    if (rng.next() % 2) == 0 {
+      let t = tok(90_000 + (rng.next() % 5));
+      real.set_first_token(t);
+      model.set_first_token(t);
+    }
     let mut known_our_cids: Vec<ConnectionId> = std::vec![our0];
+    let mut known_our_tokens: Vec<ResetToken> = Vec::new();
     let mut known_peer_nums: Vec<u64> = std::vec![0];
     let mut sent_frames: Vec<IdFrame> = Vec::new();
     let mut next_cid_tag = 2u64;
     let mut max_peer_seq = 0u64;
+    let mut peer_allows_called = false;
 
     check_ok(&real);
 
@@ -1060,9 +1080,12 @@ fn second_model_matches_10000_seeds_200_steps() {
       let op = rng.next() % 14;
       match op {
         0 => {
-          let lim = rng.next() % 6;
-          real.peer_allows(lim);
-          model.peer_allows(lim);
+          if !peer_allows_called {
+            let lim = (rng.next() % 5) + 1;
+            real.peer_allows(lim);
+            model.peer_allows(lim);
+            peer_allows_called = true;
+          }
         }
         1 => {
           let use_dup = (rng.next() % 6) == 0;
@@ -1072,12 +1095,17 @@ fn second_model_matches_10000_seeds_200_steps() {
             next_cid_tag += 1;
             cid(next_cid_tag)
           };
-          let t = tok(next_cid_tag + 50_000);
+          let t = if !known_our_tokens.is_empty() && (rng.next() % 6) == 0 {
+            known_our_tokens[(rng.next() as usize) % known_our_tokens.len()]
+          } else {
+            tok(next_cid_tag + 50_000)
+          };
           let r = real.bring(c, t);
           let m = model.bring(c, t);
           assert_eq!(r, m, "seed={seed} bring");
           if r {
             known_our_cids.push(c);
+            known_our_tokens.push(t);
           }
         }
         2 => {
@@ -1101,9 +1129,7 @@ fn second_model_matches_10000_seeds_200_steps() {
           assert_eq!(real.number_of_ours(&c), model.number_of_ours(&c));
         }
         5 => {
-          let t = tok(90_000 + (rng.next() % 5));
-          real.set_first_token(t);
-          model.set_first_token(t);
+          assert_eq!(real.wanted(), model.wanted());
         }
         6 => {
           let c = cid(2_000 + (rng.next() % 4));

@@ -5,7 +5,7 @@
 //!
 //! | Family | Rows | What one region does |
 //! |---|---|---|
-//! | wire | `quic_short_header`, `quic_stream_frame`, `quic_ack_1`, `quic_ack_8`, `quic_ack_64` | short header decode, STREAM frame decode, and ACK decode + range walk |
+//! | wire | `quic_long_header`, `quic_short_header`, `quic_coalesced_3`, `quic_packet_read`, `quic_packet_write`, `quic_params_read`, `quic_params_write`, `quic_stream_frame`, `quic_ack_1`, `quic_ack_8`, `quic_ack_64` | packet header, coalesced datagram, full packet, transport parameter, STREAM, and ACK hot paths |
 //! | recovery | `quic_recovery_ack_1000`, `quic_recovery_full_ring_1000`, `quic_received_in_order` | 1,000-packet ACK/loss sweep, full-ring churn at bound, and in-order ACK generation |
 //! | streams | `quic_stream_in_order_take`, `quic_stream_gap_64k`, `quic_stream_send_1m_in_order`, `quic_stream_send_1m_reverse_ack` | stream reassembly and 1 MiB chunked send/ack hot paths |
 //! | keys | `quic_seal_1200`, `quic_open_1200` | 1-RTT packets of 1,200 octets sealed and opened, without the cryptography |
@@ -56,11 +56,53 @@ pub struct Workload {
 
 pub const WORKLOADS: &[Workload] = &[
   Workload {
+    name: "quic_long_header",
+    family: Family::Wire,
+    lo: 32,
+    hi: 64,
+    run: quic::long_header,
+  },
+  Workload {
     name: "quic_short_header",
     family: Family::Wire,
     lo: 32,
     hi: 64,
     run: quic::short_header,
+  },
+  Workload {
+    name: "quic_coalesced_3",
+    family: Family::Wire,
+    lo: 32,
+    hi: 64,
+    run: quic::coalesced_3,
+  },
+  Workload {
+    name: "quic_packet_read",
+    family: Family::Wire,
+    lo: 16,
+    hi: 32,
+    run: quic::packet_read,
+  },
+  Workload {
+    name: "quic_packet_write",
+    family: Family::Wire,
+    lo: 16,
+    hi: 32,
+    run: quic::packet_write,
+  },
+  Workload {
+    name: "quic_params_read",
+    family: Family::Wire,
+    lo: 32,
+    hi: 64,
+    run: quic::params_read,
+  },
+  Workload {
+    name: "quic_params_write",
+    family: Family::Wire,
+    lo: 32,
+    hi: 64,
+    run: quic::params_write,
   },
   Workload {
     name: "quic_stream_frame",

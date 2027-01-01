@@ -1,6 +1,6 @@
 # stormpetrel-proto
 
-Sans-I/O QUIC protocol core. Today it implements the QUIC wire codec of RFC 9000, RFC 8999, and RFC 9221; nothing in it opens a connection yet.
+Sans-I/O QUIC protocol core. Today it exposes the QUIC wire codec of RFC 9000, RFC 8999, and RFC 9221 alongside early vocabulary types (`Limits`, `CongestionAlgorithm`, `Time`, `NoMemory`, and `Reserved` when `alloc` or `std` is enabled) and the optional `simulation` feature; nothing in it opens a connection yet, and no public API takes those vocabulary types yet.
 
 - Variable-length integers (RFC 9000 §16).
 - Connection IDs (inline up to 20 octets for QUIC v1, borrowed up to 255 octets for Version Negotiation and unknown versions).
@@ -9,8 +9,15 @@ Sans-I/O QUIC protocol core. Today it implements the QUIC wire codec of RFC 9000
 - Frame decoding, validation, classification, and encoding for all RFC 9000 §19 frames and RFC 9221 `DATAGRAM` frames, with `PADDING` run merging and an infallible descending `ACK` range iterator.
 - Transport parameter decoding and encoding for all RFC 9000 §18.2 parameters and RFC 9221 `max_datagram_frame_size`, with allocation-free duplicate detection, role checks, seeded ordering, and reserved parameter emission (RFC 9000 §18.1).
 - Transport error codes (RFC 9000 §20.1, including `CRYPTO_ERROR` `0x0100..=0x01ff`).
+- Early connection vocabulary types (`Limits`, `CongestionAlgorithm`, `Time`, `NoMemory`, and `Reserved` under `alloc`/`std`) and optional `simulation` hooks (`simulation::{Broken, MARKS}`, exempt from semver); no public connection API accepts them yet.
 
-The crate is `no_std`, allocation-free, `forbid(unsafe_code)`, and link-checked panic-free.
+The crate is `no_std`, `forbid(unsafe_code)`, and link-checked panic-free; the wire codec itself is allocation-free.
+
+## Features
+
+- `std` *(default)*: enables `std` support and `Reserved` / `Limits::max_memory`.
+- `alloc`: enables heap-backed vocabulary (`Reserved` and `Limits::max_memory`) without `std`.
+- `simulation`: exposes `simulation::{Broken, MARKS}` for deterministic verification; exempt from semver and compiles away when disabled.
 
 ## License
 

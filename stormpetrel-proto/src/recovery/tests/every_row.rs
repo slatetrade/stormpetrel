@@ -577,6 +577,8 @@ fn sec2_new_path_ecn_tracks_counted_while_disabled_and_ect1_delta() {
     Limits::new().with_congestion(CongestionAlgorithm::NewReno),
   );
   let q0 = r2.sent(ms(0), Space::Data, ecn_pkt);
+  let _ = r2.sent(ms(1), Space::Data, ecn_pkt);
+  let _ = r2.sent(ms(2), Space::Data, ecn_pkt);
   let a0 = encode_ack_buf(&[(q0, q0)], None);
   r2.handle_ack(
     ms(20),
@@ -2680,4 +2682,167 @@ fn sec8_due_ack_every_trigger() {
   let mut rx = Received::new(Space::Data);
   assert!(rx.insert(ms(10), 0, true, EcnCodepoint::Ce));
   assert_eq!(rx.ack_due(), AckDue::Immediate);
+}
+
+#[test]
+fn sec3_point4_ecn_pto_fallback_tracks_current_path_and_post_retry_marks() {
+  let mut ecn_pkt = pkt(1200, true);
+  ecn_pkt.ecn = true;
+
+  // After new_path(), unmarked packets must not trip 3-PTO ECN fallback even
+  // though the previous path sent marked packets.
+  let mut rec = new_rec(true, Limits::new());
+  let p0 = rec.sent(ms(0), Space::Data, ecn_pkt);
+  let b0 = encode_ack_buf(&[(p0, p0)], Some(EcnCounts::new(1, 0, 0).unwrap()));
+  rec
+    .handle_ack(
+      ms(20),
+      Space::Data,
+      &decode_ack_buf(&b0),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  assert!(rec.ecn_capable());
+
+  rec.new_path();
+  assert!(rec.ecn_capable());
+  let _ = rec.sent(ms(100), Space::Data, pkt(1200, true));
+  let view = confirmed_view();
+  for _ in 0..3 {
+    let due = rec.deadline(&view).expect("pto deadline");
+    let _ = rec.handle_deadline(due, &view, |_, _| {});
+  }
+  assert!(
+    rec.ecn_capable(),
+    "unmarked new-path packets must not trigger 3-PTO ECN fallback"
+  );
+
+  // Sending a marked packet on the new path arms the 3-PTO fallback again.
+  let _ = rec.sent(ms(10_000), Space::Data, ecn_pkt);
+  for _ in 0..3 {
+    let due = rec.deadline(&view).expect("pto deadline");
+    let _ = rec.handle_deadline(due, &view, |_, _| {});
+  }
+  assert!(
+    !rec.ecn_capable(),
+    "3 PTOs after sending a marked packet on the new path must disable ECN"
+  );
+
+  // After retry(), unmarked Initial packets must not inherit pre-Retry marks.
+  let mut rec2 = new_rec(true, Limits::new());
+  let _ = rec2.sent(ms(0), Space::Initial, ecn_pkt);
+  rec2.retry(|_, _| {});
+  assert!(rec2.ecn_capable());
+  let _ = rec2.sent(ms(10), Space::Initial, pkt(1200, true));
+  let init_view = View {
+    client: true,
+    confirmed: false,
+    keys: [true, false, false],
+    waiting: [None, None],
+    heard: ms(0),
+    may_send: true,
+  };
+  for _ in 0..3 {
+    let due = rec2.deadline(&init_view).expect("initial pto deadline");
+    let _ = rec2.handle_deadline(due, &init_view, |_, _| {});
+  }
+  assert!(
+    rec2.ecn_capable(),
+    "unmarked post-Retry packets must not trigger 3-PTO ECN fallback"
+  );
+
+  let _ = rec2.sent(ms(10_000), Space::Initial, ecn_pkt);
+  for _ in 0..3 {
+    let due = rec2.deadline(&init_view).expect("initial pto deadline");
+    let _ = rec2.handle_deadline(due, &init_view, |_, _| {});
+  }
+  assert!(
+    !rec2.ecn_capable(),
+    "3 PTOs after a post-Retry marked packet must disable ECN"
+  );
+}
+
+#[test]
+fn sec3_point4_ecn_validation_fails_when_ect0_plus_ce_exceeds_marked() {
+  // 1. marked == 0: forged CE on unmarked packets fails validation and leaves
+  //    the congestion window untouched.
+  let mut rec = new_rec(
+    true,
+    Limits::new().with_congestion(CongestionAlgorithm::NewReno),
+  );
+  let w0 = rec.window();
+  let p0 = rec.sent(ms(0), Space::Data, pkt(1200, true));
+  let ack0 = encode_ack_buf(&[(p0, p0)], Some(EcnCounts::new(0, 0, 1).unwrap()));
+  rec
+    .handle_ack(
+      ms(20),
+      Space::Data,
+      &decode_ack_buf(&ack0),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  assert!(!rec.ecn_capable());
+  assert_eq!(rec.window(), w0);
+
+  // 2. marked == 2: ect0 + ce = 3 > 2 fails validation and does not cut cwnd.
+  let mut ecn_pkt = pkt(1200, true);
+  ecn_pkt.ecn = true;
+  let mut rec2 = new_rec(
+    true,
+    Limits::new().with_congestion(CongestionAlgorithm::NewReno),
+  );
+  let q0 = rec2.sent(ms(0), Space::Data, ecn_pkt);
+  let q1 = rec2.sent(ms(1), Space::Data, ecn_pkt);
+  let b0 = encode_ack_buf(&[(q0, q0)], Some(EcnCounts::new(1, 0, 0).unwrap()));
+  rec2
+    .handle_ack(
+      ms(20),
+      Space::Data,
+      &decode_ack_buf(&b0),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  assert!(rec2.ecn_capable());
+  let w1 = rec2.window();
+  let b1 = encode_ack_buf(&[(q0, q1)], Some(EcnCounts::new(2, 0, 1).unwrap()));
+  rec2
+    .handle_ack(
+      ms(25),
+      Space::Data,
+      &decode_ack_buf(&b1),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  assert!(!rec2.ecn_capable());
+  assert_eq!(rec2.window(), w1);
+
+  // 3. Boundary: marked == 2 with ect0 + ce == 2 succeeds and cuts cwnd.
+  let mut rec3 = new_rec(
+    true,
+    Limits::new().with_congestion(CongestionAlgorithm::NewReno),
+  );
+  let w3 = rec3.window();
+  let r0 = rec3.sent(ms(0), Space::Data, ecn_pkt);
+  let r1 = rec3.sent(ms(1), Space::Data, ecn_pkt);
+  let c0 = encode_ack_buf(&[(r0, r1)], Some(EcnCounts::new(1, 0, 1).unwrap()));
+  rec3
+    .handle_ack(
+      ms(20),
+      Space::Data,
+      &decode_ack_buf(&c0),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  assert!(rec3.ecn_capable());
+  assert_eq!(rec3.window(), w3 / 2);
 }

@@ -371,6 +371,7 @@ pub(crate) struct Recovery<T: Copy + Default, A: Allocator = Global> {
   handshake_acked: bool,
   ecn_capable: bool,
   ecn_validated: bool,
+  ecn_marked_on_path: bool,
   ecn_pto_count: u8,
   old_path_until: Option<Time>,
   last_now: Option<Time>,
@@ -423,6 +424,7 @@ impl<T: Copy + Default, A: Allocator + Clone> Recovery<T, A> {
       handshake_acked: false,
       ecn_capable: true,
       ecn_validated: false,
+      ecn_marked_on_path: false,
       ecn_pto_count: 0,
       old_path_until: None,
       last_now: None,
@@ -484,6 +486,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.pto_count = 0;
     self.ecn_capable = true;
     self.ecn_validated = false;
+    self.ecn_marked_on_path = false;
     self.ecn_pto_count = 0;
     self.quiet_marks.clear();
     self.congestion.reset(self.datagram);
@@ -666,6 +669,9 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
 
     let in_flight = info.eliciting || info.padded;
     let spacing = duration_from_ns(self.latest_rtt.max(self.smoothed_rtt).as_nanos() >> 3);
+    if info.ecn {
+      self.ecn_marked_on_path = true;
+    }
     let sp = self.space_mut(space);
     let number = sp.next;
     sp.next = sp.next.saturating_add(1);
@@ -1204,7 +1210,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       || counts.ect0() < prev.ect0()
       || counts.ect1() < prev.ect1()
       || counts.ecn_ce() < prev.ecn_ce()
-      || counts.ect0() > marked
+      || counts.ect0().saturating_add(counts.ecn_ce()) > marked
     {
       self.ecn_capable = false;
       #[cfg(feature = "simulation")]
@@ -1465,9 +1471,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     {
       self.marks |= MARK_RECOVERY_PTO_FIRED;
     }
-    let [init, hs, data] = &self.spaces;
-    let any_marked = init.marked > 0 || hs.marked > 0 || data.marked > 0;
-    if self.ecn_capable && !self.ecn_validated && any_marked {
+    if self.ecn_capable && !self.ecn_validated && self.ecn_marked_on_path {
       self.ecn_pto_count = self.ecn_pto_count.saturating_add(1);
       if self.ecn_pto_count >= ECN_MAX_PTOS_WITHOUT_ACK {
         self.ecn_capable = false;
@@ -1746,6 +1750,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     h.write_bool(self.handshake_acked);
     h.write_bool(self.ecn_capable);
     h.write_bool(self.ecn_validated);
+    h.write_bool(self.ecn_marked_on_path);
     h.write_u8(self.ecn_pto_count);
     h.write_opt_time(self.old_path_until);
     h.write_opt_time(self.last_now);

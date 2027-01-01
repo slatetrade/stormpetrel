@@ -208,9 +208,12 @@ impl Received {
       self.largest_at = now;
     }
 
-    self.insert_range(number);
-    self.settled = self.settled.min(number);
-    self.unsent = self.unsent.min(number);
+    if self.insert_range(number) {
+      self.settled = self.settled.min(number);
+      self.unsent = self.unsent.min(number);
+    }
+    self.settled = self.settled.max(self.floor);
+    self.unsent = self.unsent.max(self.floor);
 
     if eliciting {
       match self.space {
@@ -264,7 +267,10 @@ impl Received {
 
   /// Inserts `number` into the descending disjoint range array, merging
   /// adjacent ranges and evicting the lowest range on a 33rd range.
-  fn insert_range(&mut self, number: u64) {
+  ///
+  /// Returns `true` if `number` is kept in the range array, or `false` if it
+  /// was dropped as a 33rd lowest singleton.
+  fn insert_range(&mut self, number: u64) -> bool {
     // Fast path: in-order packet extending the highest range.
     if self.len > 0
       && let Some(first) = self.ranges.first_mut()
@@ -273,7 +279,7 @@ impl Received {
       if let Ok(merged) = AckRange::new(first.smallest(), number) {
         *first = merged;
       }
-      return;
+      return true;
     }
 
     let mut pos = 0usize;
@@ -325,6 +331,7 @@ impl Received {
           i = next;
         }
         self.len = last;
+        true
       }
       (true, false) => {
         let hi_idx = pos.saturating_sub(1);
@@ -333,6 +340,7 @@ impl Received {
         {
           *slot = ext;
         }
+        true
       }
       (false, true) => {
         if let Some(slot) = self.ranges.get_mut(pos)
@@ -340,10 +348,11 @@ impl Received {
         {
           *slot = ext;
         }
+        true
       }
       (false, false) => {
         let Ok(single) = AckRange::new(number, number) else {
-          return;
+          return false;
         };
         if self.len == MAX_RANGES {
           #[cfg(feature = "simulation")]
@@ -354,7 +363,7 @@ impl Received {
             // The new singleton would be the 33rd (lowest) range: drop it and
             // advance the floor above it.
             self.floor = self.floor.max(number.saturating_add(1));
-            return;
+            return false;
           }
           // Evict the lowest stored range and raise the floor above it.
           if let Some(&dropped) = self.ranges.get(MAX_RANGES.saturating_sub(1)) {
@@ -373,6 +382,7 @@ impl Received {
           if let Some(slot) = self.ranges.get_mut(pos) {
             *slot = single;
           }
+          true
         } else {
           let mut i = self.len;
           while i > pos {
@@ -388,6 +398,7 @@ impl Received {
             *slot = single;
           }
           self.len = self.len.saturating_add(1);
+          true
         }
       }
     }
@@ -604,7 +615,11 @@ impl Received {
   /// again (RFC 9000 §13.2.4) while keeping stored ranges for duplicate
   /// suppression across slower paths (RFC 9000 §12.3).
   pub(crate) fn ack_acked(&mut self, largest: u64) {
-    self.settled = self.settled.max(largest.saturating_add(1)).min(self.unsent);
+    let Some(seen) = self.largest_seen else {
+      return;
+    };
+    let cap = self.unsent.min(seen.saturating_add(1));
+    self.settled = self.settled.max(largest.saturating_add(1)).min(cap);
   }
 
   /// Verifies all internal invariants of `Received`.
@@ -657,6 +672,12 @@ impl Received {
       _ => {
         return Err(Broken::new("received: settled exceeds largest_seen + 1"));
       }
+    }
+    if self.settled < self.floor {
+      return Err(Broken::new("received: settled lies below floor"));
+    }
+    if self.unsent < self.floor {
+      return Err(Broken::new("received: unsent lies below floor"));
     }
     if self.settled > self.unsent {
       return Err(Broken::new("received: settled exceeds unsent"));

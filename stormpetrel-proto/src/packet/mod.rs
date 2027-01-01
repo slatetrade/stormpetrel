@@ -13,9 +13,11 @@
 //!    the caller has removed header protection.
 //!
 //! The fixed bit (`0x40`) and reserved bits (`0x0c` in long headers, `0x18` in
-//! short headers) are preserved verbatim rather than rejected during parsing;
-//! callers validate them only after packet authentication (RFC 9000 §17.2 and
-//! §17.3.1, RFC 9001 §9.5).
+//! short headers) are preserved verbatim rather than rejected during parsing.
+//! The fixed bit is not protected, so a packet without it must be discarded at
+//! once unless fixed-bit greasing (RFC 9287) was negotiated (RFC 9000 §17.2
+//! and §17.3.1); reserved bits are protected and validated only after packet
+//! authentication (RFC 9001 §9.5).
 
 mod decode;
 mod encode;

@@ -10,7 +10,7 @@ use std::alloc::{Allocator, Global};
 use crate::{
   error::{NoMemory, TransportError},
   frame::{AckFrame, AckRange, EcnCounts},
-  limits::{Limits, PACKET_RECORD_BYTES},
+  limits::{Limits, MAX_ITEM_BYTES, PACKET_RECORD_BYTES},
   received::Space,
   ring::Ring,
   time::Time,
@@ -372,6 +372,9 @@ pub(crate) struct Recovery<T: Copy + Default, A: Allocator = Global> {
 impl<T: Copy + Default> Recovery<T, Global> {
   /// Creates a lazily growing recovery instance on the global allocator.
   pub(crate) fn new(client: bool, limits: Limits) -> Self {
+    const {
+      assert!(size_of::<T>() <= MAX_ITEM_BYTES);
+    }
     Self::new_in(client, limits, Global)
   }
 }
@@ -379,6 +382,9 @@ impl<T: Copy + Default> Recovery<T, Global> {
 impl<T: Copy + Default, A: Allocator + Clone> Recovery<T, A> {
   /// Creates a lazily growing recovery instance backed by `alloc`.
   pub(crate) fn new_in(client: bool, limits: Limits, alloc: A) -> Self {
+    const {
+      assert!(size_of::<T>() <= MAX_ITEM_BYTES);
+    }
     let (hs_p, hs_i) = (limits.handshake_packet_cap(), limits.handshake_item_cap());
     let (d_p, d_i) = (limits.max_packets_in_flight(), limits.data_item_cap());
     Self {
@@ -645,7 +651,12 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       flags,
       size: info.size,
     };
-    if sp.packets.push_back(record) {
+    let pushed = sp.packets.push_back(record);
+    debug_assert!(
+      pushed,
+      "room, item, or probe must precede sent for every packet in flight or carrying items"
+    );
+    if pushed {
       sp.pending_items = 0;
       if info.eliciting {
         sp.eliciting = sp.eliciting.saturating_add(1);
@@ -673,7 +684,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     }
     let base_window = self.congestion.window();
     let eff_window = if !confirmed && space == Space::Data {
-      base_window.saturating_sub(self.datagram.saturating_mul(2))
+      base_window.saturating_sub(self.datagram.min(INITIAL_DATAGRAM).saturating_mul(2))
     } else {
       base_window
     };
@@ -1200,6 +1211,9 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
           }
         }
       } else if pkt.has(FLAG_SETTLED) || pkt.has(FLAG_JUST_ACKED) {
+        // An ACK-only packet acknowledged between two losses has no record here,
+        // so persistent congestion can collapse the window too early and never
+        // too late; RFC 9002 §7.6.2 allows that much.
         run_first_at = None;
       }
     }

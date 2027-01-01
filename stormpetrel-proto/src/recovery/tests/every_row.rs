@@ -1606,6 +1606,20 @@ fn sec5_room_reserves_two_datagrams_for_handshake_and_ack_only_never_blocked() {
 }
 
 #[test]
+fn sec5_room_unconfirmed_handshake_reserve_capped_at_2400_for_large_datagram() {
+  let mut rec = new_rec(true, Limits::new());
+  rec.set_datagram(8_000);
+  // Before traffic, initial window is min(10 * 8000, max(2 * 8000, 14720)) = 16_000.
+  // Keeping back 2 * min(8000, 1200) = 2400 leaves 13_600 octets (more than one
+  // datagram), whereas 2 * 8000 would have blocked unconfirmed Data completely.
+  assert_eq!(rec.window(), 16_000);
+  assert_eq!(
+    rec.room(ms(0), Space::Data, false),
+    Room::Octets(16_000 - 2_400)
+  );
+}
+
+#[test]
 fn sec7_pace_below_2ms_rtt_bounds_burst_with_1ms_wake() {
   let limits = Limits::new()
     .with_max_packets_in_flight(512)

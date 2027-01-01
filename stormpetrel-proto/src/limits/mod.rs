@@ -35,6 +35,7 @@ pub(crate) const MAX_ITEM_BYTES: usize = 16;
 
 /// Congestion-control algorithm selected for a connection.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Default)]
+#[non_exhaustive]
 pub enum CongestionAlgorithm {
   /// CUBIC (RFC 9438), the default.
   #[default]

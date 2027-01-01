@@ -370,6 +370,11 @@ impl ShortHeader {
 
   /// Encodes the short header (including the unprotected packet number) into `out`.
   ///
+  /// Short headers have no payload length field; when applying header
+  /// protection, the caller must place enough payload and AEAD tag octets after
+  /// the start of the packet number field to leave at least 20 octets for the
+  /// 4-octet sample offset plus 16-octet sample (RFC 9001 §5.4.2).
+  ///
   /// Writes nothing on error.
   #[inline]
   pub fn encode(&self, out: &mut [u8]) -> Result<WrittenHeader, PacketError> {

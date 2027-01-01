@@ -417,13 +417,9 @@ impl Cubic {
   }
 
   #[inline]
-  pub(crate) fn clear_idle(&mut self, now: Time) {
+  pub(crate) fn clear_idle(&mut self, _now: Time) {
     self.app_limited = false;
-    if let Some(since) = self.idle_since.take()
-      && let Some(ep) = self.epoch_start
-    {
-      self.epoch_start = Some(ep.saturating_add(now.since(since)));
-    }
+    let _ = self.idle_since.take();
   }
 
   #[inline]

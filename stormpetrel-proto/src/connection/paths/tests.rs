@@ -115,8 +115,9 @@ fn row_came_known_client_old_local_and_refused_or_elsewhere() {
   assert_eq!(c.came(&p_a_mapped, 500), Origin::Known(Spot::InUse));
   check_ok(&c);
 
-  // Server: unknown address Refused before confirmed, Elsewhere after confirmed,
-  // Refused if may_move was false or forbid_moves called.
+  // Server: unknown address Refused before confirmed, Elsewhere after confirmed.
+  // disable_active_migration binds the receiver's active moves only, so forbid_moves
+  // is a no-op at a server while still forbidding active moves at a client.
   let mut s = Paths::new(false, true, p_a, false);
   assert!(!s.may_move());
   assert_eq!(s.came(&p_b, 1_200), Origin::Refused);
@@ -124,8 +125,11 @@ fn row_came_known_client_old_local_and_refused_or_elsewhere() {
   assert!(s.may_move());
   assert_eq!(s.came(&p_b, 1_200), Origin::Elsewhere);
   s.forbid_moves();
-  assert!(!s.may_move());
-  assert_eq!(s.came(&p_b, 1_200), Origin::Refused);
+  assert!(s.may_move());
+  assert_eq!(s.came(&p_b, 1_200), Origin::Elsewhere);
+
+  c.forbid_moves();
+  assert!(!c.may_move());
 
   let mut s_no_move = Paths::new(false, false, p_a, true);
   s_no_move.confirmed();
@@ -1055,6 +1059,222 @@ fn path_challenge_retransmit_span_is_at_least_pto() {
 }
 
 #[test]
+fn a_server_is_not_bound_by_disable_active_migration() {
+  let p_a = p(1, 443, 2, 5000);
+  let p_b = p(1, 443, 3, 5001);
+  let mut s = Paths::new(false, true, p_a, true);
+  s.confirmed();
+  assert!(s.may_move());
+  assert_eq!(s.came(&p_b, 1_200), Origin::Elsewhere);
+
+  // Receiving disable_active_migration from the client restricts active moves
+  // only; a server never migrates actively, so client migration stays open.
+  s.forbid_moves();
+  assert!(s.may_move());
+  assert_eq!(s.came(&p_b, 1_200), Origin::Elsewhere);
+  check_ok(&s);
+
+  // A client receiving disable_active_migration IS bound and stops moving.
+  let mut c = Paths::new(true, true, Path::new(v4(2, 5000), v4(1, 443)), true);
+  c.confirmed();
+  assert!(c.may_move());
+  assert!(c.may_change(&v4(2, 5001)));
+  c.forbid_moves();
+  assert!(!c.may_move());
+  assert!(!c.may_change(&v4(2, 5001)));
+  check_ok(&c);
+}
+
+#[test]
+fn a_question_on_the_path_that_is_left_is_still_answered() {
+  let p_a = p(1, 443, 2, 5000);
+  let p_b = p(1, 443, 3, 5001);
+  let p_c = p(1, 443, 4, 5002);
+  let span = ms(1_000);
+
+  let mut s = Paths::new(false, true, p_a, true);
+  s.confirmed();
+
+  // Move from A (ID 0) to B (ID 1), queue a PATH_CHALLENGE on B, then move back to A.
+  let m1 = s.moved(t_ms(0), &p_b, 1_200, 1, span);
+  assert!(m1.left_validated);
+  assert_eq!(m1.gone, None);
+  assert_eq!(s.question(&p_b, 1_200, [0xab; 8]), None);
+  assert_eq!(s.answer_owed(Spot::InUse), Some([0xab; 8]));
+
+  let m2 = s.moved(t_ms(50), &p_a, 1_200, 0, span);
+  assert!(m2.is_back);
+  assert_eq!(m2.gone, None);
+  assert_eq!(s.path(Spot::InUse), Some(&p_a));
+  assert_eq!(s.path(Spot::Last), None);
+  assert_eq!(s.path(Spot::Probed), Some(&p_b));
+  assert_eq!(s.theirs(Spot::Probed), Some(1));
+  assert_eq!(s.answer_owed(Spot::Probed), Some([0xab; 8]));
+  assert_eq!(s.owed_alone(t_ms(50)), Some(Spot::Probed));
+  check_ok(&s);
+
+  // Sending B's answer leaves Probed replaceable, releasing B's ID 1 once evicted.
+  s.answered(Spot::Probed);
+  assert_eq!(s.answer_owed(Spot::Probed), None);
+  assert_eq!(s.question(&p_c, 1_200, [0xcd; 8]), Some(1));
+  assert_eq!(s.path(Spot::Probed), Some(&p_c));
+  check_ok(&s);
+
+  // When Probed already holds a waiting answer, moving back drops the left path
+  // and releases its peer ID instead of clobbering Probed.
+  let mut s2 = Paths::new(false, true, p_a, true);
+  s2.confirmed();
+  assert_eq!(s2.question(&p_c, 1_200, [0x77; 8]), None);
+  let _ = s2.moved(t_ms(0), &p_b, 1_200, 1, span);
+  assert_eq!(s2.question(&p_b, 1_200, [0x88; 8]), None);
+  let back = s2.moved(t_ms(50), &p_a, 1_200, 0, span);
+  assert!(back.is_back);
+  assert_eq!(back.gone, Some(1));
+  assert_eq!(s2.path(Spot::Probed), Some(&p_c));
+  assert_eq!(s2.answer_owed(Spot::Probed), Some([0x77; 8]));
+  check_ok(&s2);
+}
+
+#[test]
+fn a_move_onto_probed_turns_all_three_places_round() {
+  let p_a = p(1, 443, 2, 5000);
+  let p_b = p(1, 443, 3, 5001);
+  let p_c = p(1, 443, 4, 5002);
+  let span = ms(1_000);
+
+  let mut s = Paths::new(false, true, p_a, true);
+  s.confirmed();
+
+  // Move to B (ID 1) and validate B while Last (A, ID 0) still has an active round.
+  let _ = s.moved(t_ms(0), &p_b, 1_200, 1, span);
+  s.asked(t_ms(0), Spot::InUse, [0x11; 8], true);
+  let _ = s.answer(t_ms(10), &[0x11; 8]).unwrap();
+
+  // Put C on Probed (ID 2), and queue waiting answers on ALL THREE places.
+  assert_eq!(s.question(&p_c, 1_200, [0xcc; 8]), None);
+  assert_eq!(s.set_theirs(Spot::Probed, Some(2)), None);
+  assert_eq!(s.question(&p_b, 1_200, [0xbb; 8]), None);
+  assert_eq!(s.question(&p_a, 1_200, [0xaa; 8]), None);
+  check_ok(&s);
+
+  // Move onto Probed (C, ID 2): InUse(B)->Last, Last(A)->Probed, Probed(C)->InUse.
+  let m = s.moved(t_ms(20), &p_c, 1_200, 2, span);
+  assert!(!m.is_back);
+  assert!(m.left_validated);
+  assert_eq!(m.gone, None);
+
+  assert_eq!(s.path(Spot::InUse), Some(&p_c));
+  assert_eq!(s.theirs(Spot::InUse), Some(2));
+  assert_eq!(s.answer_owed(Spot::InUse), Some([0xcc; 8]));
+  assert!(s.owes_question(t_ms(20), Spot::InUse));
+
+  assert_eq!(s.path(Spot::Last), Some(&p_b));
+  assert_eq!(s.theirs(Spot::Last), Some(1));
+  assert_eq!(s.answer_owed(Spot::Last), Some([0xbb; 8]));
+  assert!(s.owes_question(t_ms(20), Spot::Last));
+
+  assert_eq!(s.path(Spot::Probed), Some(&p_a));
+  assert_eq!(s.theirs(Spot::Probed), Some(0));
+  assert_eq!(s.answer_owed(Spot::Probed), Some([0xaa; 8]));
+  assert!(!s.owes_question(t_ms(20), Spot::Probed));
+  assert_eq!(s.allows(Spot::Probed), u64::MAX);
+  check_ok(&s);
+
+  // Drain all three answers and verify none were duplicated or lost.
+  s.answered(Spot::InUse);
+  assert_eq!(s.answer_owed(Spot::InUse), None);
+  s.answered(Spot::Last);
+  assert_eq!(s.answer_owed(Spot::Last), None);
+  s.answered(Spot::Probed);
+  assert_eq!(s.answer_owed(Spot::Probed), None);
+  check_ok(&s);
+}
+
+#[test]
+fn an_idle_last_goes_behind_a_move_onto_probed() {
+  let p_a = p(1, 443, 2, 5000);
+  let p_b = p(1, 443, 3, 5001);
+  let p_c = p(1, 443, 4, 5002);
+  let span = ms(1_000);
+
+  let mut s = Paths::new(false, true, p_a, true);
+  s.confirmed();
+  check_ok(&s);
+
+  // 1. Move from validated A (ID 0) to B (ID 1).
+  let m1 = s.moved(t_ms(0), &p_b, 1_200, 1, span);
+  assert!(m1.left_validated);
+  assert_eq!(m1.gone, None);
+  check_ok(&s);
+
+  // 2. Ask both InUse (B) and Last (A); answer B so B becomes Whole.
+  s.asked(t_ms(0), Spot::InUse, [0x11; 8], true);
+  s.asked(t_ms(0), Spot::Last, [0x22; 8], true);
+  let a1 = s.answer(t_ms(10), &[0x11; 8]).unwrap();
+  assert_eq!(a1.spot, Spot::InUse);
+  assert_eq!(a1.validation, Validation::Whole);
+  assert!(!a1.last_forgotten);
+  check_ok(&s);
+
+  // 3. Queue a challenge on Last (A), then finish Last's round: A moves into
+  //    Probed with its answer and validation clamped to Address.
+  assert_eq!(s.question(&p_a, 1_200, [0x99; 8]), None);
+  let a2 = s.answer(t_ms(20), &[0x22; 8]).unwrap();
+  assert_eq!(a2.spot, Spot::Last);
+  assert!(a2.last_forgotten);
+  assert_eq!(a2.gone, None);
+  assert_eq!(s.path(Spot::Probed), Some(&p_a));
+  assert_eq!(s.theirs(Spot::Probed), Some(0));
+  assert_eq!(s.answer_owed(Spot::Probed), Some([0x99; 8]));
+  check_ok(&s);
+
+  // 4. Move from validated B (ID 1) to C (ID 2).
+  let m2 = s.moved(t_ms(30), &p_c, 1_200, 2, span);
+  assert!(m2.left_validated);
+  assert_eq!(m2.gone, None);
+  check_ok(&s);
+
+  // 5. Answer Last (B) before InUse (C) validates: Last (B) becomes idle.
+  s.asked(t_ms(30), Spot::Last, [0x33; 8], true);
+  let a3 = s.answer(t_ms(40), &[0x33; 8]).unwrap();
+  assert_eq!(a3.spot, Spot::Last);
+  assert!(!a3.last_forgotten);
+  assert_eq!(a3.gone, None);
+  assert_eq!(s.path(Spot::Last), Some(&p_b));
+  check_ok(&s);
+
+  // 6. Move onto Probed (A, ID 0): because Probed is at most Address, a round
+  //    starts on InUse (A), idle Last (B) remains valid behind it, and C goes.
+  let m3 = s.moved(t_ms(50), &p_a, 1_200, 0, span);
+  assert!(!m3.is_back);
+  assert!(!m3.left_validated);
+  assert_eq!(m3.gone, Some(2));
+  assert_eq!(s.path(Spot::InUse), Some(&p_a));
+  assert_eq!(s.path(Spot::Last), Some(&p_b));
+  assert_eq!(s.path(Spot::Probed), None);
+  assert_eq!(s.answer_owed(Spot::InUse), Some([0x99; 8]));
+  assert!(s.owes_question(t_ms(50), Spot::InUse));
+  assert!(s.deadline().is_some());
+  check_ok(&s);
+
+  // 7. Complete InUse (A)'s round: idle Last (B, ID 1) is forgotten cleanly.
+  s.asked(t_ms(50), Spot::InUse, [0x44; 8], true);
+  let a4 = s.answer(t_ms(60), &[0x44; 8]).unwrap();
+  assert_eq!(
+    a4,
+    Answered {
+      spot: Spot::InUse,
+      validation: Validation::Whole,
+      last_forgotten: true,
+      gone: Some(1),
+    }
+  );
+  assert_eq!(s.path(Spot::Last), None);
+  assert_eq!(s.deadline(), None);
+  check_ok(&s);
+}
+
+#[test]
 fn mistake_12a_answer_forgetting_last_reports_flag_and_gone_in_use_first() {
   let p_a = p(1, 443, 2, 5000);
   let p_b = p(1, 443, 3, 5001);
@@ -1308,25 +1528,68 @@ impl ReferencePaths {
     Some(n)
   }
 
+  fn forbid_moves(&mut self) {
+    if self.is_client {
+      self.forbidden = true;
+    }
+  }
+
+  fn remap_all_answers(&mut self, map: [Option<Spot>; 3]) {
+    let mut next = Vec::with_capacity(self.answers.len());
+    for &(spot, data) in &self.answers {
+      if let Some(dst) = map[spot as usize] {
+        next.push((dst, data));
+      }
+    }
+    self.answers = next;
+  }
+
+  fn leave_place(
+    &mut self,
+    left: Option<ModelPlace>,
+    left_spot: Spot,
+    probed_has_answers: bool,
+    mut map: [Option<Spot>; 3],
+  ) -> Option<u64> {
+    let left_has_answers = self.answers.iter().any(|(s, _)| *s == left_spot);
+    let left_theirs = left.as_ref().and_then(|p| p.theirs);
+    let gone_cand = if let Some(mut place) = left
+      && left_has_answers
+      && !probed_has_answers
+    {
+      let old_probed = self.probed.as_ref().and_then(|p| p.theirs);
+      place.round = None;
+      if place.validation == Validation::Whole {
+        place.validation = Validation::Address;
+      }
+      self.probed = Some(place);
+      map[left_spot as usize] = Some(Spot::Probed);
+      if map[Spot::Probed as usize] == Some(Spot::Probed) {
+        map[Spot::Probed as usize] = None;
+      }
+      old_probed
+    } else {
+      map[left_spot as usize] = None;
+      left_theirs
+    };
+    self.remap_all_answers(map);
+    self.gone_if_unused(gone_cand)
+  }
+
   fn maybe_forget_idle_last(&mut self) -> (bool, Option<u64>) {
     if self.in_use.validation == Validation::Whole
       && self.last.as_ref().is_some_and(|l| l.round.is_none())
     {
-      let last_has_answers = self.answers.iter().any(|(s, _)| *s == Spot::Last);
-      let probed_has_answers = self.answers.iter().any(|(s, _)| *s == Spot::Probed);
-      if last_has_answers && (self.probed.is_none() || !probed_has_answers) {
-        let old_probed = self.probed.as_ref().and_then(|p| p.theirs);
-        self.probed = self.last.take();
-        for (s, _) in &mut self.answers {
-          if *s == Spot::Last {
-            *s = Spot::Probed;
-          }
-        }
-        return (true, self.gone_if_unused(old_probed));
-      }
-      let old = self.last.take().and_then(|l| l.theirs);
-      self.answers.retain(|(s, _)| *s != Spot::Last);
-      return (true, self.gone_if_unused(old));
+      let left = self.last.take();
+      let probed_has_answers =
+        self.probed.is_some() && self.answers.iter().any(|(s, _)| *s == Spot::Probed);
+      let gone = self.leave_place(
+        left,
+        Spot::Last,
+        probed_has_answers,
+        [Some(Spot::InUse), None, Some(Spot::Probed)],
+      );
+      return (true, gone);
     }
     (false, None)
   }
@@ -1470,22 +1733,24 @@ impl ReferencePaths {
       };
     }
     if self.last.as_ref().is_some_and(|l| l.path == *path) {
-      let old_in = self.in_use.theirs;
+      let left = self.in_use.clone();
       let mut restored = self.last.take().unwrap();
       restored.round = None;
       restored.theirs = Some(theirs);
       self.in_use = restored;
-      self.answers.retain(|(s, _)| *s != Spot::InUse);
-      for (s, _) in &mut self.answers {
-        if *s == Spot::Last {
-          *s = Spot::InUse;
-        }
-      }
+      let probed_has_answers =
+        self.probed.is_some() && self.answers.iter().any(|(s, _)| *s == Spot::Probed);
+      let gone = self.leave_place(
+        Some(left),
+        Spot::InUse,
+        probed_has_answers,
+        [None, Some(Spot::InUse), Some(Spot::Probed)],
+      );
       return Moved {
         is_back: true,
         is_port_only,
         left_validated: false,
-        gone: self.gone_if_unused(old_in),
+        gone,
       };
     }
     if self.is_client {
@@ -1506,35 +1771,14 @@ impl ReferencePaths {
     let from_probed = self.probed.as_ref().is_some_and(|pr| pr.path == *path);
     let old_in = self.in_use.clone();
     let left_validated = old_in.validation == Validation::Whole;
-    let evicted = if left_validated {
-      let old_last = self.last.as_ref().and_then(|l| l.theirs);
-      self.answers.retain(|(s, _)| *s != Spot::Last);
-      for (s, _) in &mut self.answers {
-        if *s == Spot::InUse {
-          *s = Spot::Last;
-        }
-      }
-      let mut new_last = old_in;
-      new_last.round = Some(ModelRound::new(now, span));
-      self.last = Some(new_last);
-      old_last
-    } else {
-      self.answers.retain(|(s, _)| *s != Spot::InUse);
-      old_in.theirs
-    };
-    if from_probed {
+    let (probed_has_answers, probed_dst) = if from_probed {
       let mut next = self.probed.take().unwrap();
-      for (s, _) in &mut self.answers {
-        if *s == Spot::Probed {
-          *s = Spot::InUse;
-        }
-      }
       next.theirs = Some(theirs);
-      if next.validation != Validation::Whole {
-        next.round = Some(ModelRound::new(now, span));
-      }
+      next.round = Some(ModelRound::new(now, span));
       self.in_use = next;
+      (false, Some(Spot::InUse))
     } else {
+      let has = self.probed.is_some() && self.answers.iter().any(|(s, _)| *s == Spot::Probed);
       self.in_use = ModelPlace {
         path: *path,
         validation: Validation::Unknown,
@@ -1543,12 +1787,32 @@ impl ReferencePaths {
         theirs: Some(theirs),
         round: Some(ModelRound::new(now, span)),
       };
-    }
+      (has, Some(Spot::Probed))
+    };
+    let gone = if left_validated {
+      let left = self.last.take();
+      let mut new_last = old_in;
+      new_last.round = Some(ModelRound::new(now, span));
+      self.last = Some(new_last);
+      self.leave_place(
+        left,
+        Spot::Last,
+        probed_has_answers,
+        [Some(Spot::Last), None, probed_dst],
+      )
+    } else {
+      self.leave_place(
+        Some(old_in),
+        Spot::InUse,
+        probed_has_answers,
+        [None, Some(Spot::Last), probed_dst],
+      )
+    };
     Moved {
       is_back: false,
       is_port_only,
       left_validated,
-      gone: self.gone_if_unused(evicted),
+      gone,
     }
   }
 
@@ -1758,7 +2022,7 @@ fn second_model_equivalence_over_ten_thousand_seeds() {
         5 => {
           if rng.range(4) == 0 {
             real.forbid_moves();
-            model.forbidden = true;
+            model.forbid_moves();
           }
         }
         6 | 7 => {
@@ -1880,6 +2144,194 @@ fn second_model_equivalence_over_ten_thousand_seeds() {
           "seed={seed} step={step}"
         );
       }
+    }
+  }
+}
+
+#[cfg(feature = "simulation")]
+#[test]
+fn random_walk_two_million_events_keeps_invariants_and_releases_each_id_once() {
+  let steps: usize = if cfg!(miri) { 2_000 } else { 2_000_000 };
+  let addrs = [
+    p(1, 443, 10, 5000),
+    p(1, 443, 11, 5001),
+    p(1, 443, 12, 5002),
+    p(1, 443, 13, 5003),
+    p(1, 443, 14, 5004),
+  ];
+  let octets_pool = [40usize, 60, 400, 1_200];
+
+  let held_ids = |paths: &Paths| -> ([u64; 3], usize) {
+    let mut ids = [0u64; 3];
+    let mut len = 0usize;
+    for spot in [Spot::InUse, Spot::Last, Spot::Probed] {
+      if let Some(id) = paths.theirs(spot)
+        && !ids.iter().take(len).any(|&x| x == id)
+      {
+        ids[len] = id;
+        len += 1;
+      }
+    }
+    (ids, len)
+  };
+
+  let verify_gone = |step: usize,
+                     before: ([u64; 3], usize),
+                     added: Option<u64>,
+                     after: ([u64; 3], usize),
+                     gone: Option<u64>| {
+    let mut pool = [0u64; 4];
+    let mut plen = before.1;
+    pool[..plen].copy_from_slice(&before.0[..plen]);
+    if let Some(id) = added
+      && !pool.iter().take(plen).any(|&x| x == id)
+    {
+      pool[plen] = id;
+      plen += 1;
+    }
+
+    for &id in after.0.iter().take(after.1) {
+      assert!(
+        pool.iter().take(plen).any(|&x| x == id),
+        "step={step}: unexpected peer ID {id} appeared"
+      );
+    }
+
+    let mut dropped: Option<u64> = None;
+    for &id in pool.iter().take(plen) {
+      if !after.0.iter().take(after.1).any(|&x| x == id) {
+        assert!(
+          dropped.is_none(),
+          "step={step}: more than one peer ID dropped ({dropped:?} and {id})"
+        );
+        dropped = Some(id);
+      }
+    }
+
+    assert_eq!(
+      gone, dropped,
+      "step={step}: reported gone={gone:?} disagrees with dropped={dropped:?}"
+    );
+  };
+
+  let mut rng = Rng(0x517c_c1b7_2722_0a95);
+  let mut paths = Paths::new(false, true, addrs[0], true);
+  paths.confirmed();
+  let mut now_ns = 1_000_000u64;
+  let mut next_id = 1u64;
+  let mut next_tok = 1u64;
+  let mut asked_ring = [[0u8; 8]; 16];
+  let mut asked_len = 0usize;
+  let mut asked_cursor = 0usize;
+
+  for step in 0..steps {
+    now_ns = now_ns.saturating_add(rng.range(50_000_000) + 1_000_000);
+    let now = Time::from_nanos(now_ns);
+    let roll = rng.range(100);
+    let before = held_ids(&paths);
+    let mut added: Option<u64> = None;
+    let mut gone: Option<u64> = None;
+    let mut lost = false;
+
+    if roll < 25 {
+      // Incoming PATH_CHALLENGE from one of the five addresses.
+      let path = addrs[rng.range(addrs.len() as u64) as usize];
+      let octets = octets_pool[rng.range(octets_pool.len() as u64) as usize];
+      let tok = next_tok.to_le_bytes();
+      next_tok = next_tok.wrapping_add(1);
+      let _ = paths.came(&path, octets);
+      gone = paths.question(&path, octets, tok);
+    } else if roll < 45 {
+      // Non-probing packet with highest number triggering moved().
+      let path = addrs[rng.range(addrs.len() as u64) as usize];
+      let octets = octets_pool[rng.range(octets_pool.len() as u64) as usize];
+      let _ = paths.came(&path, octets);
+      let existing = [Spot::InUse, Spot::Last, Spot::Probed]
+        .into_iter()
+        .find(|&s| paths.path(s) == Some(&path))
+        .and_then(|s| paths.theirs(s));
+      let id = if let Some(keep) = existing {
+        keep
+      } else {
+        let v = next_id;
+        next_id = next_id.saturating_add(1);
+        added = Some(v);
+        v
+      };
+      let span = ms(100 + rng.range(900));
+      gone = paths.moved(now, &path, octets, id, span).gone;
+    } else if roll < 65 {
+      // Transmit owed answers/questions on an occupied spot if budget >= 64.
+      let mut occupied = [Spot::InUse; 3];
+      let mut occ_len = 0usize;
+      for s in [Spot::InUse, Spot::Last, Spot::Probed] {
+        if paths.path(s).is_some() {
+          occupied[occ_len] = s;
+          occ_len += 1;
+        }
+      }
+      let spot = occupied[rng.range(occ_len as u64) as usize];
+      let room = paths.allows(spot);
+      if room >= 64 {
+        let size = if room >= 1_200 { 1_200 } else { 50 };
+        if spot == Spot::Probed && paths.theirs(Spot::Probed).is_none() {
+          let v = next_id;
+          next_id = next_id.saturating_add(1);
+          added = Some(v);
+          gone = paths.set_theirs(Spot::Probed, Some(v));
+        }
+        if paths.answer_owed(spot).is_some() {
+          paths.answered(spot);
+        }
+        if paths.owes_question(now, spot) {
+          let tok = next_tok.to_le_bytes();
+          next_tok = next_tok.wrapping_add(1);
+          paths.asked(now, spot, tok, size >= 1_200);
+          asked_ring[asked_cursor & 15] = tok;
+          asked_cursor = asked_cursor.wrapping_add(1);
+          if asked_len < 16 {
+            asked_len += 1;
+          }
+        }
+        paths.went(spot, size);
+      }
+    } else if roll < 90 {
+      // Peer echoes a recently sent PATH_CHALLENGE.
+      if asked_len > 0 {
+        let tok = asked_ring[rng.range(asked_len as u64) as usize];
+        if let Some(ans) = paths.answer(now, &tok) {
+          gone = ans.gone;
+        }
+      }
+    } else {
+      // Advance time and fire handle_deadline.
+      if rng.range(2) == 0 {
+        now_ns = now_ns.saturating_add(3_000_000_000);
+      } else if let Some(dl) = paths.deadline() {
+        now_ns = now_ns.max(dl.as_nanos());
+      }
+      let fire = Time::from_nanos(now_ns);
+      match paths.handle_deadline(fire) {
+        Outcome::Nothing => {}
+        Outcome::Back { gone: g } | Outcome::LastGone { gone: g } => gone = g,
+        Outcome::Lost => lost = true,
+      }
+    }
+
+    assert_eq!(
+      paths.check(),
+      Ok(()),
+      "step={step}: Paths::check() failed after event"
+    );
+    let after = held_ids(&paths);
+    verify_gone(step, before, added, after, gone);
+
+    if lost {
+      paths = Paths::new(false, true, addrs[0], true);
+      paths.confirmed();
+      next_id = 1;
+      asked_len = 0;
+      asked_cursor = 0;
     }
   }
 }

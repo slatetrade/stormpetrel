@@ -780,7 +780,6 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.has_sent = true;
 
     let in_flight = info.eliciting || info.padded;
-    let spacing = duration_from_ns(self.latest_rtt.max(self.smoothed_rtt).as_nanos() >> 3);
     if info.ecn {
       self.ecn_marked_on_path = true;
     }
@@ -795,6 +794,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     if !in_flight && pending_count == 0 {
       sp.quiet = Some((number, now, info.ecn));
       if space == Space::Data {
+        let spacing = duration_from_ns(self.latest_rtt.max(self.smoothed_rtt).as_nanos() >> 3);
         self.quiet_marks.note(number, now, spacing);
       }
       return number;

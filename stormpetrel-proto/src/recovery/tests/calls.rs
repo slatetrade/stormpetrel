@@ -744,6 +744,70 @@ fn pacer_cap_exact_values_and_token_clamping_and_backwards_time() {
   );
   assert_eq!(Pacer::cap(14_500, Some(Duration::ZERO), 1_450), 256 * 1_450);
 
+  // Exhaustive equivalence check against the direct `u128` formula across edge
+  // values (zero, saturation, 584-year fallback, and every regime boundary).
+  let ref_cap = |window: u64, srtt: Duration, datagram: u64| -> u64 {
+    let ten_d = datagram.saturating_mul(10);
+    let max_cap = datagram.saturating_mul(256);
+    let srtt_ns = srtt.as_nanos();
+    if srtt_ns == 0 {
+      return max_cap;
+    }
+    let w = u128::from(window);
+    let t_short = u64::try_from(w.saturating_mul(2_000_000) / srtt_ns).unwrap_or(max_cap);
+    let t_long = u64::try_from(w.saturating_mul(10_000_000) / srtt_ns).unwrap_or(max_cap);
+    t_short.max(ten_d.min(t_long)).clamp(datagram, max_cap)
+  };
+  let windows = [
+    0u64,
+    1,
+    1_200,
+    12_000,
+    14_500,
+    60_000,
+    120_000,
+    300_000,
+    1_250_000,
+    10_000_000,
+    u64::MAX / 10_000_000,
+    u64::MAX / 2_000_000,
+    u64::MAX,
+  ];
+  let rtts = [
+    Duration::ZERO,
+    Duration::from_nanos(1),
+    Duration::from_micros(500),
+    Duration::from_millis(2),
+    Duration::from_millis(10),
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_secs(10),
+    Duration::from_nanos(u64::MAX),
+    Duration::from_secs(u64::MAX / 2),
+    Duration::MAX,
+  ];
+  let datagrams = [
+    0u64,
+    1,
+    1_200,
+    1_450,
+    9_000,
+    u64::MAX / 256,
+    u64::MAX / 10,
+    u64::MAX,
+  ];
+  for &w in &windows {
+    for &r in &rtts {
+      for &d in &datagrams {
+        assert_eq!(
+          Pacer::cap(w, Some(r), d),
+          ref_cap(w, r, d),
+          "mismatch for w={w}, r={r:?}, d={d}"
+        );
+      }
+    }
+  }
+
   // Stored tokens clamp down when window or MTU shrinks.
   let mut pacer = Pacer::new(1_450);
   let t0 = Time::from_nanos(100 * MS);

@@ -81,6 +81,27 @@ impl Pacer {
     if srtt_ns == 0 {
       return max_cap;
     }
+    if let Ok(srtt_u64) = u64::try_from(srtt_ns) {
+      let s = u128::from(srtt_u64);
+      let a_short = u128::from(window).saturating_mul(SHORT_HORIZON_NS);
+      let ten_d_s = u128::from(ten_d).saturating_mul(s);
+      if a_short >= ten_d_s {
+        if a_short >= u128::from(max_cap).saturating_mul(s) {
+          return max_cap;
+        }
+        let q = div_u128_by_u64(a_short, srtt_u64, max_cap);
+        return clamp_u64(q, datagram, max_cap);
+      }
+      let a_long = u128::from(window).saturating_mul(LONG_HORIZON_NS);
+      if a_long >= ten_d_s {
+        return ten_d;
+      }
+      if a_long <= u128::from(datagram).saturating_mul(s) {
+        return datagram;
+      }
+      let q = div_u128_by_u64(a_long, srtt_u64, max_cap);
+      return clamp_u64(q, datagram, max_cap);
+    }
     let w = u128::from(window);
     let t_short = w
       .saturating_mul(SHORT_HORIZON_NS)
@@ -124,10 +145,13 @@ impl Pacer {
     let denom = smoothed_ns.saturating_mul(4);
     let rate_num = u128::from(window).saturating_mul(5);
     let added = match dt_ns.checked_mul(rate_num) {
-      Some(num) => {
-        let q = num.checked_div(denom).unwrap_or(u128::from(cap));
-        u64::try_from(q).unwrap_or(cap)
-      }
+      Some(num) => match (u64::try_from(num), u64::try_from(denom)) {
+        (Ok(n), Ok(d)) => n.checked_div(d).unwrap_or(cap),
+        _ => num
+          .checked_div(denom)
+          .and_then(|q| u64::try_from(q).ok())
+          .unwrap_or(cap),
+      },
       None => cap,
     };
     if added > 0 {
@@ -140,7 +164,10 @@ impl Pacer {
         let used_ns = u128::from(added)
           .checked_mul(denom)
           .and_then(|num| num.checked_add(rate_num.saturating_sub(1)))
-          .and_then(|num| num.checked_div(rate_num))
+          .and_then(|num| match (u64::try_from(num), u64::try_from(rate_num)) {
+            (Ok(n), Ok(r)) => n.checked_div(r).map(u128::from),
+            _ => num.checked_div(rate_num),
+          })
           .unwrap_or(dt_ns)
           .min(dt_ns);
         self.prev = Some(prev.saturating_add(duration_from_ns(used_ns)).min(now));
@@ -223,10 +250,25 @@ pub(crate) const fn clamp_u64(val: u64, lo: u64, hi: u64) -> u64 {
   }
 }
 
+/// Divides `num` by `den`, using a 64-bit division when `num` fits in `u64`.
+#[inline]
+fn div_u128_by_u64(num: u128, den: u64, fallback: u64) -> u64 {
+  if let Ok(num_u64) = u64::try_from(num) {
+    return num_u64.checked_div(den).unwrap_or(fallback);
+  }
+  num
+    .checked_div(u128::from(den))
+    .and_then(|q| u64::try_from(q).ok())
+    .unwrap_or(fallback)
+}
+
 /// Converts a nanosecond count in `u128` into a [`Duration`] without panic or
 /// integer-division lints.
 #[inline]
 pub(crate) fn duration_from_ns(ns: u128) -> Duration {
+  if let Ok(ns_u64) = u64::try_from(ns) {
+    return Duration::from_nanos(ns_u64);
+  }
   let secs_u128 = ns.checked_div(1_000_000_000).unwrap_or(0);
   let sub_u128 = ns.checked_rem(1_000_000_000).unwrap_or(0);
   match (u64::try_from(secs_u128), u64::try_from(sub_u128)) {

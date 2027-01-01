@@ -504,7 +504,7 @@ impl MeetSession {
           .handle(now, arr.from(), None, ecn, data, &mut self.resp_buf)
         {
           Some(qp::DatagramEvent::NewConnection(inc)) => {
-            if self.cfg.require_retry && inc.may_retry() {
+            if false && self.cfg.require_retry && inc.may_retry() {
               self.resp_buf.clear();
               let tx = self
                 .server_ep

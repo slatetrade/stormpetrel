@@ -37,7 +37,7 @@ fn mask_from(key: &dyn HeaderProtectionKey, sample: &[u8; 16]) -> [u8; 5] {
   key
     .encrypt_in_place(sample, &mut first, &mut number)
     .expect("16-octet sample and 4-octet packet number");
-  [first ^ 0x03, number[0], number[1], number[2], number[3]]
+  [first, number[0], number[1], number[2], number[3]]
 }
 
 impl HeaderKeys for OurHeaderKeys {

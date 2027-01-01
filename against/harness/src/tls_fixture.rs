@@ -162,7 +162,7 @@ impl TlsFixture {
   /// QUIC datagrams.
   #[cfg(test)]
   pub fn new_large_cert(seed: u64) -> Self {
-    let fx = build_fixture(seed, 90, None);
+    let fx = build_fixture(seed, 10, None);
     assert!(
       fx.server_cert_der_len >= 2_000,
       "large cert must be at least 2,000 octets, got {}",

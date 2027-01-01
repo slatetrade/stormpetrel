@@ -1,0 +1,12 @@
+diff --git a/stormpetrel-proto/src/connection/paths.rs b/stormpetrel-proto/src/connection/paths.rs
+--- a/stormpetrel-proto/src/connection/paths.rs
++++ b/stormpetrel-proto/src/connection/paths.rs
+@@ -642,7 +642,7 @@ impl Paths {
+ 
+     let from_probed = self.probed.path.is_some_and(|p| p == *path);
+     let old_in_use = self.in_use;
+-    let save_old_in_use = old_in_use.validation == Validation::Whole;
++    let save_old_in_use = true;
+ 
+     let (probed_has_answers, probed_dst) = if from_probed {
+       let mut next = self.probed;

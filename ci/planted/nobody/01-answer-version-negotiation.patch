@@ -1,0 +1,21 @@
+diff --git a/stormpetrel-proto/src/endpoint/nobody.rs b/stormpetrel-proto/src/endpoint/nobody.rs
+index 96a83e4..af7b85c 100644
+--- a/stormpetrel-proto/src/endpoint/nobody.rs
++++ b/stormpetrel-proto/src/endpoint/nobody.rs
+@@ -108,7 +108,15 @@ impl Nobody {
+     };
+ 
+     match packet {
+-      ProtectedPacket::VersionNegotiation(_) => 0,
++      ProtectedPacket::VersionNegotiation(vn) => {
++        if datagram.len() < MIN_VN_DATAGRAM_LEN {
++          return 0;
++        }
++        let versions = [0x0a0a_0a0a, VERSION_1];
++        VersionNegotiationHeader::new(vn.scid(), vn.dcid(), &versions)
++          .encode(out)
++          .unwrap_or(0)
++      }
+       ProtectedPacket::UnknownVersion(unknown) => {
+         if datagram.len() < MIN_VN_DATAGRAM_LEN {
+           self.mark(MARK_SHORT_VN_DROPPED_BIT);

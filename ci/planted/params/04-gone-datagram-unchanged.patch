@@ -1,0 +1,13 @@
+diff --git a/stormpetrel-proto/src/connection/parameters.rs b/stormpetrel-proto/src/connection/parameters.rs
+index c289e25..f768c19 100644
+--- a/stormpetrel-proto/src/connection/parameters.rs
++++ b/stormpetrel-proto/src/connection/parameters.rs
+@@ -58,7 +58,7 @@ impl Eight {
+       && self.limits.initial_max_streams_bidi >= then.limits.initial_max_streams_bidi
+       && self.limits.initial_max_streams_uni >= then.limits.initial_max_streams_uni
+       && self.active_connection_id_limit >= then.active_connection_id_limit
+-      && cur >= prev
++      && (self.limits.max_datagram_frame_size.is_none() || cur >= prev)
+   }
+ }
+ 

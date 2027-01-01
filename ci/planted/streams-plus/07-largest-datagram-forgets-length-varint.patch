@@ -1,0 +1,35 @@
+diff --git a/stormpetrel-proto/src/stream/datagram.rs b/stormpetrel-proto/src/stream/datagram.rs
+--- a/stormpetrel-proto/src/stream/datagram.rs
++++ b/stormpetrel-proto/src/stream/datagram.rs
+@@ -198,27 +198,10 @@ pub(crate) const fn largest_datagram_for(
+   } else {
+     peer_limit
+   };
+-  let n: u64 = if room < 2 {
++  if room < 1 {
+     return None;
+-  } else if room <= 65 {
+-    room.saturating_sub(2)
+-  } else if room < 67 {
+-    63
+-  } else if room <= 16_386 {
+-    room.saturating_sub(3)
+-  } else if room < 16_389 {
+-    16_383
+-  } else if room <= 1_073_741_828 {
+-    room.saturating_sub(5)
+-  } else if room < 1_073_741_833 {
+-    1_073_741_823
+-  } else {
+-    let cand = room.saturating_sub(9);
+-    if cand > varint::MAX {
+-      varint::MAX
+-    } else {
+-      cand
+-    }
+-  };
++  }
++  let cand = room.saturating_sub(1);
++  let n: u64 = if cand > varint::MAX { varint::MAX } else { cand };
+   // `n < room <= max_empty_packet as u64 <= usize::MAX as u64`.
+   Some(n as usize)

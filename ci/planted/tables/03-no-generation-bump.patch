@@ -1,0 +1,12 @@
+diff --git a/stormpetrel-proto/src/endpoint/table.rs b/stormpetrel-proto/src/endpoint/table.rs
+index 5e585fc..bedd2c6 100644
+--- a/stormpetrel-proto/src/endpoint/table.rs
++++ b/stormpetrel-proto/src/endpoint/table.rs
+@@ -333,7 +333,6 @@ impl<A: Allocator> Table<A> {
+     if let Some(place) = self.places.as_mut().get_mut(idx) {
+       place.clear_entries();
+       place.flags = 0;
+-      place.generation = place.generation.wrapping_add(1);
+       place.next_free = self.free_head;
+       self.free_head = idx as u32;
+       self.live = self.live.saturating_sub(1);

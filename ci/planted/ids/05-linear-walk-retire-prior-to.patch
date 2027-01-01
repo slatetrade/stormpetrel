@@ -1,0 +1,14 @@
+diff --git a/stormpetrel-proto/src/connection/ids.rs b/stormpetrel-proto/src/connection/ids.rs
+index c187f9f..59a2afe 100644
+--- a/stormpetrel-proto/src/connection/ids.rs
++++ b/stormpetrel-proto/src/connection/ids.rs
+@@ -454,6 +454,9 @@ impl Ids {
+ 
+     // Advance `retire_below` and retire or mark `AskedBack` live peer IDs below it.
+     if rpt > self.retire_below {
++      if rpt.saturating_sub(self.retire_below) > 1_024 {
++        panic!("linear walk over retire_prior_to");
++      }
+       let mut unused_to_retire = 0usize;
+       for slot in &self.theirs {
+         if slot.state == PeerState::Unused && slot.number < rpt {

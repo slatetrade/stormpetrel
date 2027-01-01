@@ -1,0 +1,12 @@
+diff --git a/stormpetrel-proto/src/endpoint/attempts.rs b/stormpetrel-proto/src/endpoint/attempts.rs
+index c19333b..ee542a5 100644
+--- a/stormpetrel-proto/src/endpoint/attempts.rs
++++ b/stormpetrel-proto/src/endpoint/attempts.rs
+@@ -607,6 +607,7 @@ impl<A: Allocator> Attempts<A> {
+     }
+     let oldest = self.head;
+     let entry = self.remove_slot(oldest)?;
++    self.total_octets = self.total_octets.saturating_add(entry.octets);
+     self.mark(MARK_ATTEMPTS_EXPIRED_BIT);
+     Some(entry.handle())
+   }

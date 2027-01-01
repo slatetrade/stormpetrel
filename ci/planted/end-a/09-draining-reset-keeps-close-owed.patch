@@ -1,0 +1,17 @@
+diff --git a/stormpetrel-proto/src/connection/end.rs b/stormpetrel-proto/src/connection/end.rs
+--- a/stormpetrel-proto/src/connection/end.rs
++++ b/stormpetrel-proto/src/connection/end.rs
+@@ -302,12 +302,7 @@ impl End {
+         self.clear_flag(FLAG_CLOSE_OWED);
+         self.mark(MARK_END_CLOSING_TO_DRAINING_BIT);
+       }
+-      State::Draining => {
+-        if matches!(reason, Reason::Reset) {
+-          self.clear_flag(FLAG_CLOSE_OWED);
+-        }
+-      }
+-      State::Over => {}
++      State::Draining | State::Over => {}
+     }
+   }
+ 

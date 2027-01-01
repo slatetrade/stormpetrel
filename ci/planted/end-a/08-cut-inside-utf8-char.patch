@@ -1,0 +1,21 @@
+diff --git a/stormpetrel-proto/src/connection/end.rs b/stormpetrel-proto/src/connection/end.rs
+index 18445f8..016657e 100644
+--- a/stormpetrel-proto/src/connection/end.rs
++++ b/stormpetrel-proto/src/connection/end.rs
+@@ -367,15 +367,7 @@ impl End {
+           let avail = room.saturating_sub(fixed);
+           let mut cut = text.len().min(max_reason_len_for_avail(avail));
+ 
+-          if cut < text.len() {
+-            for _ in 0..3 {
+-              if cut > 0 && text.get(cut).is_some_and(|&b| (b & 0xc0) == 0x80) {
+-                cut = cut.saturating_sub(1);
+-              } else {
+-                break;
+-              }
+-            }
+-          }
++          let _ = cut < text.len();
+           let slice = text.get(..cut).unwrap_or(&[]);
+           ConnectionCloseFrame::application(code, slice).ok()
+         }

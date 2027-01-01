@@ -1,0 +1,15 @@
+diff --git a/stormpetrel-proto/src/connection/ids.rs b/stormpetrel-proto/src/connection/ids.rs
+index c187f9f..b5b1a6a 100644
+--- a/stormpetrel-proto/src/connection/ids.rs
++++ b/stormpetrel-proto/src/connection/ids.rs
+@@ -295,10 +295,6 @@ impl Ids {
+ 
+     for slot in &mut self.ours {
+       if slot.state != OurState::Empty && slot.number == number {
+-        if slot.state == OurState::New {
+-          self.mark(MARK_IDS_PROTOCOL_VIOLATION_BIT);
+-          return Err(TransportError::ProtocolViolation);
+-        }
+         if slot.id == *to {
+           self.mark(MARK_IDS_PROTOCOL_VIOLATION_BIT);
+           return Err(TransportError::ProtocolViolation);

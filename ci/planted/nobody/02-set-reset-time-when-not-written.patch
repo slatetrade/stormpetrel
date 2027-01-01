@@ -1,0 +1,20 @@
+diff --git a/stormpetrel-proto/src/endpoint/nobody.rs b/stormpetrel-proto/src/endpoint/nobody.rs
+index 96a83e4..9ea7d04 100644
+--- a/stormpetrel-proto/src/endpoint/nobody.rs
++++ b/stormpetrel-proto/src/endpoint/nobody.rs
+@@ -157,6 +157,7 @@ impl Nobody {
+         }
+         let id = short.dcid();
+         if id.is_empty() || datagram.len() <= MIN_RESET_LEN {
++          self.next_reset = now.saturating_add(RESET_EVERY);
+           self.mark(MARK_RESET_UNWRITABLE_BIT);
+           return 0;
+         }
+@@ -168,6 +169,7 @@ impl Nobody {
+             len
+           }
+           None => {
++            self.next_reset = now.saturating_add(RESET_EVERY);
+             self.mark(MARK_RESET_UNWRITABLE_BIT);
+             0
+           }

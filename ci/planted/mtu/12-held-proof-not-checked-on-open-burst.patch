@@ -1,0 +1,14 @@
+diff --git a/stormpetrel-proto/src/connection/mtu.rs b/stormpetrel-proto/src/connection/mtu.rs
+--- a/stormpetrel-proto/src/connection/mtu.rs
++++ b/stormpetrel-proto/src/connection/mtu.rs
+@@ -634,10 +634,6 @@ impl Mtu {
+       self.open_least = size;
+       self.set_flag(FLAG_HAS_OPEN);
+     }
+-
+-    if !self.is_values_suspicious(self.open_last, self.open_least) {
+-      self.open_least = self.open_least.min(MTU_FLOOR);
+-    }
+   }
+ 
+   fn close_open_burst(&mut self) {

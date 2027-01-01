@@ -1,0 +1,12 @@
+diff --git a/stormpetrel-proto/src/connection/mtu.rs b/stormpetrel-proto/src/connection/mtu.rs
+--- a/stormpetrel-proto/src/connection/mtu.rs
++++ b/stormpetrel-proto/src/connection/mtu.rs
+@@ -636,7 +636,7 @@ impl Mtu {
+     let mut k = 0usize;
+     while k < TRACK_CAP {
+       if let (Some(&bl), Some(&bs)) = (self.burst_last.get(k), self.burst_least.get(k))
+-        && (bs < min_least || (bs == min_least && bl < min_last))
++        && (bl < min_last || (bl == min_last && bs < min_least))
+       {
+         min_least = bs;
+         min_last = bl;

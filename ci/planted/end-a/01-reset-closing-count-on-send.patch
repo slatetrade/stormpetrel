@@ -1,0 +1,12 @@
+diff --git a/stormpetrel-proto/src/connection/end.rs b/stormpetrel-proto/src/connection/end.rs
+index 18445f8..fa00959 100644
+--- a/stormpetrel-proto/src/connection/end.rs
++++ b/stormpetrel-proto/src/connection/end.rs
+@@ -314,6 +314,7 @@ impl End {
+   /// Marks the owed `CONNECTION_CLOSE` frame as sent.
+   pub(crate) fn close_sent(&mut self) {
+     self.clear_flag(FLAG_CLOSE_OWED);
++    self.closing_opened = 0;
+   }
+ 
+   /// Returns `true` if a keep-alive `PING` frame is currently owed.

@@ -1,0 +1,12 @@
+diff --git a/stormpetrel-proto/src/stream/state.rs b/stormpetrel-proto/src/stream/state.rs
+--- a/stormpetrel-proto/src/stream/state.rs
++++ b/stormpetrel-proto/src/stream/state.rs
+@@ -472,7 +472,7 @@ impl<B, A: Allocator> Streams<B, A> {
+     {
+       released = true;
+     }
+-    if self.live_streams() == 0 && self.control.rest() {
++    if self.control.rest() {
+       released = true;
+     }
+     if self.datagrams.rest() {

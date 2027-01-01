@@ -1,0 +1,12 @@
+diff --git a/stormpetrel-proto/src/connection/mtu.rs b/stormpetrel-proto/src/connection/mtu.rs
+--- a/stormpetrel-proto/src/connection/mtu.rs
++++ b/stormpetrel-proto/src/connection/mtu.rs
+@@ -261,7 +261,7 @@ impl Mtu {
+ 
+   fn next_probe_size(&self, high: u16, tried_top: bool, tries: u8, top: u16) -> Option<u16> {
+     let bounded_high = high.min(top);
+-    if self.size >= bounded_high {
++    if bounded_high.saturating_sub(self.size) < MTU_STEP {
+       return None;
+     }
+     if !tried_top {

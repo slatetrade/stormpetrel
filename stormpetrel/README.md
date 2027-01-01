@@ -1,6 +1,6 @@
 # stormpetrel
 
-Today `stormpetrel` contains the Sans-I/O QUIC wire codec alone, re-exported as `stormpetrel::proto` from `stormpetrel-proto`. Nothing in it opens a connection yet: handshake state, streams, congestion control, and async I/O drivers for `tokio`, `smol`, and `io_uring` follow in later releases.
+Today `stormpetrel` re-exports `stormpetrel-proto` as `stormpetrel::proto`: the Sans-I/O QUIC wire codec together with early vocabulary types (`Limits`, `CongestionAlgorithm`, `Time`, `NoMemory`, and `Reserved` when `alloc` or `std` is enabled) and the optional `simulation` feature. Nothing in it opens a connection yet, and no public API takes `Limits`, `Time`, `NoMemory`, or `Reserved` yet: handshake state, streams, full connection recovery, and async I/O drivers for `tokio`, `smol`, and `io_uring` follow in later releases.
 
 ## What is included today
 
@@ -11,13 +11,15 @@ Today `stormpetrel` contains the Sans-I/O QUIC wire codec alone, re-exported as 
 - Frame decoding, validation, classification, and encoding for all RFC 9000 §19 frames and RFC 9221 `DATAGRAM` frames, with `PADDING` run merging and an infallible descending `ACK` range iterator.
 - Transport parameter decoding and encoding for all RFC 9000 §18.2 parameters and RFC 9221 `max_datagram_frame_size` (RFC 9000 §7.4, §18).
 - Transport error codes including `CRYPTO_ERROR` (RFC 9000 §20.1).
+- Early connection vocabulary types (`Limits`, `CongestionAlgorithm`, `Time`, `NoMemory`, and `Reserved` under `alloc`/`std`), exposed ahead of the connection API; nothing public takes them yet.
 
-The crate is `no_std` without `std`, `forbid(unsafe_code)`, and allocation-free.
+The crate is `no_std` without `std` and `forbid(unsafe_code)`; the wire codec is allocation-free.
 
 ## Features
 
 - `std` *(default)*: forwards `stormpetrel-proto/std`.
-- `alloc`: forwards `stormpetrel-proto/alloc`.
+- `alloc`: forwards `stormpetrel-proto/alloc` (enables `Reserved` and `Limits::max_memory`).
+- `simulation`: forwards `stormpetrel-proto/simulation` (exposes `proto::simulation::{Broken, MARKS}` for deterministic testing; exempt from semver and compiles away when disabled).
 
 ## Example
 

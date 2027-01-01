@@ -578,21 +578,22 @@ fn old_large_proofs_give_way_to_new_ones() {
   assert_eq!(m.look(t), Change::Grown);
   assert_eq!(m.size(), 1_325);
 
-  // Four isolated 1,325 losses each followed by a newer 1,325 ACK: new proofs
-  // must displace the four old large proofs rather than being dropped as smaller.
+  // Four isolated 1,325 losses where the newer 1,325 ACK arrives before the
+  // older packet is declared lost (as in packet-threshold loss detection): new
+  // proofs must displace the four old large proofs rather than being dropped.
   for k in 0u64..4 {
     let loss_pn = 100 + k * 10;
     let ack_pn = loss_pn + 1;
     let lt = t_s(100 + k * 2);
     let at = t_s(101 + k * 2);
-    m.lost(loss_pn, lt, 1_325, false, rtt);
     m.acked(ack_pn, 1_325, false);
+    m.lost(loss_pn, lt, 1_325, false, rtt);
     assert_eq!(m.look(at), Change::None, "false fallback at burst {k}");
     assert_eq!(m.size(), 1_325);
   }
 
   // Also verify that if a fifth proof is OLDER than all four stored proofs,
-  // the oldest (the newcomer itself) is dropped so newer proofs stay intact.
+  // the oldest (the newcomer itself) is dropped so newer smaller proofs stay intact.
   let mut m2 = Mtu::new(0, MTU_MOST);
   m2.begin(true);
   m2.asked(t_s(0), 1, 1_452);
@@ -601,14 +602,15 @@ fn old_large_proofs_give_way_to_new_ones() {
   m2.acked(50, 1_304, false);
   m2.acked(51, 1_303, false);
   m2.acked(52, 1_302, false);
-  m2.acked(53, 1_301, false);
-  // An older but larger proof (pn 20, size 1_452) must be dropped as the oldest.
+  m2.acked(60, 1_301, false);
+  // An older but larger proof (pn 20, size 1_452) must be dropped as the oldest,
+  // not displace the newest smaller proof (pn 60, size 1_301).
   m2.acked(20, 1_452, false);
-  // Burst at pn 49 (size 1,301) is still disproved by pn 53 (1,301).
-  m2.lost(40, t_s(10), 1_301, false, rtt);
-  m2.lost(42, t_s(11), 1_301, false, rtt);
-  m2.lost(44, t_s(12), 1_301, false, rtt);
-  m2.lost(49, t_s(13), 1_301, false, rtt);
+  // Bursts at pn 54..=57 (size 1,301) are covered only by pn 60 (1,301).
+  m2.lost(54, t_s(10), 1_301, false, rtt);
+  m2.lost(55, t_s(11), 1_301, false, rtt);
+  m2.lost(56, t_s(12), 1_301, false, rtt);
+  m2.lost(57, t_s(13), 1_301, false, rtt);
   assert_eq!(m2.look(t_s(14)), Change::None);
   check_ok(&m);
   check_ok(&m2);

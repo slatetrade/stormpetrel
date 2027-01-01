@@ -258,6 +258,53 @@ fn sec2_new_path_resets_pto_count_and_backoff() {
 }
 
 #[test]
+fn sec2_new_path_mark_does_not_timestamp_old_path_ack_only_packet() {
+  let mut rec = new_rec(true, Limits::new());
+  // Establish a 20 ms RTT on the old path.
+  let p0 = rec.sent(ms(0), Space::Data, pkt(1200, true));
+  let b0 = encode_ack_buf(&[(p0, p0)], None);
+  rec
+    .handle_ack(
+      ms(20),
+      Space::Data,
+      &decode_ack_buf(&b0),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  assert_eq!(rec.rtt(), Duration::from_millis(20));
+
+  // Receiving side on the old 20 ms path: one MAX_DATA (eliciting) and ACK-only packets in flight.
+  let max_data = rec.sent(ms(25), Space::Data, pkt(60, true));
+  let _ack1 = rec.sent(ms(26), Space::Data, pkt(40, false));
+  let _ack2 = rec.sent(ms(30), Space::Data, pkt(40, false));
+  let newest_old_ack = rec.sent(ms(34), Space::Data, pkt(40, false));
+
+  // Migrate to a new path, then send one ACK-only packet 0.1 ms later.
+  rec.new_path();
+  let t_new_ack = ms(34).saturating_add(Duration::from_micros(100));
+  let _new_path_ack = rec.sent(t_new_ack, Space::Data, pkt(40, false));
+
+  // 1 ms later, an ACK arrives naming the old path's MAX_DATA and newest ACK-only packet:
+  // the single new-path mark must not supply a send time for the older packet number.
+  let t_recv = t_new_ack.saturating_add(Duration::from_millis(1));
+  let old_ack = encode_ack_buf(&[(max_data, newest_old_ack)], None);
+  rec
+    .handle_ack(
+      t_recv,
+      Space::Data,
+      &decode_ack_buf(&old_ack),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  assert_eq!(rec.min_rtt(), None);
+  assert_eq!(rec.rtt(), INITIAL_RTT);
+}
+
+#[test]
 fn sec2_new_path_expires_running_loss_timer_at_once() {
   let mut rec = new_rec(true, Limits::new());
   // Establish a slow 2,000 ms old path (`loss_delay` = 2,250 ms).

@@ -319,7 +319,7 @@ impl QuietMarks {
   }
 
   /// The time at which `number` left, or up to one spacing before it. For a number older than all
-  /// marks the time of the oldest one. `None` if there is none.
+  /// marks, the time of the oldest one once all sixteen are in use; `None` while fewer exist.
   #[inline]
   fn when(&self, number: u64) -> Option<Time> {
     let count = usize::from(self.len);
@@ -335,6 +335,11 @@ impl QuietMarks {
         return Some(at);
       }
       i = i.saturating_add(1);
+    }
+    // Older than every mark. Sixteen of them reach back two round trips, and then the oldest one is
+    // near enough. With fewer, the packet left before the first mark of this path: no sample.
+    if count < self.marks.len() {
+      return None;
     }
     let oldest = usize::from(self.next.wrapping_sub(self.len) & 15);
     self.marks.get(oldest).map(|&(_, at)| at)

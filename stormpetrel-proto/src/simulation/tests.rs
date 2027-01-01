@@ -240,9 +240,18 @@ fn recovery_all_marks_are_reachable_and_named() {
   }
   let _ = (pn2, pn3, pn4);
 
-  // Send a post-recovery packet and ack it -> enters CUBIC congestion avoidance (epoch_start).
-  let pn6 = rec.sent(Time::from_nanos(200 * MS), Space::Data, info);
-  let ack6 = decode_ack(&[(pn6, pn6)], Some(EcnCounts::new(3, 0, 0).unwrap()));
+  // Send a post-recovery flight utilizing the reduced window (7 * 1200 = 8400)
+  // and ack it -> enters CUBIC congestion avoidance (epoch_start).
+  let mut ca_lo = 0u64;
+  let mut ca_hi = 0u64;
+  for k in 0..7u64 {
+    let pn = rec.sent(Time::from_nanos(200 * MS), Space::Data, info);
+    if k == 0 {
+      ca_lo = pn;
+    }
+    ca_hi = pn;
+  }
+  let ack6 = decode_ack(&[(ca_lo, ca_hi)], Some(EcnCounts::new(9, 0, 0).unwrap()));
   let (_, Frame::Ack(a6)) = decode_frame(&ack6).unwrap() else {
     unreachable!();
   };
@@ -260,7 +269,7 @@ fn recovery_all_marks_are_reachable_and_named() {
   // Send another packet and report ECN-CE -> triggers ecn_ce_congestion + cubic_fast_convergence
   // (window < w_max).
   let pn7 = rec.sent(Time::from_nanos(240 * MS), Space::Data, info);
-  let ack7 = decode_ack(&[(pn7, pn7)], Some(EcnCounts::new(3, 0, 1).unwrap()));
+  let ack7 = decode_ack(&[(pn7, pn7)], Some(EcnCounts::new(9, 0, 1).unwrap()));
   let (_, Frame::Ack(a7)) = decode_frame(&ack7).unwrap() else {
     unreachable!();
   };
@@ -276,21 +285,33 @@ fn recovery_all_marks_are_reachable_and_named() {
     .unwrap();
 
   // Drain pacer burst to hit Room::Pace: grow cwnd above 10*1200 in slow start
-  // with 100 ms RTT (so pacer burst cap = 10*1200 < cwnd = 13*1200), then send
-  // 10 datagrams in the same instant so tokens hit 0 while cwnd still has room.
+  // with 100 ms RTT via a full 10-packet flight (so pacer burst cap = 10*1200
+  // < cwnd = 20*1200), then send 10 datagrams in the same instant so tokens hit
+  // 0 while cwnd still has room.
   let mut rec_pace = Recovery::<u32>::with_reserved(true, limits, std::alloc::Global).unwrap();
-  for k in 0..3u64 {
-    let sent_t = Time::from_nanos((k + 1) * 200 * MS);
-    let ack_t = Time::from_nanos((k + 1) * 200 * MS + 100 * MS);
-    let pn = rec_pace.sent(sent_t, Space::Data, info);
-    let wire = decode_ack(&[(pn, pn)], None);
-    let (_, Frame::Ack(a)) = decode_frame(&wire).unwrap() else {
-      unreachable!();
-    };
-    rec_pace
-      .handle_ack(ack_t, Space::Data, &a, Duration::ZERO, true, |_, _| {})
-      .unwrap();
+  let mut pace_lo = 0u64;
+  let mut pace_hi = 0u64;
+  for k in 0..10u64 {
+    let pn = rec_pace.sent(Time::from_nanos(200 * MS), Space::Data, info);
+    if k == 0 {
+      pace_lo = pn;
+    }
+    pace_hi = pn;
   }
+  let wire = decode_ack(&[(pace_lo, pace_hi)], None);
+  let (_, Frame::Ack(a)) = decode_frame(&wire).unwrap() else {
+    unreachable!();
+  };
+  rec_pace
+    .handle_ack(
+      Time::from_nanos(300 * MS),
+      Space::Data,
+      &a,
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
   let burst_t = Time::from_nanos(1_000 * MS);
   let mut throttled = false;
   for _ in 0..20 {

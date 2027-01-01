@@ -355,6 +355,9 @@ pub(crate) struct Recovery<T: Copy + Default, A: Allocator = Global> {
   datagram: u64,
   peer_max_ack_delay: Duration,
   in_flight: u64,
+  round_start: Option<Time>,
+  most_in_flight: u64,
+  prev_most_in_flight: u64,
   has_sent: bool,
   has_rtt_sample: bool,
   first_rtt_sample: Option<Time>,
@@ -404,6 +407,9 @@ impl<T: Copy + Default, A: Allocator + Clone> Recovery<T, A> {
       datagram: INITIAL_DATAGRAM,
       peer_max_ack_delay: DEFAULT_PEER_MAX_ACK_DELAY,
       in_flight: 0,
+      round_start: None,
+      most_in_flight: 0,
+      prev_most_in_flight: 0,
       has_sent: false,
       has_rtt_sample: false,
       first_rtt_sample: None,
@@ -464,6 +470,9 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
 
   fn reset_path_state(&mut self) {
     self.in_flight = 0;
+    self.round_start = None;
+    self.most_in_flight = 0;
+    self.prev_most_in_flight = 0;
     self.has_rtt_sample = false;
     self.first_rtt_sample = None;
     self.latest_rtt = Duration::ZERO;
@@ -672,6 +681,15 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       if in_flight {
         let size = u64::from(info.size);
         self.in_flight = self.in_flight.saturating_add(size);
+        if self
+          .round_start
+          .is_none_or(|start| now.since(start) >= self.smoothed_rtt)
+        {
+          self.round_start = Some(now);
+          self.prev_most_in_flight = self.most_in_flight;
+          self.most_in_flight = 0;
+        }
+        self.most_in_flight = self.most_in_flight.max(self.in_flight);
         let window = self.congestion.window();
         self
           .pace
@@ -1025,7 +1043,18 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
           if pkt.has(FLAG_IN_FLIGHT) && pkt.has(FLAG_CURRENT_PATH) {
             let size = u64::from(pkt.size);
             self.in_flight = self.in_flight.saturating_sub(size);
-            self.congestion.on_ack(size, pkt.at, now, self.smoothed_rtt);
+            let used = self.most_in_flight.max(self.prev_most_in_flight);
+            let window = self.congestion.window();
+            let underused = if window < self.congestion.ssthresh() {
+              window >= used.saturating_mul(2)
+            } else {
+              used.saturating_add(self.datagram) <= window
+            };
+            if underused {
+              self.congestion.on_unused_ack(now);
+            } else {
+              self.congestion.on_ack(size, pkt.at, now, self.smoothed_rtt);
+            }
           }
         }
       }
@@ -1610,6 +1639,9 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     h.write_u64(self.datagram);
     h.write_duration(self.peer_max_ack_delay);
     h.write_u64(self.in_flight);
+    h.write_opt_time(self.round_start);
+    h.write_u64(self.most_in_flight);
+    h.write_u64(self.prev_most_in_flight);
     h.write_bool(self.has_sent);
     h.write_bool(self.has_rtt_sample);
     h.write_opt_time(self.first_rtt_sample);

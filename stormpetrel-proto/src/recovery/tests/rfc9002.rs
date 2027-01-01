@@ -1,7 +1,7 @@
 //! Independent `BTreeMap` + `f64` reference model of RFC 9002 Appendices A
 //! and B compared against `Recovery` (NewReno) over 10,000 random histories.
 //!
-//! Four deliberate divergences from verbatim Appendices A and B are documented
+//! Five deliberate divergences from verbatim Appendices A and B are documented
 //! inline where this implementation makes a different choice:
 //! 1. No ACK delay is subtracted in Initial (`Space::Initial`).
 //! 2. Persistent congestion inspects a single space and only behind an ACK
@@ -10,6 +10,8 @@
 //!    without notifying congestion control.
 //! 4. Before handshake confirmation, the PTO clock accounts for waiting
 //!    Initial/Handshake frames and client anti-deadlock.
+//! 5. Congestion-window growth is gated on recent bytes in flight over the
+//!    current and previous round trip (RFC 9438 §4.6, RFC 9002 §7.8).
 
 use core::time::Duration;
 use std::{collections::BTreeMap, vec::Vec};
@@ -124,6 +126,9 @@ struct Rfc9002Model {
   acked_bytes_bc: u64,
   recovery_start: Option<f64>,
   in_flight: u64,
+  round_start: Option<f64>,
+  most_in_flight: u64,
+  prev_most_in_flight: u64,
   cap_pkts: [usize; 3],
 }
 
@@ -153,6 +158,9 @@ impl Rfc9002Model {
       acked_bytes_bc: 0,
       recovery_start: None,
       in_flight: 0,
+      round_start: None,
+      most_in_flight: 0,
+      prev_most_in_flight: 0,
       cap_pkts: [
         limits.handshake_packet_cap(),
         limits.handshake_packet_cap(),
@@ -190,6 +198,15 @@ impl Rfc9002Model {
     }
     if in_flight {
       self.in_flight += u64::from(info.size);
+      if self
+        .round_start
+        .is_none_or(|start| (now_ns - start) >= self.smoothed_rtt)
+      {
+        self.round_start = Some(now_ns);
+        self.prev_most_in_flight = self.most_in_flight;
+        self.most_in_flight = 0;
+      }
+      self.most_in_flight = self.most_in_flight.max(self.in_flight);
     }
     num
   }
@@ -393,7 +410,13 @@ impl Rfc9002Model {
     for p in newly_acked {
       if p.in_flight {
         self.in_flight -= p.size;
-        if !self.recovery_start.is_some_and(|s| p.sent_ns <= s) {
+        let used = self.most_in_flight.max(self.prev_most_in_flight);
+        let underused = if self.cwnd_bc < self.ssthresh_bc {
+          self.cwnd_bc >= used.saturating_mul(2)
+        } else {
+          used.saturating_add(INITIAL_DATAGRAM) <= self.cwnd_bc
+        };
+        if !underused && !self.recovery_start.is_some_and(|s| p.sent_ns <= s) {
           if self.cwnd < self.ssthresh {
             self.cwnd += p.size as f64;
           } else {

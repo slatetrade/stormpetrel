@@ -357,9 +357,17 @@ fn sec2_new_path_expires_running_loss_timer_at_once() {
   assert!(rec.item(Space::Data, 20));
   let _p3 = rec.sent(ms(72), Space::Data, pkt(1200, true));
   rec.new_path();
-  let p4 = rec.sent(ms(73), Space::Data, pkt(1200, true));
+  let mut first_new = 0u64;
+  let mut last_new = 0u64;
+  for k in 0..6u64 {
+    let pn = rec.sent(ms(73 + k), Space::Data, pkt(1200, true));
+    if k == 0 {
+      first_new = pn;
+    }
+    last_new = pn;
+  }
   let w_before = rec.window();
-  let b4 = encode_ack_buf(&[(p4, p4)], None);
+  let b4 = encode_ack_buf(&[(first_new, last_new)], None);
   log.clear();
   rec
     .handle_ack(
@@ -372,7 +380,7 @@ fn sec2_new_path_expires_running_loss_timer_at_once() {
     )
     .unwrap();
   assert_eq!(log, [(20, Fate::Lost)]);
-  assert_eq!(rec.window(), w_before + 1200);
+  assert!(rec.window() > w_before);
 }
 
 #[test]
@@ -460,7 +468,8 @@ fn sec2_new_path_ecn_tracks_counted_while_disabled_and_ect1_delta() {
   )
   .unwrap();
   assert!(r2.ecn_capable());
-  assert_eq!(r2.window(), w_new + 1200);
+  assert_eq!(r2.window(), w_new);
+  assert_eq!(r2.ssthresh(), u64::MAX);
 
   // 3. Old-path marked packets whose marks were bleached do not fail ECN on
   //    the new path when acknowledged alongside a marked new-path packet.
@@ -1373,34 +1382,49 @@ fn sec3_point5_congestion_event_precedes_persistent_congestion() {
     true,
     Limits::new().with_congestion(CongestionAlgorithm::NewReno),
   );
-  // Grow window well above initial via slow start so ssthresh != 2 * d.
-  for i in 0..20u64 {
-    let _ = rec.sent(ms(i * 10), Space::Data, pkt(1200, true));
-    let b = encode_ack_buf(&[(i, i)], None);
-    rec
-      .handle_ack(
-        ms(i * 10 + 10),
-        Space::Data,
-        &decode_ack_buf(&b),
-        Duration::ZERO,
-        true,
-        |_, _| {},
-      )
-      .unwrap();
+  // Grow window well above initial via full slow-start flights so ssthresh != 2 * d.
+  for i in 0..10u64 {
+    let _ = rec.sent(ms(0), Space::Data, pkt(1200, true));
+    let _ = i;
   }
+  let b_f1 = encode_ack_buf(&[(0, 9)], None);
+  rec
+    .handle_ack(
+      ms(10),
+      Space::Data,
+      &decode_ack_buf(&b_f1),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  for _ in 10..22u64 {
+    let _ = rec.sent(ms(20), Space::Data, pkt(1200, true));
+  }
+  let b_f2 = encode_ack_buf(&[(10, 21)], None);
+  rec
+    .handle_ack(
+      ms(30),
+      Space::Data,
+      &decode_ack_buf(&b_f2),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
   let w_before = rec.window();
   assert!(w_before > 20 * INITIAL_DATAGRAM);
 
   // RTT is 10ms, var ~ 5ms, max_ack_delay = 25ms -> pc_duration = 3*(10+20+25)=165ms.
-  // Send pn 20 at t=500ms, pn 21 at t=800ms (300ms apart > pc_duration), both lost
-  // when pn 24 is acked at t=900ms.
-  let _ = rec.sent(ms(500), Space::Data, pkt(1200, true)); // pn 20
-  let _ = rec.sent(ms(800), Space::Data, pkt(1200, true)); // pn 21
-  let _ = rec.sent(ms(810), Space::Data, pkt(1200, true)); // pn 22
-  let _ = rec.sent(ms(820), Space::Data, pkt(1200, true)); // pn 23
-  let _ = rec.sent(ms(890), Space::Data, pkt(1200, true)); // pn 24
+  // Send pn 22 at t=500ms, pn 23 at t=800ms (300ms apart > pc_duration), both lost
+  // when pn 26 is acked at t=900ms.
+  let _ = rec.sent(ms(500), Space::Data, pkt(1200, true)); // pn 22
+  let _ = rec.sent(ms(800), Space::Data, pkt(1200, true)); // pn 23
+  let _ = rec.sent(ms(810), Space::Data, pkt(1200, true)); // pn 24
+  let _ = rec.sent(ms(820), Space::Data, pkt(1200, true)); // pn 25
+  let _ = rec.sent(ms(890), Space::Data, pkt(1200, true)); // pn 26
 
-  let b = encode_ack_buf(&[(24, 24)], None);
+  let b = encode_ack_buf(&[(26, 26)], None);
   rec
     .handle_ack(
       ms(900),
@@ -1485,11 +1509,21 @@ fn sec3_point5_persistent_congestion_resets_min_rtt_on_slower_path() {
   assert_eq!(rec.min_rtt(), Some(Duration::from_millis(200)));
   assert_eq!(rec.rtt(), Duration::from_nanos(62_187_500));
 
-  // Converge on the 200 ms path (still with 25 ms ACK delay).
+  // Converge on the 200 ms path (still with 25 ms ACK delay), using flights
+  // that utilize the congestion window so it grows back above 8 datagrams.
   let mut t = 2_100u64;
   for _ in 0..40 {
-    let pn = rec.sent(ms(t), Space::Data, pkt(1200, true));
-    let b = encode_ack_buf(&[(pn, pn)], None);
+    let count = (rec.window() / INITIAL_DATAGRAM).clamp(1, 10);
+    let mut lo = 0u64;
+    let mut hi = 0u64;
+    for k in 0..count {
+      let pn = rec.sent(ms(t), Space::Data, pkt(1200, true));
+      if k == 0 {
+        lo = pn;
+      }
+      hi = pn;
+    }
+    let b = encode_ack_buf(&[(lo, hi)], None);
     rec
       .handle_ack(
         ms(t + 200),
@@ -1698,6 +1732,173 @@ fn sec3_point6_idle_and_full_suppress_window_growth() {
     )
     .unwrap();
   assert_eq!(rec.window(), w0);
+}
+
+#[test]
+fn sec3_point6_unused_window_stays_bounded_on_small_bursts() {
+  // 20 datagrams every 100 ms RTT, calling `idle()` whenever nothing waits,
+  // over 500 round trips (reduced under Miri): window stays <= 2 * max in flight
+  // instead of growing unboundedly behind pacer `Room::Pace` replies.
+  let rounds: u64 = if cfg!(miri) { 40 } else { 500 };
+  let rtt_ms: u64 = 100;
+  let burst: u64 = 20;
+
+  for alg in [CongestionAlgorithm::Cubic, CongestionAlgorithm::NewReno] {
+    let mut rec = new_rec(true, Limits::new().with_congestion(alg));
+    let mut max_in_flight = 0u64;
+    let mut pending_acks: std::collections::VecDeque<(u64, u64)> =
+      std::collections::VecDeque::new();
+    let mut now_ns: u64 = 0;
+
+    for round in 0..rounds {
+      let round_start = round * rtt_ms * 1_000_000;
+      let mut unsent = burst;
+      let mut cur_ns = round_start;
+
+      while unsent > 0 {
+        now_ns = now_ns.max(cur_ns);
+        // Deliver any ACKs due at or before now_ns.
+        let mut acked = Vec::new();
+        while pending_acks.front().is_some_and(|&(due, _)| due <= now_ns) {
+          acked.push(pending_acks.pop_front().unwrap().1);
+        }
+        if !acked.is_empty() {
+          let ranges = super::ranges_from_numbers(&acked);
+          let buf = encode_ack_buf(&ranges, None);
+          rec
+            .handle_ack(
+              Time::from_nanos(now_ns),
+              Space::Data,
+              &decode_ack_buf(&buf),
+              Duration::ZERO,
+              true,
+              |_, _| {},
+            )
+            .unwrap();
+        }
+
+        match rec.room(Time::from_nanos(now_ns), Space::Data, true) {
+          Room::Octets(_) => {
+            let pn = rec.sent(Time::from_nanos(now_ns), Space::Data, pkt(1200, true));
+            max_in_flight = max_in_flight.max(rec.in_flight());
+            pending_acks.push_back((now_ns + rtt_ms * 1_000_000, pn));
+            unsent -= 1;
+          }
+          Room::Pace(until) => {
+            cur_ns = until.as_nanos().max(now_ns + 1);
+          }
+          Room::Window | Room::Full => {
+            if let Some(&(due, _)) = pending_acks.front() {
+              cur_ns = due.max(now_ns + 1);
+            } else {
+              break;
+            }
+          }
+        }
+      }
+      rec.idle();
+    }
+
+    // Drain remaining ACKs.
+    while let Some((due, pn)) = pending_acks.pop_front() {
+      now_ns = now_ns.max(due);
+      let buf = encode_ack_buf(&[(pn, pn)], None);
+      rec
+        .handle_ack(
+          Time::from_nanos(now_ns),
+          Space::Data,
+          &decode_ack_buf(&buf),
+          Duration::ZERO,
+          true,
+          |_, _| {},
+        )
+        .unwrap();
+    }
+
+    assert!(max_in_flight > 0);
+    assert!(
+      rec.window() <= max_in_flight * 2,
+      "{alg:?}: window {} exceeded 2 * max_in_flight ({})",
+      rec.window(),
+      max_in_flight * 2
+    );
+  }
+
+  // Above ssthresh (congestion avoidance): window grows only when `m + d > window`.
+  for alg in [CongestionAlgorithm::Cubic, CongestionAlgorithm::NewReno] {
+    let mut rec = new_rec(true, Limits::new().with_congestion(alg));
+    // Establish 20 ms RTT and exit slow start via a single loss.
+    for k in 0..4u64 {
+      let _ = rec.sent(ms(k), Space::Data, pkt(1200, true));
+    }
+    let b = encode_ack_buf(&[(3, 3)], None);
+    rec
+      .handle_ack(
+        ms(20),
+        Space::Data,
+        &decode_ack_buf(&b),
+        Duration::ZERO,
+        true,
+        |_, _| {},
+      )
+      .unwrap();
+    let w_ca = rec.window();
+    assert!(w_ca >= rec.ssthresh() && w_ca >= 5 * INITIAL_DATAGRAM);
+
+    // Two RTTs later, send only 2 packets per RTT (`m = 2400`, `m + d = 3600 <= w_ca`).
+    let mut t = 100u64;
+    for _ in 0..10 {
+      let p0 = rec.sent(ms(t), Space::Data, pkt(1200, true));
+      let p1 = rec.sent(ms(t + 1), Space::Data, pkt(1200, true));
+      let ack = encode_ack_buf(&[(p0, p1)], None);
+      rec
+        .handle_ack(
+          ms(t + 20),
+          Space::Data,
+          &decode_ack_buf(&ack),
+          Duration::ZERO,
+          true,
+          |_, _| {},
+        )
+        .unwrap();
+      t += 40;
+    }
+    assert_eq!(
+      rec.window(),
+      w_ca,
+      "{alg:?} must not grow in CA when m + d <= window"
+    );
+
+    // Filling the window (`m == w_ca`, `m + d > w_ca`) lets CA grow again.
+    let need = (w_ca / INITIAL_DATAGRAM).max(1);
+    for _ in 0..3 {
+      let mut lo = 0u64;
+      let mut hi = 0u64;
+      for k in 0..need {
+        let pn = rec.sent(ms(t), Space::Data, pkt(1200, true));
+        if k == 0 {
+          lo = pn;
+        }
+        hi = pn;
+      }
+      let ack = encode_ack_buf(&[(lo, hi)], None);
+      rec
+        .handle_ack(
+          ms(t + 20),
+          Space::Data,
+          &decode_ack_buf(&ack),
+          Duration::ZERO,
+          true,
+          |_, _| {},
+        )
+        .unwrap();
+      t += 40;
+    }
+    assert!(
+      rec.window() > w_ca,
+      "{alg:?} must grow in CA once window is utilized"
+    );
+  }
 }
 
 #[test]
@@ -1957,12 +2158,22 @@ fn sec7_pace_below_2ms_rtt_bounds_burst_with_1ms_wake() {
     .with_max_packets_in_flight(512)
     .with_max_items(1024);
   let mut rec = new_rec(true, limits);
-  // Establish 500 us RTT (< 2 ms) and grow window past 256 datagrams so the
-  // pacer's 256-datagram burst cap triggers before the congestion window.
-  for i in 0..270u64 {
-    let t = Time::from_nanos(i * 1_000_000);
-    let _ = rec.sent(t, Space::Data, pkt(1200, true));
-    let b = encode_ack_buf(&[(i, i)], None);
+  // Establish 500 us RTT (< 2 ms) and grow window past 256 datagrams via full
+  // slow-start flights so the pacer's 256-datagram burst cap triggers before
+  // the congestion window.
+  for round in 0..8u64 {
+    let t = Time::from_nanos(round * 1_000_000);
+    let count = (rec.window() / INITIAL_DATAGRAM).min(270);
+    let mut lo = 0u64;
+    let mut hi = 0u64;
+    for k in 0..count {
+      let pn = rec.sent(t, Space::Data, pkt(1200, true));
+      if k == 0 {
+        lo = pn;
+      }
+      hi = pn;
+    }
+    let b = encode_ack_buf(&[(lo, hi)], None);
     rec
       .handle_ack(
         t.saturating_add(Duration::from_micros(500)),
@@ -1973,6 +2184,9 @@ fn sec7_pace_below_2ms_rtt_bounds_burst_with_1ms_wake() {
         |_, _| {},
       )
       .unwrap();
+    if rec.window() > 260 * INITIAL_DATAGRAM {
+      break;
+    }
   }
   assert!(rec.rtt() < Duration::from_millis(2));
   assert!(rec.window() > 260 * INITIAL_DATAGRAM);

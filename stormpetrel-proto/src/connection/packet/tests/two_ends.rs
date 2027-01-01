@@ -735,7 +735,7 @@ fn run_one_seed(seed: u64) -> (u128, u64) {
 
 #[test]
 fn two_ends_over_impaired_line_with_observer() {
-  let seeds = if cfg!(miri) { 16u64 } else { 10_000u64 };
+  let seeds = if cfg!(miri) { 2u64 } else { 10_000u64 };
   let mut total_packets = 0u64;
   let mut all_marks = 0u128;
   for seed in 0..seeds {

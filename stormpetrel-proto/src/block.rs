@@ -15,8 +15,11 @@ use crate::error::NoMemory;
 /// A buffer that is empty between two frames keeps no more items than this.
 pub(crate) const MOST_IDLE: usize = 4_096;
 
-/// How much memory a connection can need: what `Connection::with_reserved` takes,
-/// and what one that grows never passes between two calls.
+/// Upper bound on heap memory for a connection's rings: how many octets and
+/// allocation pieces it can hold at most.
+///
+/// Returned by [`Limits::max_memory`](crate::Limits::max_memory); nothing
+/// public accepts a `Reserved` budget yet in 0.0.1.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 pub struct Reserved {
   octets: usize,

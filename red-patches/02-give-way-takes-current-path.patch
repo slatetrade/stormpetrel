@@ -1,15 +1,14 @@
 diff --git a/stormpetrel-proto/src/recovery/mod.rs b/stormpetrel-proto/src/recovery/mod.rs
-index b69b500..6046fc5 100644
 --- a/stormpetrel-proto/src/recovery/mod.rs
 +++ b/stormpetrel-proto/src/recovery/mod.rs
-@@ -916,9 +916,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
+@@ -917,9 +917,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
        let Some(&front) = sp.packets.get(0) else {
          return false;
        };
--      if front.has(FLAG_CURRENT_PATH) {
+-      if front.number >= sp.path_from {
 -        return false;
 -      }
-+      let _ = front.has(FLAG_CURRENT_PATH);
++      let _ = front.number >= sp.path_from;
        if !front.has(FLAG_SETTLED) {
          sp.settle_packet_items(front, Fate::Lost, &mut settle);
          if front.has(FLAG_PATH_PROBE) {

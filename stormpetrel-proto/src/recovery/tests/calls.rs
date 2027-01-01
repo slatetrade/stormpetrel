@@ -744,6 +744,70 @@ fn pacer_cap_exact_values_and_token_clamping_and_backwards_time() {
   );
   assert_eq!(Pacer::cap(14_500, Some(Duration::ZERO), 1_450), 256 * 1_450);
 
+  // Exhaustive equivalence check against the direct `u128` formula across edge
+  // values (zero, saturation, 584-year fallback, and every regime boundary).
+  let ref_cap = |window: u64, srtt: Duration, datagram: u64| -> u64 {
+    let ten_d = datagram.saturating_mul(10);
+    let max_cap = datagram.saturating_mul(256);
+    let srtt_ns = srtt.as_nanos();
+    if srtt_ns == 0 {
+      return max_cap;
+    }
+    let w = u128::from(window);
+    let t_short = u64::try_from(w.saturating_mul(2_000_000) / srtt_ns).unwrap_or(max_cap);
+    let t_long = u64::try_from(w.saturating_mul(10_000_000) / srtt_ns).unwrap_or(max_cap);
+    t_short.max(ten_d.min(t_long)).clamp(datagram, max_cap)
+  };
+  let windows = [
+    0u64,
+    1,
+    1_200,
+    12_000,
+    14_500,
+    60_000,
+    120_000,
+    300_000,
+    1_250_000,
+    10_000_000,
+    u64::MAX / 10_000_000,
+    u64::MAX / 2_000_000,
+    u64::MAX,
+  ];
+  let rtts = [
+    Duration::ZERO,
+    Duration::from_nanos(1),
+    Duration::from_micros(500),
+    Duration::from_millis(2),
+    Duration::from_millis(10),
+    Duration::from_millis(50),
+    Duration::from_millis(100),
+    Duration::from_secs(10),
+    Duration::from_nanos(u64::MAX),
+    Duration::from_secs(u64::MAX / 2),
+    Duration::MAX,
+  ];
+  let datagrams = [
+    0u64,
+    1,
+    1_200,
+    1_450,
+    9_000,
+    u64::MAX / 256,
+    u64::MAX / 10,
+    u64::MAX,
+  ];
+  for &w in &windows {
+    for &r in &rtts {
+      for &d in &datagrams {
+        assert_eq!(
+          Pacer::cap(w, Some(r), d),
+          ref_cap(w, r, d),
+          "mismatch for w={w}, r={r:?}, d={d}"
+        );
+      }
+    }
+  }
+
   // Stored tokens clamp down when window or MTU shrinks.
   let mut pacer = Pacer::new(1_450);
   let t0 = Time::from_nanos(100 * MS);
@@ -1501,4 +1565,169 @@ fn ack_in_discarded_space_changes_nothing() {
     )
     .unwrap();
   assert_eq!(rec.pto_count(), pto_before);
+}
+
+#[test]
+fn set_datagram_recomputes_initial_window_after_new_path_not_restore_path_or_traffic() {
+  let mut rec = new_rec(true, Limits::new());
+  rec.set_datagram(1_452);
+  assert_eq!(rec.window(), 14_520);
+
+  // Establish traffic and grow the congestion window on path A.
+  let mut t = 10u64;
+  for _ in 0..4 {
+    let mut lo = 0;
+    let mut hi = 0;
+    for k in 0..8 {
+      let pn = rec.sent(Time::from_nanos(t * MS), Space::Data, pkt(1_452, true));
+      if k == 0 {
+        lo = pn;
+      }
+      hi = pn;
+      t += 1;
+    }
+    t += 20;
+    let ack = encode_ack_buf(&[(lo, hi)], None);
+    rec
+      .handle_ack(
+        Time::from_nanos(t * MS),
+        Space::Data,
+        &decode_ack_buf(&ack),
+        Duration::ZERO,
+        true,
+        |_, _| {},
+      )
+      .unwrap();
+    t += 5;
+  }
+  let earned_window = rec.window();
+  assert!(
+    earned_window > 14_520,
+    "expected grown window > 14_520, got {earned_window}"
+  );
+
+  // Move to path B (still carrying 1_452) and immediately drop datagram to 1_200
+  // before any packet is sent on path B: initial window recomputes to 12_000.
+  let saved_a = rec.new_path();
+  assert_eq!(rec.window(), 14_520);
+  rec.set_datagram(1_200);
+  assert_eq!(
+    rec.window(),
+    12_000,
+    "set_datagram after new_path before traffic must recompute initial window"
+  );
+
+  // Once a packet leaves on path B, set_datagram keeps the window (only floor).
+  let _ = rec.sent(Time::from_nanos(t * MS), Space::Data, pkt(1_200, true));
+  t += 1;
+  rec.set_datagram(1_452);
+  assert_eq!(
+    rec.window(),
+    12_000,
+    "set_datagram after first packet on new path must not reset window"
+  );
+
+  // Restoring path A carries its earned window: set_datagram before any packet
+  // on the restored path must keep the earned window, not reset to 12_000.
+  rec.restore_path(Time::from_nanos(t * MS), saved_a);
+  assert_eq!(rec.window(), earned_window);
+  rec.set_datagram(1_200);
+  assert_eq!(
+    rec.window(),
+    earned_window,
+    "set_datagram behind restore_path must preserve the earned window"
+  );
+  #[cfg(feature = "simulation")]
+  rec.check().unwrap();
+}
+
+#[test]
+fn path_probe_after_new_path_stays_isolated_from_rtt_and_congestion() {
+  let limits = Limits::new()
+    .with_max_packets_in_flight(64)
+    .with_max_items(128);
+  let mut rec = new_rec(true, limits);
+
+  // Fill the ring on path A before moving so path_from advances over a full ring.
+  for k in 0..64u64 {
+    let _ = rec.sent(
+      Time::from_nanos((k + 1) * MS),
+      Space::Data,
+      pkt(1_200, true),
+    );
+  }
+  let _ = rec.new_path();
+  assert_eq!(rec.in_flight(), 0);
+  assert_eq!(rec.min_rtt(), None);
+  assert!(rec.give_way(Space::Data, |_, _| {}));
+
+  // Send a path probe on the new path and acknowledge it as largest_acked:
+  // it must NOT establish an RTT sample.
+  let mut probe_info = pkt(1_400, true);
+  probe_info.path_probe = true;
+  let probe_ack_pn = rec.sent(Time::from_nanos(100 * MS), Space::Data, probe_info);
+  assert_eq!(rec.in_flight(), 1_400);
+  let ack_probe = encode_ack_buf(&[(probe_ack_pn, probe_ack_pn)], None);
+  rec
+    .handle_ack(
+      Time::from_nanos(125 * MS),
+      Space::Data,
+      &decode_ack_buf(&ack_probe),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  assert_eq!(rec.in_flight(), 0);
+  assert_eq!(
+    rec.min_rtt(),
+    None,
+    "acknowledging a path probe after new_path must not produce an RTT sample"
+  );
+  assert_eq!(rec.rtt(), INITIAL_RTT);
+
+  // Send another path probe on the new path and lose it behind three ordinary
+  // packets: losing the probe must decrement in_flight without cutting cwnd.
+  let win_before = rec.window();
+  let probe_lost_pn = rec.sent(Time::from_nanos(200 * MS), Space::Data, probe_info);
+  let _ = rec.sent(Time::from_nanos(201 * MS), Space::Data, pkt(1_200, true));
+  let _ = rec.sent(Time::from_nanos(202 * MS), Space::Data, pkt(1_200, true));
+  let hi_pn = rec.sent(Time::from_nanos(203 * MS), Space::Data, pkt(1_200, true));
+  let ack_hi = encode_ack_buf(&[(hi_pn, hi_pn)], None);
+  let mut settled_probes = Vec::new();
+  rec
+    .handle_ack(
+      Time::from_nanos(240 * MS),
+      Space::Data,
+      &decode_ack_buf(&ack_hi),
+      Duration::ZERO,
+      true,
+      EventRecorder(&mut settled_probes),
+    )
+    .unwrap();
+  assert!(
+    settled_probes.iter().any(|e| {
+      matches!(
+        e,
+        Event::Packet(Settled {
+          number,
+          path_probe: true,
+          fate: Fate::Lost,
+          ..
+        }) if *number == probe_lost_pn
+      )
+    }),
+    "lost path probe must be reported as Settled"
+  );
+  assert!(
+    rec.window() >= win_before,
+    "losing a path probe after new_path must not cut cwnd"
+  );
+  assert_eq!(
+    rec.ssthresh(),
+    u64::MAX,
+    "losing a path probe after new_path must not enter congestion recovery"
+  );
+  #[cfg(feature = "simulation")]
+  rec.check().unwrap();
 }

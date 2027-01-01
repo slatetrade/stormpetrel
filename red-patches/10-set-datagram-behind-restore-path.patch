@@ -1,0 +1,12 @@
+diff --git a/stormpetrel-proto/src/recovery/mod.rs b/stormpetrel-proto/src/recovery/mod.rs
+--- a/stormpetrel-proto/src/recovery/mod.rs
++++ b/stormpetrel-proto/src/recovery/mod.rs
+@@ -1880,7 +1880,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
+     self.prev_paced = false;
+     self.dry = false;
+     self.prev_dry = false;
+-    self.has_sent = true;
++    self.has_sent = false;
+     self.pto_count = 0;
+     let data_next = self.space(Space::Data).next;
+     self.quiet_marks.clear_from(data_next);

@@ -29,9 +29,10 @@ pub(crate) const THEIR_IDS: usize = 5;
 /// (twice `THEIR_IDS`, RFC 9000 §5.1.2).
 pub(crate) const RETIRED_MOST: usize = 10;
 
-/// Total inline slots for peer connection IDs: up to `THEIR_IDS` active plus up
-/// to three `AskedBack` IDs still pinned to active/backup/probed paths.
-const THEIR_SLOTS: usize = 8;
+/// Total inline slots for peer connection IDs: `THEIR_IDS` active plus one for
+/// each of the three places of `Paths` (`InUse`, `Last`, `Probed`) that may
+/// hold `AskedBack` numbers while a frame arrives.
+const THEIR_SLOTS: usize = THEIR_IDS + 3;
 
 /// Maximum distance above the lowest unseen peer sequence number that can be
 /// tracked in the 64-bit seen bitmap.
@@ -109,19 +110,6 @@ enum RetireState {
   Sent = 2,
 }
 
-/// Test-only fault injection switches verifying that every named mistake turns
-/// its regression test red. Compiles away completely outside `#[cfg(test)]`.
-#[cfg(test)]
-#[derive(Copy, Clone, Eq, PartialEq)]
-pub(crate) enum Planted {
-  LimitBeforeRetire,
-  ResendRetiredOnLoss,
-  AcceptRetireNeverSent,
-  AllowDuplicateToken,
-  LinearWalkRetirePriorTo,
-  FreeInUseInFromPeer,
-}
-
 /// Both endpoints' connection identifiers, retirement queues, and sequence tracking.
 pub(crate) struct Ids {
   ours: [OurSlot; OUR_IDS],
@@ -139,8 +127,6 @@ pub(crate) struct Ids {
   peer_empty: bool,
   #[cfg(feature = "simulation")]
   marks_bits: u8,
-  #[cfg(test)]
-  planted: Option<Planted>,
 }
 
 const _: () = assert!(size_of::<Ids>() <= 768);
@@ -154,6 +140,7 @@ impl Ids {
   /// The peer's sequence number `0` starts in use without a stateless reset token
   /// until [`set_first_token`](Self::set_first_token) supplies one.
   pub(crate) const fn new(ours: ConnectionId, theirs: ConnectionId) -> Self {
+    debug_assert!(!ours.is_empty());
     let our_slots = [
       OurSlot {
         number: 0,
@@ -198,19 +185,7 @@ impl Ids {
       peer_empty: theirs.is_empty(),
       #[cfg(feature = "simulation")]
       marks_bits: 0,
-      #[cfg(test)]
-      planted: None,
     }
-  }
-
-  #[cfg(test)]
-  pub(crate) fn set_planted(&mut self, planted: Option<Planted>) {
-    self.planted = planted;
-  }
-
-  #[cfg(test)]
-  fn has_planted(&self, kind: Planted) -> bool {
-    self.planted == Some(kind)
   }
 
   #[cfg(feature = "simulation")]
@@ -228,6 +203,7 @@ impl Ids {
 
   /// Records the peer's `active_connection_id_limit` transport parameter.
   pub(crate) fn peer_allows(&mut self, limit: u64) {
+    debug_assert!(self.our_limit == 0);
     let cap = limit.min(OUR_IDS as u64) as u8;
     self.our_limit = cap;
   }
@@ -248,12 +224,14 @@ impl Ids {
   /// is currently wanted.
   ///
   /// Returns `false` without changing state if none is wanted, `id` is empty,
-  /// `id` duplicates an active local ID, or the sequence space is exhausted.
+  /// `id` or `token` duplicates a live local ID (RFC 9000 §10.3.1), or the
+  /// sequence space is exhausted.
   pub(crate) fn bring(&mut self, id: ConnectionId, token: ResetToken) -> bool {
     if self.wanted() == 0
       || id.is_empty()
       || self.next_our_number > varint::MAX
       || self.number_of_ours(&id).is_some()
+      || self.has_our_token(token)
     {
       return false;
     }
@@ -267,6 +245,15 @@ impl Ids {
           token,
           state: OurState::New,
         };
+        return true;
+      }
+    }
+    false
+  }
+
+  fn has_our_token(&self, token: ResetToken) -> bool {
+    for slot in &self.ours {
+      if slot.state != OurState::Empty && slot.number != 0 && slot.token == token {
         return true;
       }
     }
@@ -306,19 +293,9 @@ impl Ids {
       return Err(TransportError::ProtocolViolation);
     }
 
-    #[cfg(test)]
-    let accept_unsent = self.has_planted(Planted::AcceptRetireNeverSent);
-    #[cfg(not(test))]
-    let accept_unsent = false;
-
-    #[cfg(test)]
-    let resend_after_retire = self.has_planted(Planted::ResendRetiredOnLoss);
-    #[cfg(not(test))]
-    let resend_after_retire = false;
-
     for slot in &mut self.ours {
       if slot.state != OurState::Empty && slot.number == number {
-        if slot.state == OurState::New && !accept_unsent {
+        if slot.state == OurState::New {
           self.mark(MARK_IDS_PROTOCOL_VIOLATION_BIT);
           return Err(TransportError::ProtocolViolation);
         }
@@ -327,9 +304,7 @@ impl Ids {
           return Err(TransportError::ProtocolViolation);
         }
         let retired_id = slot.id;
-        if !resend_after_retire {
-          *slot = OurSlot::EMPTY;
-        }
+        *slot = OurSlot::EMPTY;
         self.push_retired_our(retired_id);
         return Ok(());
       }
@@ -379,9 +354,32 @@ impl Ids {
 
   // ── Peer's connection IDs ──────────────────────────────────────────────────
 
+  #[cfg(debug_assertions)]
+  fn only_first_peer_in_use(&self) -> bool {
+    if self.seen_base != 1
+      || self.seen_bits != 0
+      || self.retire_below != 0
+      || self.retire_count() != 0
+    {
+      return false;
+    }
+    let mut saw_zero = false;
+    for slot in &self.theirs {
+      match slot.state {
+        PeerState::Empty => {}
+        PeerState::InUse if slot.number == 0 && !saw_zero => {
+          saw_zero = true;
+        }
+        _ => return false,
+      }
+    }
+    saw_zero
+  }
+
   /// Updates the peer's sequence number `0` connection ID (from a Retry or the
   /// first Initial packet that opened).
   pub(crate) fn set_first(&mut self, id: ConnectionId) {
+    debug_assert!(self.only_first_peer_in_use());
     self.peer_empty = id.is_empty();
     for slot in &mut self.theirs {
       if slot.state != PeerState::Empty && slot.number == 0 {
@@ -398,6 +396,7 @@ impl Ids {
   /// Records the stateless reset token carried in the server's transport
   /// parameters for the peer's sequence number `0` connection ID.
   pub(crate) fn set_first_token(&mut self, token: ResetToken) {
+    debug_assert!(self.only_first_peer_in_use());
     if self.peer_empty {
       return;
     }
@@ -437,11 +436,6 @@ impl Ids {
     let cid = frame.cid();
     let tok = ResetToken::new(*frame.stateless_reset_token());
 
-    #[cfg(test)]
-    let allow_dup_token = self.has_planted(Planted::AllowDuplicateToken);
-    #[cfg(not(test))]
-    let allow_dup_token = false;
-
     // Reject any conflicting CID or reset token against currently live peer IDs.
     for slot in &self.theirs {
       if slot.state == PeerState::Empty {
@@ -452,31 +446,14 @@ impl Ids {
           self.mark(MARK_IDS_PROTOCOL_VIOLATION_BIT);
           return Err(TransportError::ProtocolViolation);
         }
-      } else if slot.id == cid || (!allow_dup_token && slot.has_token && slot.token == tok) {
+      } else if slot.id == cid || (slot.has_token && slot.token == tok) {
         self.mark(MARK_IDS_PROTOCOL_VIOLATION_BIT);
         return Err(TransportError::ProtocolViolation);
       }
     }
 
-    #[cfg(test)]
-    if self.has_planted(Planted::LimitBeforeRetire)
-      && !self.is_seen(seq)
-      && seq >= rpt
-      && self.non_asked_back_count() >= THEIR_IDS
-    {
-      self.mark(MARK_IDS_PEER_LIMIT_EXCEEDED_BIT);
-      return Err(TransportError::ConnectionIdLimitError);
-    }
-
     // Advance `retire_below` and retire or mark `AskedBack` live peer IDs below it.
     if rpt > self.retire_below {
-      #[cfg(test)]
-      if self.has_planted(Planted::LinearWalkRetirePriorTo)
-        && rpt.saturating_sub(self.retire_below) > 1_024
-      {
-        panic!("linear walk over retire_prior_to");
-      }
-
       let mut unused_to_retire = 0usize;
       for slot in &self.theirs {
         if slot.state == PeerState::Unused && slot.number < rpt {
@@ -489,11 +466,6 @@ impl Ids {
       }
 
       self.retire_below = rpt;
-
-      #[cfg(test)]
-      let free_in_use = self.has_planted(Planted::FreeInUseInFromPeer);
-      #[cfg(not(test))]
-      let free_in_use = false;
 
       let mut to_queue = [0u64; THEIR_SLOTS];
       let mut to_queue_len = 0usize;
@@ -512,16 +484,8 @@ impl Ids {
             *slot = PeerSlot::EMPTY;
           }
           PeerState::InUse => {
-            if free_in_use {
-              if let Some(dst) = to_queue.get_mut(to_queue_len) {
-                *dst = slot.number;
-                to_queue_len = to_queue_len.saturating_add(1);
-              }
-              *slot = PeerSlot::EMPTY;
-            } else {
-              slot.state = PeerState::AskedBack;
-              asked_back_any = true;
-            }
+            slot.state = PeerState::AskedBack;
+            asked_back_any = true;
           }
           PeerState::AskedBack | PeerState::Empty => {}
         }

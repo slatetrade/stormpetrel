@@ -220,13 +220,14 @@ fn full_datagrams_while_the_peer_only_acknowledges() {
     "lost 1,100-octet stream piece must be queued for retransmission"
   );
 
-  // Populate 50 disjoint received ranges on client so due ACK takes > 100 octets
-  // (> remaining room beside a 1,100-octet STREAM frame in a 1,200-octet packet).
-  for r in 0u64..50 {
+  // Populate 32 disjoint received ranges with wide gaps (4-byte varint gaps) so
+  // the due ACK takes ~164 octets (<= ACK_ROOM, yet leaving < 1,104 octets
+  // beside it in a 1,200-octet packet so the 1,100-octet STREAM cannot fit).
+  for r in 0u64..32 {
     pair_b.client.received_mut().insert(
       Space::Data,
       t_ack,
-      r * 2,
+      r * 20_000,
       true,
       EcnCodepoint::NotEct,
     );
@@ -241,11 +242,11 @@ fn full_datagrams_while_the_peer_only_acknowledges() {
   assert!(pair_b.client.streams().has_waiting(Level::Data));
 
   // Peer triggers ANOTHER large due ACK right away!
-  for r in 50u64..100 {
+  for r in 32u64..64 {
     pair_b.client.received_mut().insert(
       Space::Data,
       t_ack,
-      r * 2,
+      r * 20_000,
       true,
       EcnCodepoint::NotEct,
     );

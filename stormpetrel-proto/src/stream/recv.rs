@@ -294,8 +294,13 @@ impl<A: Allocator> RecvPool<A> {
   }
 
   #[inline]
-  fn row_pos(&self, state: &RecvState, crypto: Option<Level>, blk_num: u64) -> Option<usize> {
-    let row_len = if crypto.is_some() {
+  fn row_pos_mode<const CRYPTO: bool>(
+    &self,
+    state: &RecvState,
+    lvl: Level,
+    blk_num: u64,
+  ) -> Option<usize> {
+    let row_len = if CRYPTO {
       self.bounds.crypto_row_len
     } else {
       self.bounds.stream_row_len
@@ -310,23 +315,36 @@ impl<A: Allocator> RecvPool<A> {
     } else {
       idx
     };
-    let row_idx = match crypto {
-      Some(lvl) if self.crypto_rows_ready => lvl.index(),
-      None if state.row != NONE => usize::try_from(state.row).ok()?,
-      _ => return None,
+    let row_idx = if CRYPTO {
+      if !self.crypto_rows_ready {
+        return None;
+      }
+      lvl.index()
+    } else if state.row == NONE {
+      return None;
+    } else {
+      usize::try_from(state.row).ok()?
     };
     Some(row_idx.saturating_mul(row_len).saturating_add(slot))
   }
 
   #[inline]
   fn row_get(&self, state: &RecvState, crypto: Option<Level>, blk_num: u64) -> u32 {
+    match crypto {
+      None => self.row_get_mode::<false>(state, Level::Initial, blk_num),
+      Some(lvl) => self.row_get_mode::<true>(state, lvl, blk_num),
+    }
+  }
+
+  #[inline]
+  fn row_get_mode<const CRYPTO: bool>(&self, state: &RecvState, lvl: Level, blk_num: u64) -> u32 {
     if state.stored_blocks == 0 {
       return NONE;
     }
-    let Some(pos) = self.row_pos(state, crypto, blk_num) else {
+    let Some(pos) = self.row_pos_mode::<CRYPTO>(state, lvl, blk_num) else {
       return NONE;
     };
-    let slice = if crypto.is_some() {
+    let slice = if CRYPTO {
       self.crypto_rows.as_slice()
     } else {
       self.rows.as_slice()
@@ -335,11 +353,17 @@ impl<A: Allocator> RecvPool<A> {
   }
 
   #[inline]
-  fn row_set(&mut self, state: &RecvState, crypto: Option<Level>, blk_num: u64, blk: u32) -> bool {
-    let Some(pos) = self.row_pos(state, crypto, blk_num) else {
+  fn row_set_mode<const CRYPTO: bool>(
+    &mut self,
+    state: &RecvState,
+    lvl: Level,
+    blk_num: u64,
+    blk: u32,
+  ) -> bool {
+    let Some(pos) = self.row_pos_mode::<CRYPTO>(state, lvl, blk_num) else {
       return false;
     };
-    let slice = if crypto.is_some() {
+    let slice = if CRYPTO {
       self.crypto_rows.as_mut()
     } else {
       self.rows.as_mut()
@@ -437,8 +461,8 @@ impl<A: Allocator> RecvPool<A> {
   }
 
   #[inline]
-  fn alloc_block_no_grow(&mut self, is_crypto: bool) -> Option<u32> {
-    let over = if is_crypto {
+  fn alloc_block_no_grow<const CRYPTO: bool>(&mut self) -> Option<u32> {
+    let over = if CRYPTO {
       self.live_crypto_blocks >= self.bounds.crypto_blocks_cap
     } else {
       self.live_stream_blocks >= self.bounds.stream_blocks_cap
@@ -459,7 +483,7 @@ impl<A: Allocator> RecvPool<A> {
     };
     let idx_u32 = u32::try_from(idx).ok()?;
     self.blocks.as_mut().get_mut(idx)?.clear_bits();
-    if is_crypto {
+    if CRYPTO {
       self.live_crypto_blocks = self.live_crypto_blocks.saturating_add(1);
     } else {
       self.live_stream_blocks = self.live_stream_blocks.saturating_add(1);
@@ -468,13 +492,13 @@ impl<A: Allocator> RecvPool<A> {
   }
 
   #[inline]
-  fn free_block(&mut self, idx: u32, is_crypto: bool) {
+  fn free_block_mode<const CRYPTO: bool>(&mut self, idx: u32) {
     if let Ok(i) = usize::try_from(idx)
       && let Some(slot) = self.block_next.as_mut().get_mut(i)
     {
       *slot = self.free_block;
       self.free_block = idx;
-      if is_crypto {
+      if CRYPTO {
         self.live_crypto_blocks = self.live_crypto_blocks.saturating_sub(1);
       } else {
         self.live_stream_blocks = self.live_stream_blocks.saturating_sub(1);
@@ -529,6 +553,20 @@ impl<A: Allocator> RecvPool<A> {
     offset: u64,
     data: &[u8],
   ) {
+    match crypto {
+      None => self.store_slice_mode::<false>(state, Level::Initial, offset, data),
+      Some(lvl) => self.store_slice_mode::<true>(state, lvl, offset, data),
+    }
+  }
+
+  #[inline]
+  fn store_slice_mode<const CRYPTO: bool>(
+    &mut self,
+    state: &mut RecvState,
+    lvl: Level,
+    offset: u64,
+    data: &[u8],
+  ) {
     let start = offset.max(state.ready);
     let frame_end = offset.saturating_add(data.len() as u64);
     if start >= frame_end {
@@ -541,7 +579,6 @@ impl<A: Allocator> RecvPool<A> {
       state.row_base_blk = state.read >> BLOCK_SHIFT;
       state.row_head = 0;
     }
-    let is_crypto = crypto.is_some();
     let mut cursor = start;
     while !rem.is_empty() {
       let blk_num = cursor >> BLOCK_SHIFT;
@@ -550,7 +587,7 @@ impl<A: Allocator> RecvPool<A> {
       let Some((chunk, rest)) = rem.split_at_checked(take) else {
         break;
       };
-      if !is_crypto && state.row == NONE {
+      if !CRYPTO && state.row == NONE {
         let Some(r) = self.alloc_row_no_grow() else {
           break;
         };
@@ -558,13 +595,13 @@ impl<A: Allocator> RecvPool<A> {
         state.row_base_blk = state.read >> BLOCK_SHIFT;
         state.row_head = 0;
       }
-      let mut blk_idx = self.row_get(state, crypto, blk_num);
+      let mut blk_idx = self.row_get_mode::<CRYPTO>(state, lvl, blk_num);
       if blk_idx == NONE {
-        let Some(new_blk) = self.alloc_block_no_grow(is_crypto) else {
+        let Some(new_blk) = self.alloc_block_no_grow::<CRYPTO>() else {
           break;
         };
-        if !self.row_set(state, crypto, blk_num, new_blk) {
-          self.free_block(new_blk, is_crypto);
+        if !self.row_set_mode::<CRYPTO>(state, lvl, blk_num, new_blk) {
+          self.free_block_mode::<CRYPTO>(new_blk);
           break;
         }
         state.stored_blocks = state.stored_blocks.saturating_add(1);
@@ -578,14 +615,24 @@ impl<A: Allocator> RecvPool<A> {
       cursor = cursor.saturating_add(take as u64);
       rem = rest;
     }
-    self.advance_ready(state, crypto);
+    if start == state.ready {
+      self.advance_ready_mode::<CRYPTO>(state, lvl);
+    }
   }
 
   /// Advances `state.ready` across contiguous present octets word-by-word.
   #[inline]
   pub(crate) fn advance_ready(&self, state: &mut RecvState, crypto: Option<Level>) {
+    match crypto {
+      None => self.advance_ready_mode::<false>(state, Level::Initial),
+      Some(lvl) => self.advance_ready_mode::<true>(state, lvl),
+    }
+  }
+
+  #[inline]
+  fn advance_ready_mode<const CRYPTO: bool>(&self, state: &mut RecvState, lvl: Level) {
     while state.stored_blocks > 0 && state.final_size.is_none_or(|fs| state.ready < fs) {
-      let blk_idx = self.row_get(state, crypto, state.ready >> BLOCK_SHIFT);
+      let blk_idx = self.row_get_mode::<CRYPTO>(state, lvl, state.ready >> BLOCK_SHIFT);
       let Some(stored) = usize::try_from(blk_idx)
         .ok()
         .and_then(|i| self.blocks.as_slice().get(i))
@@ -610,11 +657,19 @@ impl<A: Allocator> RecvPool<A> {
   /// Returns the first contiguous unread slice `[state.read .. ready_in_block)`.
   #[inline]
   pub(crate) fn peek_ready(&self, state: &RecvState, crypto: Option<Level>) -> Option<&[u8]> {
+    match crypto {
+      None => self.peek_ready_mode::<false>(state, Level::Initial),
+      Some(lvl) => self.peek_ready_mode::<true>(state, lvl),
+    }
+  }
+
+  #[inline]
+  fn peek_ready_mode<const CRYPTO: bool>(&self, state: &RecvState, lvl: Level) -> Option<&[u8]> {
     if state.read >= state.ready {
       return None;
     }
     let blk_num = state.read >> BLOCK_SHIFT;
-    let blk_idx = self.row_get(state, crypto, blk_num);
+    let blk_idx = self.row_get_mode::<CRYPTO>(state, lvl, blk_num);
     if blk_idx == NONE {
       return None;
     }
@@ -628,19 +683,26 @@ impl<A: Allocator> RecvPool<A> {
   /// Frees every stored block at or below `state.read`, returning the stream's row when empty.
   #[inline]
   pub(crate) fn free_before_read(&mut self, state: &mut RecvState, crypto: Option<Level>) {
+    match crypto {
+      None => self.free_before_read_mode::<false>(state, Level::Initial),
+      Some(lvl) => self.free_before_read_mode::<true>(state, lvl),
+    }
+  }
+
+  #[inline]
+  fn free_before_read_mode<const CRYPTO: bool>(&mut self, state: &mut RecvState, lvl: Level) {
     let target_blk = state.read >> BLOCK_SHIFT;
-    let is_crypto = crypto.is_some();
-    let row_len = if is_crypto {
+    let row_len = if CRYPTO {
       self.bounds.crypto_row_len
     } else {
       self.bounds.stream_row_len
     };
     while state.row_base_blk < target_blk && state.stored_blocks > 0 {
       let cur_blk = state.row_base_blk;
-      let blk_idx = self.row_get(state, crypto, cur_blk);
+      let blk_idx = self.row_get_mode::<CRYPTO>(state, lvl, cur_blk);
       if blk_idx != NONE {
-        let _ = self.row_set(state, crypto, cur_blk, NONE);
-        self.free_block(blk_idx, is_crypto);
+        let _ = self.row_set_mode::<CRYPTO>(state, lvl, cur_blk, NONE);
+        self.free_block_mode::<CRYPTO>(blk_idx);
         state.stored_blocks = state.stored_blocks.saturating_sub(1);
       }
       state.row_base_blk = state.row_base_blk.saturating_add(1);
@@ -652,17 +714,17 @@ impl<A: Allocator> RecvPool<A> {
       && state.read >= state.highest
       && state.row_base_blk == target_blk
     {
-      let blk_idx = self.row_get(state, crypto, target_blk);
+      let blk_idx = self.row_get_mode::<CRYPTO>(state, lvl, target_blk);
       if blk_idx != NONE {
-        let _ = self.row_set(state, crypto, target_blk, NONE);
-        self.free_block(blk_idx, is_crypto);
+        let _ = self.row_set_mode::<CRYPTO>(state, lvl, target_blk, NONE);
+        self.free_block_mode::<CRYPTO>(blk_idx);
         state.stored_blocks = state.stored_blocks.saturating_sub(1);
       }
     }
     if state.stored_blocks == 0 {
       state.row_base_blk = target_blk;
       state.row_head = 0;
-      if !is_crypto && state.row != NONE {
+      if !CRYPTO && state.row != NONE {
         let r = state.row;
         state.row = NONE;
         self.free_row(r);
@@ -699,7 +761,11 @@ impl<A: Allocator> RecvPool<A> {
             .map(|s| core::mem::replace(s, NONE))
             .unwrap_or(NONE);
           if blk != NONE {
-            self.free_block(blk, is_crypto);
+            if is_crypto {
+              self.free_block_mode::<true>(blk);
+            } else {
+              self.free_block_mode::<false>(blk);
+            }
           }
         }
       }

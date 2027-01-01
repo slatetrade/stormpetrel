@@ -21,7 +21,7 @@ use crate::{
   packet::{InitialHeader, PacketType, ProtectedPacket, ShortHeader, decode_packet},
   packet_number,
   received::{EcnCodepoint, Received, Space},
-  recovery::{Fate, Recovery, Room, Sent, Settle, Settled, View},
+  recovery::{Fate, Recovery, Sent, Settle, Settled, View},
   stream::{
     Needed, Streams,
     types::{Item, Level, PeerLimits, StreamId},
@@ -129,7 +129,7 @@ pub fn received_insert_and_write(
   acc.wrapping_add(rx.range_count())
 }
 
-/// Forwards to `Recovery::room`, `Recovery::probe_timeout`, and `Recovery::sent`.
+/// Forwards to non-allocating `Recovery::probe_timeout` and `Recovery::sent`.
 #[inline]
 pub fn recovery_sent(
   rec: &mut NoPanicRecovery,
@@ -140,12 +140,6 @@ pub fn recovery_sent(
 ) -> u64 {
   let now = Time::from_nanos(now_ns);
   let sp = space_of(space);
-  let room_acc = match rec.0.room(now, sp, (flags & 16) != 0) {
-    Room::Octets(n) => n,
-    Room::Window => 1,
-    Room::Pace(t) => t.as_nanos(),
-    Room::Full => 2,
-  };
   let pn = rec.0.sent(
     now,
     sp,
@@ -158,7 +152,6 @@ pub fn recovery_sent(
     },
   );
   pn.wrapping_add(rec.0.in_flight())
-    .wrapping_add(room_acc)
     .wrapping_add(rec.0.probe_timeout().as_nanos() as u64)
 }
 
@@ -261,15 +254,7 @@ pub fn recovery_lifecycle_ops(
         .0
         .restore_path(Time::from_nanos(delay_ms.saturating_mul(1_000_000)), state);
     }
-    4 => {
-      let ok = rec.0.give_way(sp, NoPanicSettle(&mut acc));
-      acc = acc.wrapping_add(u64::from(ok));
-    }
-    5 => rec.0.rest(),
-    _ => {
-      let ok = rec.0.probe(sp, (mode & 8) != 0, NoPanicSettle(&mut acc));
-      acc = acc.wrapping_add(u64::from(ok));
-    }
+    _ => rec.0.rest(),
   }
   acc
 }

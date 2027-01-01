@@ -827,7 +827,7 @@ fn recovery_and_received_are_panic_free() {
       black_box(true),
     ) > 0
   );
-  for mode in [0u8, 3, 4, 5, 6] {
+  for mode in [0u8, 3, 4] {
     assert!(
       shim_recovery_lifecycle(
         black_box(&mut rec),

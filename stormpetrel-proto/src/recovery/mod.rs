@@ -1126,30 +1126,8 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       }
     }
 
-    if space == Space::Data {
-      let keep = self.probe_timeout().saturating_mul(2);
-      let named = self.undo.named(eff_now, keep, ack);
-      if named.wrong > 0 {
-        self.wrong_losses = self.wrong_losses.saturating_add(u64::from(named.wrong));
-        if let Some(back) = named.back
-          && back.window() > self.congestion.window()
-        {
-          self.congestion.take_back(&back);
-        }
-        let data_next = self.space(Space::Data).next;
-        if !self.by_time {
-          self.by_time = true;
-          self.k = 1;
-          self.k_from = data_next;
-          self.calm = CALM_CUTS;
-        } else {
-          self.calm = CALM_CUTS;
-          if named.largest >= self.k_from {
-            self.k = self.k.saturating_add(1);
-            self.k_from = data_next;
-          }
-        }
-      }
+    if space == Space::Data && self.undo.is_active() {
+      self.check_wrong_losses(eff_now, ack);
     }
 
     let new_largest = prev_largest.map_or(ack_largest, |prev| prev.max(ack_largest));
@@ -1218,15 +1196,17 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
               pkt.has(FLAG_CURRENT_PATH) && !pkt.has(FLAG_PATH_PROBE),
             ));
           }
-        } else if !by_time && new_largest >= pkt.number.saturating_add(PACKET_THRESHOLD) {
-          if let Some(slot) = sp.packets.get_mut(idx) {
-            slot.flags |= FLAG_JUST_LOST;
+        } else if !by_time {
+          if new_largest >= pkt.number.saturating_add(PACKET_THRESHOLD) {
+            if let Some(slot) = sp.packets.get_mut(idx) {
+              slot.flags |= FLAG_JUST_LOST;
+            }
+            any_lost = true;
+            pkt_threshold_lost = true;
+          } else if let Some(slot) = waiting.get_mut(waiting_len) {
+            *slot = idx;
+            waiting_len = waiting_len.saturating_add(1);
           }
-          any_lost = true;
-          pkt_threshold_lost = true;
-        } else if !by_time && let Some(slot) = waiting.get_mut(waiting_len) {
-          *slot = idx;
-          waiting_len = waiting_len.saturating_add(1);
         }
       }
 
@@ -1303,30 +1283,16 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     #[cfg(not(feature = "simulation"))]
     let _ = pkt_threshold_lost;
     let mut time_threshold_lost = false;
-    let loss_delay = self.loss_delay();
-    {
-      let sp = self.space_mut(space);
-      sp.loss_at = None;
-      if by_time {
-        for idx in 0..end_idx {
-          let Some(&pkt) = sp.packets.get(idx) else {
-            break;
-          };
-          if pkt.has(FLAG_SETTLED) || pkt.has(FLAG_JUST_ACKED) {
-            continue;
-          }
-          if is_late(pkt, eff_now, loss_delay) {
-            if let Some(slot) = sp.packets.get_mut(idx) {
-              slot.flags |= FLAG_JUST_LOST;
-            }
-            any_lost = true;
-            time_threshold_lost = true;
-          } else {
-            sp.loss_at = Some(pkt.at.saturating_add(loss_delay));
-            break;
-          }
-        }
-      } else {
+    if by_time {
+      let loss_delay = self.loss_delay();
+      let lost = Self::mark_time_losses(self.space_mut(space), end_idx, eff_now, loss_delay);
+      any_lost |= lost;
+      time_threshold_lost = lost;
+    } else {
+      self.space_mut(space).loss_at = None;
+      if waiting_len > 0 {
+        let loss_delay = self.loss_delay();
+        let sp = self.space_mut(space);
         for &pkt_idx in waiting.get(..waiting_len).unwrap_or(&[]) {
           if let Some(&pkt) = sp.packets.get(pkt_idx) {
             if is_late(pkt, eff_now, loss_delay) {
@@ -1361,48 +1327,58 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
 
     // 6. Settle newly acknowledged records and grow the congestion window.
     if any_record_acked {
+      let [init, hs, data] = &mut self.spaces;
+      let sp = match space {
+        Space::Initial => init,
+        Space::Handshake => hs,
+        Space::Data => data,
+      };
+      let in_flight = &mut self.in_flight;
+      let congestion = &mut self.congestion;
+      let used_twice = self
+        .most_in_flight
+        .max(self.prev_most_in_flight)
+        .saturating_mul(2);
+      let paced_used = (self.paced || self.prev_paced) && !(self.dry || self.prev_dry);
+      let win_limited = self.window_limited || self.prev_window_limited;
+      let smoothed_rtt = self.smoothed_rtt;
+
       for idx in 0..end_idx {
-        let Some(&pkt) = self.space(space).packets.get(idx) else {
+        let Some(slot) = sp.packets.get_mut(idx) else {
           break;
         };
+        let pkt = *slot;
         if pkt.has(FLAG_JUST_ACKED) {
-          {
-            let sp = self.space_mut(space);
+          slot.items = 0;
+          slot.flags = (pkt.flags & !FLAG_JUST_ACKED) | FLAG_SETTLED;
+          if pkt.items > 0 {
             sp.settle_packet_items(pkt, Fate::Acked, &mut settle);
-            settle.packet(Settled {
-              space,
-              number: pkt.number,
-              at: pkt.at,
-              size: pkt.size,
-              path_probe: pkt.has(FLAG_PATH_PROBE),
-              fate: Fate::Acked,
-            });
-            if let Some(slot) = sp.packets.get_mut(idx) {
-              slot.items = 0;
-              slot.flags = (slot.flags & !FLAG_JUST_ACKED) | FLAG_SETTLED;
-            }
-            if pkt.has(FLAG_ELICITING) {
-              sp.eliciting = sp.eliciting.saturating_sub(1);
-            }
+          }
+          settle.packet(Settled {
+            space,
+            number: pkt.number,
+            at: pkt.at,
+            size: pkt.size,
+            path_probe: pkt.has(FLAG_PATH_PROBE),
+            fate: Fate::Acked,
+          });
+          if pkt.has(FLAG_ELICITING) {
+            sp.eliciting = sp.eliciting.saturating_sub(1);
           }
           if pkt.has(FLAG_IN_FLIGHT) && pkt.has(FLAG_CURRENT_PATH) {
             let size = u64::from(pkt.size);
-            self.in_flight = self.in_flight.saturating_sub(size);
-            let used = self.most_in_flight.max(self.prev_most_in_flight);
-            let window = self.congestion.window();
-            let paced_used = (self.paced || self.prev_paced) && !(self.dry || self.prev_dry);
+            *in_flight = in_flight.saturating_sub(size);
+            let window = congestion.window();
             let underused = !paced_used
-              && if window < self.congestion.ssthresh() {
-                window >= used.saturating_mul(2)
+              && if window < congestion.ssthresh() {
+                window >= used_twice
               } else {
-                !(self.window_limited || self.prev_window_limited)
+                !win_limited
               };
             if underused {
-              self.congestion.on_unused_ack(eff_now);
+              congestion.on_unused_ack(eff_now);
             } else {
-              self
-                .congestion
-                .on_ack(size, pkt.at, eff_now, self.smoothed_rtt);
+              congestion.on_ack(size, pkt.at, eff_now, smoothed_rtt);
             }
           }
         }
@@ -1550,22 +1526,86 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     }
   }
 
+  #[cold]
+  #[inline(never)]
+  fn check_wrong_losses(&mut self, eff_now: Time, ack: &AckFrame<'_>) {
+    let keep = self.probe_timeout().saturating_mul(2);
+    let named = self.undo.named(eff_now, keep, ack);
+    if named.wrong > 0 {
+      self.wrong_losses = self.wrong_losses.saturating_add(u64::from(named.wrong));
+      if let Some(back) = named.back
+        && back.window() > self.congestion.window()
+      {
+        self.congestion.take_back(&back);
+      }
+      let data_next = self.space(Space::Data).next;
+      if !self.by_time {
+        self.by_time = true;
+        self.k = 1;
+        self.k_from = data_next;
+        self.calm = CALM_CUTS;
+      } else {
+        self.calm = CALM_CUTS;
+        if named.largest >= self.k_from {
+          self.k = self.k.saturating_add(1);
+          self.k_from = data_next;
+        }
+      }
+    }
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn mark_time_losses(
+    sp: &mut InSpace<T, A>,
+    end_idx: usize,
+    eff_now: Time,
+    loss_delay: Duration,
+  ) -> bool {
+    sp.loss_at = None;
+    let mut lost = false;
+    for idx in 0..end_idx {
+      let Some(&pkt) = sp.packets.get(idx) else {
+        break;
+      };
+      if pkt.has(FLAG_SETTLED) || pkt.has(FLAG_JUST_ACKED) {
+        continue;
+      }
+      if is_late(pkt, eff_now, loss_delay) {
+        if let Some(slot) = sp.packets.get_mut(idx) {
+          slot.flags |= FLAG_JUST_LOST;
+        }
+        lost = true;
+      } else {
+        sp.loss_at = Some(pkt.at.saturating_add(loss_delay));
+        break;
+      }
+    }
+    lost
+  }
+
   #[inline]
   fn loss_delay(&self) -> Duration {
     let base_ns = self.latest_rtt.max(self.smoothed_rtt).as_nanos();
     let std_ns = (base_ns.saturating_mul(9) >> 3).max(GRANULARITY.as_nanos());
     if self.by_time {
-      let min_ns = if self.has_rtt_sample {
-        self.min_rtt.as_nanos()
-      } else {
-        self.smoothed_rtt.as_nanos()
-      };
-      let extra_ns =
-        (min_ns.saturating_mul(u128::from(self.k)) >> 2).min(self.smoothed_rtt.as_nanos());
-      let time_ns = base_ns.saturating_add(extra_ns);
-      return duration_from_ns(std_ns.max(time_ns));
+      return self.loss_delay_by_time(base_ns, std_ns);
     }
     duration_from_ns(std_ns)
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn loss_delay_by_time(&self, base_ns: u128, std_ns: u128) -> Duration {
+    let min_ns = if self.has_rtt_sample {
+      self.min_rtt.as_nanos()
+    } else {
+      self.smoothed_rtt.as_nanos()
+    };
+    let extra_ns =
+      (min_ns.saturating_mul(u128::from(self.k)) >> 2).min(self.smoothed_rtt.as_nanos());
+    let time_ns = base_ns.saturating_add(extra_ns);
+    duration_from_ns(std_ns.max(time_ns))
   }
 
   #[inline]
@@ -1575,7 +1615,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       .saturating_add(self.rtt_var.saturating_mul(4).max(GRANULARITY))
   }
 
-  #[inline]
+  #[inline(never)]
   fn settle_lost(
     &mut self,
     now: Time,
@@ -1591,13 +1631,14 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
         .base_pto()
         .saturating_add(self.peer_max_ack_delay)
         .saturating_mul(PERSISTENT_CONGESTION_THRESHOLD);
+      let sp = self.space(space);
       let mut run_last_at: Option<Time> = None;
       let mut run_prev_pn: Option<u64> = None;
       let mut ranges = ack.ranges();
       let mut cur_range = ranges.next();
 
       for idx in (0..end_idx).rev() {
-        let Some(&pkt) = self.space(space).packets.get(idx) else {
+        let Some(&pkt) = sp.packets.get(idx) else {
           break;
         };
         if let Some(hi_pn) = run_prev_pn {
@@ -1638,50 +1679,73 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       }
     }
 
+    let [init, hs, data] = &mut self.spaces;
+    let sp = match space {
+      Space::Initial => init,
+      Space::Handshake => hs,
+      Space::Data => data,
+    };
+    let in_flight = &mut self.in_flight;
+    let undo = &mut self.undo;
+    let track_undo = space == Space::Data;
     let mut newest_lost_for_cc: Option<Time> = None;
+    let mut undo_word = u64::MAX;
+    let mut undo_mask = 0u64;
 
     for idx in 0..end_idx {
-      let Some(&pkt) = self.space(space).packets.get(idx) else {
+      let Some(slot) = sp.packets.get_mut(idx) else {
         break;
       };
+      let pkt = *slot;
       if pkt.has(FLAG_JUST_LOST) {
-        {
-          let sp = self.space_mut(space);
+        slot.items = 0;
+        slot.flags = (pkt.flags & !FLAG_JUST_LOST) | FLAG_SETTLED;
+        if pkt.items > 0 {
           sp.settle_packet_items(pkt, Fate::Lost, settle);
-          settle.packet(Settled {
-            space,
-            number: pkt.number,
-            at: pkt.at,
-            size: pkt.size,
-            path_probe: pkt.has(FLAG_PATH_PROBE),
-            fate: Fate::Lost,
-          });
-          if let Some(slot) = sp.packets.get_mut(idx) {
-            slot.items = 0;
-            slot.flags = (slot.flags & !FLAG_JUST_LOST) | FLAG_SETTLED;
-          }
-          if pkt.has(FLAG_ELICITING) {
-            sp.eliciting = sp.eliciting.saturating_sub(1);
-          }
+        }
+        settle.packet(Settled {
+          space,
+          number: pkt.number,
+          at: pkt.at,
+          size: pkt.size,
+          path_probe: pkt.has(FLAG_PATH_PROBE),
+          fate: Fate::Lost,
+        });
+        if pkt.has(FLAG_ELICITING) {
+          sp.eliciting = sp.eliciting.saturating_sub(1);
         }
         if pkt.has(FLAG_IN_FLIGHT) && pkt.has(FLAG_CURRENT_PATH) {
-          self.in_flight = self.in_flight.saturating_sub(u64::from(pkt.size));
+          *in_flight = in_flight.saturating_sub(u64::from(pkt.size));
           if !pkt.has(FLAG_PATH_PROBE) {
-            if space == Space::Data {
-              self.undo.lost(now, pkt.number);
+            if track_undo {
+              let w = pkt.number >> 6;
+              let b = 1u64.wrapping_shl((pkt.number & 63) as u32);
+              if w == undo_word {
+                undo_mask |= b;
+              } else {
+                if undo_mask != 0 {
+                  undo.lost_word(now, undo_word, undo_mask);
+                }
+                undo_word = w;
+                undo_mask = b;
+              }
             }
             newest_lost_for_cc = Some(newest_lost_for_cc.map_or(pkt.at, |prev| prev.max(pkt.at)));
           }
         }
       }
     }
+    if undo_mask != 0 {
+      undo.lost_word(now, undo_word, undo_mask);
+    }
 
     if let Some(sent_at) = newest_lost_for_cc {
-      let before = self.congestion;
+      let before = (space == Space::Data && !self.undo.has_kept()).then_some(self.congestion);
+      let before_w = self.congestion.window();
       self.congestion.on_congestion_event(sent_at, now);
-      if self.congestion.window() < before.window() {
-        if space == Space::Data {
-          self.undo.cut(before);
+      if self.congestion.window() < before_w {
+        if let Some(kept) = before {
+          self.undo.cut(kept);
         }
         if self.by_time {
           self.calm = self.calm.saturating_sub(1);

@@ -1,15 +1,16 @@
 diff --git a/stormpetrel-proto/src/recovery/mod.rs b/stormpetrel-proto/src/recovery/mod.rs
 --- a/stormpetrel-proto/src/recovery/mod.rs
 +++ b/stormpetrel-proto/src/recovery/mod.rs
-@@ -1145,9 +1145,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
-         } else {
-           self.calm = CALM_CUTS;
--          if named.largest >= self.k_from {
--            self.k = self.k.saturating_add(1);
--            self.k_from = data_next;
--          }
-+          self.k = self.k.saturating_add(1);
-+          self.k_from = data_next;
-         }
+@@ -1546,9 +1546,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
+         self.calm = CALM_CUTS;
+       } else {
+         self.calm = CALM_CUTS;
+-        if named.largest >= self.k_from {
+-          self.k = self.k.saturating_add(1);
+-          self.k_from = data_next;
+-        }
++        self.k = self.k.saturating_add(1);
++        self.k_from = data_next;
        }
      }
+   }

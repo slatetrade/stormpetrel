@@ -6,7 +6,7 @@
 use core::time::Duration;
 
 use crate::{
-  frame::{AckRange, EcnCounts, encode_ack},
+  frame::{AckRange, EcnCounts},
   packet_number::MAX_PACKET_NUMBER,
   time::Time,
   transport_params::DEFAULT_ACK_DELAY_EXPONENT,
@@ -179,41 +179,59 @@ impl Received {
     eliciting: bool,
     ecn: EcnCodepoint,
   ) -> bool {
-    if !self.is_new(number) {
-      return false;
-    }
+    let inserted_start = if self.len > 0
+      && number <= MAX_PACKET_NUMBER
+      && let Some(first) = self.ranges.first_mut()
+      && first.largest().saturating_add(1) == number
+    {
+      let start = first.smallest();
+      if let Ok(merged) = AckRange::new(start, number) {
+        *first = merged;
+      }
+      self.largest_seen = Some(number);
+      self.largest_at = now;
+      self.settled = self.settled.min(number).max(self.floor);
+      self.unsent = self.unsent.min(number).max(self.floor);
+      Some(start)
+    } else {
+      if !self.is_new(number) {
+        return false;
+      }
+      if self.largest_seen.is_none_or(|prev| number > prev) {
+        self.largest_seen = Some(number);
+        self.largest_at = now;
+      }
+      let start = self.insert_range(number);
+      if start.is_some() {
+        self.settled = self.settled.min(number);
+        self.unsent = self.unsent.min(number);
+      }
+      self.settled = self.settled.max(self.floor);
+      self.unsent = self.unsent.max(self.floor);
+      start
+    };
 
-    match ecn {
-      EcnCodepoint::NotEct => {}
-      EcnCodepoint::Ect0 => {
-        self.ect0 = self.ect0.saturating_add(1);
-        self.has_ecn = true;
-      }
-      EcnCodepoint::Ect1 => {
-        self.ect1 = self.ect1.saturating_add(1);
-        self.has_ecn = true;
-      }
-      EcnCodepoint::Ce => {
-        self.ce = self.ce.saturating_add(1);
-        self.has_ecn = true;
-        #[cfg(feature = "simulation")]
-        {
-          self.marks |= MARK_RECEIVED_ECN_CE;
+    if !matches!(ecn, EcnCodepoint::NotEct) {
+      match ecn {
+        EcnCodepoint::NotEct => {}
+        EcnCodepoint::Ect0 => {
+          self.ect0 = self.ect0.saturating_add(1);
+          self.has_ecn = true;
+        }
+        EcnCodepoint::Ect1 => {
+          self.ect1 = self.ect1.saturating_add(1);
+          self.has_ecn = true;
+        }
+        EcnCodepoint::Ce => {
+          self.ce = self.ce.saturating_add(1);
+          self.has_ecn = true;
+          #[cfg(feature = "simulation")]
+          {
+            self.marks |= MARK_RECEIVED_ECN_CE;
+          }
         }
       }
     }
-
-    if self.largest_seen.is_none_or(|prev| number > prev) {
-      self.largest_seen = Some(number);
-      self.largest_at = now;
-    }
-
-    if self.insert_range(number) {
-      self.settled = self.settled.min(number);
-      self.unsent = self.unsent.min(number);
-    }
-    self.settled = self.settled.max(self.floor);
-    self.unsent = self.unsent.max(self.floor);
 
     if eliciting {
       match self.space {
@@ -223,7 +241,7 @@ impl Received {
         Space::Data => {
           self.eliciting_since_ack = self.eliciting_since_ack.saturating_add(1);
           let out_of_order = self.largest_eliciting.is_some_and(|prev| number < prev);
-          let range_start = self.range_start_of(number);
+          let range_start = inserted_start.unwrap_or(number);
           let new_gap = self
             .largest_eliciting
             .map_or(range_start > 0, |prev| range_start > prev.saturating_add(1));
@@ -248,38 +266,22 @@ impl Received {
     true
   }
 
-  /// Returns the lowest packet number in the stored range containing `number`,
-  /// or `number` itself if it was evicted as the 33rd lowest singleton.
-  #[inline]
-  fn range_start_of(&self, number: u64) -> u64 {
-    if let Some(active) = self.ranges.get(..self.len) {
-      for range in active {
-        if number >= range.smallest() && number <= range.largest() {
-          return range.smallest();
-        }
-        if number > range.largest() {
-          break;
-        }
-      }
-    }
-    number
-  }
-
   /// Inserts `number` into the descending disjoint range array, merging
   /// adjacent ranges and evicting the lowest range on a 33rd range.
   ///
-  /// Returns `true` if `number` is kept in the range array, or `false` if it
-  /// was dropped as a 33rd lowest singleton.
-  fn insert_range(&mut self, number: u64) -> bool {
+  /// Returns `Some(range_smallest)` if `number` is kept in the range array, or
+  /// `None` if it was dropped as a 33rd lowest singleton.
+  fn insert_range(&mut self, number: u64) -> Option<u64> {
     // Fast path: in-order packet extending the highest range.
     if self.len > 0
       && let Some(first) = self.ranges.first_mut()
       && first.largest().saturating_add(1) == number
     {
-      if let Ok(merged) = AckRange::new(first.smallest(), number) {
+      let start = first.smallest();
+      if let Ok(merged) = AckRange::new(start, number) {
         *first = merged;
       }
-      return true;
+      return Some(start);
     }
 
     let mut pos = 0usize;
@@ -313,6 +315,7 @@ impl Received {
           .copied()
           .zip(self.ranges.get(pos).copied())
           .and_then(|(hi, lo)| AckRange::new(lo.smallest(), hi.largest()).ok());
+        let start = merged.map_or(number, AckRange::smallest);
         if let Some(m) = merged
           && let Some(slot) = self.ranges.get_mut(hi_idx)
         {
@@ -331,7 +334,7 @@ impl Received {
           i = next;
         }
         self.len = last;
-        true
+        Some(start)
       }
       (true, false) => {
         let hi_idx = pos.saturating_sub(1);
@@ -340,20 +343,20 @@ impl Received {
         {
           *slot = ext;
         }
-        true
+        Some(number)
       }
       (false, true) => {
-        if let Some(slot) = self.ranges.get_mut(pos)
-          && let Ok(ext) = AckRange::new(slot.smallest(), number)
-        {
-          *slot = ext;
+        let mut start = number;
+        if let Some(slot) = self.ranges.get_mut(pos) {
+          start = slot.smallest();
+          if let Ok(ext) = AckRange::new(start, number) {
+            *slot = ext;
+          }
         }
-        true
+        Some(start)
       }
       (false, false) => {
-        let Ok(single) = AckRange::new(number, number) else {
-          return false;
-        };
+        let single = AckRange::new(number, number).ok()?;
         if self.len == MAX_RANGES {
           #[cfg(feature = "simulation")]
           {
@@ -363,7 +366,7 @@ impl Received {
             // The new singleton would be the 33rd (lowest) range: drop it and
             // advance the floor above it.
             self.floor = self.floor.max(number.saturating_add(1));
-            return false;
+            return None;
           }
           // Evict the lowest stored range and raise the floor above it.
           if let Some(&dropped) = self.ranges.get(MAX_RANGES.saturating_sub(1)) {
@@ -382,7 +385,7 @@ impl Received {
           if let Some(slot) = self.ranges.get_mut(pos) {
             *slot = single;
           }
-          true
+          Some(number)
         } else {
           let mut i = self.len;
           while i > pos {
@@ -398,7 +401,7 @@ impl Received {
             *slot = single;
           }
           self.len = self.len.saturating_add(1);
-          true
+          Some(number)
         }
       }
     }
@@ -508,7 +511,54 @@ impl Received {
     if self.len == 0 {
       return None;
     }
-    let mut limit = 0usize;
+    let first = *self.ranges.first()?;
+    let largest = first.largest();
+    if largest < self.settled {
+      return None;
+    }
+    let cap = room.min(out.len());
+
+    let delay_ticks = if now <= self.largest_at {
+      0u64
+    } else {
+      let elapsed_ns = now.since(self.largest_at).as_nanos();
+      let delay_us = if let Ok(ns64) = u64::try_from(elapsed_ns) {
+        u128::from(ns64.checked_div(1_000).unwrap_or(0))
+      } else {
+        elapsed_ns.checked_div(1_000).unwrap_or(0)
+      };
+      let shift = u32::from(self.ack_delay_exponent.min(20));
+      let delay_ticks_u128 = delay_us.checked_shr(shift).unwrap_or(0);
+      u64::try_from(delay_ticks_u128)
+        .unwrap_or(varint::MAX)
+        .min(varint::MAX)
+    };
+
+    let first_smallest = first.smallest().max(self.settled);
+    let first_range = largest.saturating_sub(first_smallest);
+
+    // Fast path: single active range with no ECN counts (in-order traffic).
+    if self.len == 1 && !self.has_ecn {
+      let total = 2usize
+        .saturating_add(varint::len_of(largest))
+        .saturating_add(varint::len_of(delay_ticks))
+        .saturating_add(varint::len_of(first_range));
+      if total > cap {
+        return None;
+      }
+      let mut cur = out.get_mut(..total)?;
+      put_u8(&mut cur, 0x02)?;
+      put_varint(&mut cur, largest)?;
+      put_varint(&mut cur, delay_ticks)?;
+      put_u8(&mut cur, 0x00)?;
+      put_varint(&mut cur, first_range)?;
+      self.unsent = u64::MAX;
+      self.ack_due = AckDue::None;
+      self.eliciting_since_ack = 0;
+      return Some((total, largest));
+    }
+
+    let mut limit = 1usize;
     while limit < self.len
       && self
         .ranges
@@ -517,23 +567,6 @@ impl Received {
     {
       limit = limit.saturating_add(1);
     }
-    if limit == 0 {
-      return None;
-    }
-    let cap = room.min(out.len());
-    let first = *self.ranges.first()?;
-    let largest = first.largest();
-
-    let delay_us = now
-      .since(self.largest_at)
-      .as_nanos()
-      .checked_div(1_000)
-      .unwrap_or(0);
-    let shift = u32::from(self.ack_delay_exponent.min(20));
-    let delay_ticks_u128 = delay_us.checked_shr(shift).unwrap_or(0);
-    let delay_ticks = u64::try_from(delay_ticks_u128)
-      .unwrap_or(varint::MAX)
-      .min(varint::MAX);
 
     let ecn = self.ecn_counts();
     let ecn_len = match ecn {
@@ -545,12 +578,9 @@ impl Received {
 
     // Since MAX_RANGES == 32, ack_range_count is in 0..=31 and always encodes
     // in exactly 1 varint octet.
-    let first_smallest = first.smallest().max(self.settled);
-    let first_range = largest.saturating_sub(first_smallest);
-    let mut total = 1usize
+    let mut total = 2usize
       .saturating_add(varint::len_of(largest))
       .saturating_add(varint::len_of(delay_ticks))
-      .saturating_add(1)
       .saturating_add(varint::len_of(first_range))
       .saturating_add(ecn_len);
 
@@ -579,35 +609,36 @@ impl Received {
       fit = fit.saturating_add(1);
     }
 
-    let last_idx = fit.saturating_sub(1);
-    let saved = self
-      .ranges
-      .get(last_idx)
-      .copied()
-      .filter(|range| range.smallest() < self.settled);
-    if let Some(orig) = saved
-      && let Ok(trimmed) = AckRange::new(self.settled, orig.largest())
-      && let Some(slot) = self.ranges.get_mut(last_idx)
-    {
-      *slot = trimmed;
+    let mut cur = out.get_mut(..total)?;
+    put_u8(&mut cur, if ecn.is_some() { 0x03 } else { 0x02 })?;
+    put_varint(&mut cur, largest)?;
+    put_varint(&mut cur, delay_ticks)?;
+    put_u8(&mut cur, fit.saturating_sub(1) as u8)?;
+    put_varint(&mut cur, first_range)?;
+
+    let mut prev_smallest = first_smallest;
+    for range in self.ranges.get(1..fit)? {
+      let eff_smallest = range.smallest().max(self.settled);
+      let gap = prev_smallest
+        .saturating_sub(range.largest())
+        .saturating_sub(2);
+      let span = range.largest().saturating_sub(eff_smallest);
+      put_varint(&mut cur, gap)?;
+      put_varint(&mut cur, span)?;
+      prev_smallest = eff_smallest;
     }
-    let encoded = self
-      .ranges
-      .get(..fit)
-      .zip(out.get_mut(..cap))
-      .and_then(|(ranges, dest)| encode_ack(delay_ticks, ranges, ecn, dest).ok());
-    if let Some(orig) = saved
-      && let Some(slot) = self.ranges.get_mut(last_idx)
-    {
-      *slot = orig;
+    if let Some(c) = ecn {
+      put_varint(&mut cur, c.ect0())?;
+      put_varint(&mut cur, c.ect1())?;
+      put_varint(&mut cur, c.ecn_ce())?;
     }
-    let written = encoded?;
+
     if fit == limit {
       self.unsent = u64::MAX;
     }
     self.ack_due = AckDue::None;
     self.eliciting_since_ack = 0;
-    Some((written, largest))
+    Some((total, largest))
   }
 
   /// Records that an outgoing packet carrying an ACK up to `largest` has been
@@ -732,6 +763,42 @@ impl Received {
     let out = self.marks;
     self.marks = 0;
     out
+  }
+}
+
+#[inline]
+fn put_u8(cur: &mut &mut [u8], byte: u8) -> Option<()> {
+  let (dst, rest) = core::mem::take(cur).split_first_mut()?;
+  *dst = byte;
+  *cur = rest;
+  Some(())
+}
+
+#[inline]
+fn put_varint(cur: &mut &mut [u8], val: u64) -> Option<()> {
+  if val < 64 {
+    return put_u8(cur, val as u8);
+  }
+  put_varint_multi(cur, val)
+}
+
+#[inline]
+fn put_varint_multi(cur: &mut &mut [u8], val: u64) -> Option<()> {
+  if val < 16_384 {
+    let (dst, rest) = core::mem::take(cur).split_first_chunk_mut::<2>()?;
+    *dst = ((val as u16) | 0x4000).to_be_bytes();
+    *cur = rest;
+    Some(())
+  } else if val < 1_073_741_824 {
+    let (dst, rest) = core::mem::take(cur).split_first_chunk_mut::<4>()?;
+    *dst = ((val as u32) | 0x8000_0000).to_be_bytes();
+    *cur = rest;
+    Some(())
+  } else {
+    let (dst, rest) = core::mem::take(cur).split_first_chunk_mut::<8>()?;
+    *dst = (val | 0xc000_0000_0000_0000).to_be_bytes();
+    *cur = rest;
+    Some(())
   }
 }
 

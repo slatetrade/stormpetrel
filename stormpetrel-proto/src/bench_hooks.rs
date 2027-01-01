@@ -171,6 +171,17 @@ impl BenchFullRing {
     }
     full_hits
   }
+
+  /// Runs `rounds` calls to `new_path` while the packet ring sits at its full
+  /// `8_192` bound.
+  pub fn run_new_path(&mut self, rounds: usize) -> u64 {
+    let mut acc = 0u64;
+    for _ in 0..rounds {
+      let saved = self.rec.new_path();
+      acc = acc.wrapping_add(saved.probe_timeout().as_nanos() as u64);
+    }
+    acc
+  }
 }
 
 /// Zero-allocation received-packet benchmark harness.

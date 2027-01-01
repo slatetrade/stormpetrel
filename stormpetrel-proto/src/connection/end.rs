@@ -228,7 +228,12 @@ impl End {
           }
         }
       }
-      State::Draining | State::Over => {}
+      State::Draining => {
+        if matches!(reason, Reason::Reset) {
+          self.clear_flag(FLAG_CLOSE_OWED);
+        }
+      }
+      State::Over => {}
     }
   }
 
@@ -245,6 +250,21 @@ impl End {
   ///
   /// If nothing has been sent or opened yet, enters [`State::Over`] silently.
   pub(crate) fn close(&mut self, now: Time, pto: Duration, reason: Reason) {
+    match reason {
+      Reason::OursApplication { code } => {
+        debug_assert!(
+          code <= varint::MAX,
+          "application close code exceeds varint::MAX"
+        );
+      }
+      Reason::OursTransport { frame, .. } => {
+        debug_assert!(
+          frame <= varint::MAX,
+          "transport close frame type exceeds varint::MAX"
+        );
+      }
+      _ => {}
+    }
     if self.state != State::Open {
       return;
     }
@@ -287,7 +307,12 @@ impl End {
         self.clear_flag(FLAG_CLOSE_OWED);
         self.mark(MARK_END_CLOSING_TO_DRAINING_BIT);
       }
-      State::Draining | State::Over => {}
+      State::Draining => {
+        if matches!(reason, Reason::Reset) {
+          self.clear_flag(FLAG_CLOSE_OWED);
+        }
+      }
+      State::Over => {}
     }
   }
 
@@ -357,9 +382,7 @@ impl End {
           }
           ConnectionCloseFrame::transport(err_code, 0, &[]).ok()
         } else {
-          if code > varint::MAX {
-            return None;
-          }
+          let code = code.min(varint::MAX);
           let fixed = 1usize.saturating_add(varint::len_of(code));
           if fixed.saturating_add(1) > room {
             return None;
@@ -382,9 +405,7 @@ impl End {
       }
       (State::Closing, Reason::OursTransport { error, frame }) => {
         let err_code = error.code();
-        if frame > varint::MAX {
-          return None;
-        }
+        let frame = frame.min(varint::MAX);
         let needed = 1usize
           .saturating_add(varint::len_of(err_code))
           .saturating_add(varint::len_of(frame))
@@ -538,6 +559,9 @@ impl End {
       .map(|d| self.idle_since.saturating_add(d))
   }
 
+  /// Applies the 3-PTO idle floor before halving so a tiny peer idle timeout
+  /// (such as 1 ms) does not schedule PINGs every half millisecond; both ends
+  /// measure the same path RTT, differing only in `max_ack_delay`.
   fn keep_alive_deadline(&self, pto: Duration) -> Option<Time> {
     if !self.flag(FLAG_CONFIRMED)
       || self.flag(FLAG_PING_OWED)

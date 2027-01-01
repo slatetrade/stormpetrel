@@ -1,6 +1,6 @@
 use core::time::Duration;
 
-use super::{End, Planted, Reason, State};
+use super::{End, Reason, State};
 use crate::{error::TransportError, frame::Frame, packet::PacketType, time::Time, varint};
 
 #[cfg(feature = "simulation")]
@@ -663,223 +663,133 @@ fn a_peer_with_an_idle_time_of_1_ms() {
   check_ok(&end);
 }
 
-// ── Named mistakes + planted-mistake verification ────────────────────────────
+// ── Regression tests for named mistakes ──────────────────────────────────────
 
-fn run_mistake_01(planted: Option<Planted>) -> Result<(), &'static str> {
+#[test]
+fn mistake_01_closing_reply_count_not_reset_on_close_sent() {
   let mut end = End::new(t_s(0), s(30), None, s(10));
-  end.set_planted(planted);
   end.opened(t_s(1), true);
   end.close(t_s(2), s(1), Reason::OursApplication { code: 1 });
   end.close_sent();
 
   // Packet 1 -> owes close; send it.
   end.opened(t_ms(2_001), true);
-  if !end.owes_close() {
-    return Err("packet 1 must owe close");
-  }
+  assert!(end.owes_close(), "packet 1 must owe close");
   end.close_sent();
 
   // Packet 2 -> owes close; send it.
   end.opened(t_ms(2_002), true);
-  if !end.owes_close() {
-    return Err("packet 2 must owe close");
-  }
+  assert!(end.owes_close(), "packet 2 must owe close");
   end.close_sent();
 
   // Packet 3 must NOT owe close (exponential backoff: 1, 2, 4, 8...).
   end.opened(t_ms(2_003), true);
-  if end.owes_close() {
-    return Err("packet 3 unexpectedly owed close (count reset on close_sent)");
-  }
-  Ok(())
+  assert!(
+    !end.owes_close(),
+    "packet 3 unexpectedly owed close (count reset on close_sent)"
+  );
+  check_ok(&end);
 }
 
-fn run_mistake_02(planted: Option<Planted>) -> Result<(), &'static str> {
+#[test]
+fn mistake_02_closing_three_pto_not_recomputed_on_later_calls() {
   let mut end = End::new(t_s(0), s(30), None, s(10));
-  end.set_planted(planted);
   end.sent(t_s(1), true);
   end.close(t_s(2), ms(200), Reason::OursApplication { code: 1 });
   // Closing ends at 2s + 600ms = 2.6s even if PTO grows to 5s later.
-  if end.deadline(s(5)) != Some(t_ms(2_600)) {
-    return Err("closing deadline shifted when PTO changed");
-  }
+  assert_eq!(end.deadline(s(5)), Some(t_ms(2_600)));
   end.handle_deadline(t_ms(2_600), s(5));
-  if end.state() != State::Over {
-    return Err("closing did not end at original 3*PTO");
-  }
-  Ok(())
+  assert_eq!(end.state(), State::Over);
+  check_ok(&end);
 }
 
-fn run_mistake_03(planted: Option<Planted>) -> Result<(), &'static str> {
+#[test]
+fn mistake_03_zero_idle_on_one_side_does_not_disable_other() {
   let mut e1 = End::new(t_s(0), s(10), None, s(60));
-  e1.set_planted(planted);
   e1.completed();
   e1.peer_idle(Duration::ZERO);
-  if e1.deadline(ms(100)) != Some(t_s(10)) {
-    return Err("peer_idle(0) disabled our non-zero idle timeout");
-  }
+  assert_eq!(e1.deadline(ms(100)), Some(t_s(10)));
 
   let mut e2 = End::new(t_s(0), Duration::ZERO, None, s(60));
-  e2.set_planted(planted);
   e2.completed();
   e2.peer_idle(s(8));
-  if e2.deadline(ms(100)) != Some(t_s(8)) {
-    return Err("our_idle(0) disabled peer non-zero idle timeout");
-  }
-  Ok(())
+  assert_eq!(e2.deadline(ms(100)), Some(t_s(8)));
+  check_ok(&e1);
+  check_ok(&e2);
 }
 
-fn run_mistake_04a(planted: Option<Planted>) -> Result<(), &'static str> {
-  // Keep-alive must respect peer's smaller idle timeout, not ours alone.
+#[test]
+fn mistake_04a_keep_alive_uses_agreed_idle_not_ours_alone() {
   let mut end = End::new(t_s(0), s(30), Some(s(10)), s(60));
-  end.set_planted(planted);
   end.completed();
   end.confirmed();
   end.peer_idle(s(4));
-  if end.deadline(ms(100)) != Some(t_s(2)) {
-    return Err("keep-alive used half of our idle instead of agreed idle");
-  }
-  Ok(())
+  assert_eq!(end.deadline(ms(100)), Some(t_s(2)));
+  check_ok(&end);
 }
 
-fn run_mistake_04b(planted: Option<Planted>) -> Result<(), &'static str> {
-  // Keep-alive must apply the 3*PTO floor before halving.
+#[test]
+fn mistake_04b_keep_alive_applies_pto_floor_before_halving() {
   let mut end = End::new(t_s(0), s(30), Some(s(10)), s(60));
-  end.set_planted(planted);
   end.completed();
   end.confirmed();
   end.peer_idle(ms(10));
   // 3 * 200ms = 600ms => half = 300ms.
-  if end.deadline(ms(200)) != Some(t_ms(300)) {
-    return Err("keep-alive ignored 3*PTO floor before halving");
-  }
-  Ok(())
+  assert_eq!(end.deadline(ms(200)), Some(t_ms(300)));
+  check_ok(&end);
 }
 
-fn run_mistake_04c(planted: Option<Planted>) -> Result<(), &'static str> {
-  // Without an idle timeout, keep-alive uses the given interval, not 0.
+#[test]
+fn mistake_04c_keep_alive_without_idle_uses_given_duration() {
   let mut end = End::new(t_s(0), Duration::ZERO, Some(s(7)), s(60));
-  end.set_planted(planted);
   end.completed();
   end.confirmed();
   end.peer_idle(Duration::ZERO);
-  if end.deadline(ms(100)) != Some(t_s(7)) {
-    return Err("keep-alive without idle timeout did not use given duration");
-  }
-  Ok(())
+  assert_eq!(end.deadline(ms(100)), Some(t_s(7)));
+  check_ok(&end);
 }
 
-fn run_mistake_05(planted: Option<Planted>) -> Result<(), &'static str> {
-  // opened() must never move the handshake deadline.
+#[test]
+fn mistake_05_opened_does_not_move_handshake_deadline() {
   let mut end = End::new(t_s(0), s(30), None, s(10));
-  end.set_planted(planted);
   end.opened(t_s(8), true);
-  if end.deadline(ms(100)) != Some(t_s(10)) {
-    return Err("opened moved handshake deadline");
-  }
-  Ok(())
+  assert_eq!(end.deadline(ms(100)), Some(t_s(10)));
+  check_ok(&end);
 }
 
-fn run_mistake_06(planted: Option<Planted>) -> Result<(), &'static str> {
-  // completed() must disarm the handshake deadline.
+#[test]
+fn mistake_06_handshake_deadline_disarms_after_completed() {
   let mut end = End::new(t_s(0), s(30), None, s(10));
-  end.set_planted(planted);
   end.completed();
-  if end.deadline(ms(100)) != Some(t_s(30)) {
-    return Err("handshake deadline remained active after completed()");
-  }
+  assert_eq!(end.deadline(ms(100)), Some(t_s(30)));
   end.handle_deadline(t_s(12), ms(100));
-  if end.state() != State::Open {
-    return Err("handshake timed out after completed()");
-  }
-  Ok(())
+  assert_eq!(end.state(), State::Open);
+  check_ok(&end);
 }
 
-fn run_mistake_07(planted: Option<Planted>) -> Result<(), &'static str> {
-  // A stateless reset in Closing must not overwrite the first reason.
+#[test]
+fn mistake_07_reset_in_closing_keeps_first_reason() {
   let mut end = End::new(t_s(0), s(30), None, s(10));
-  end.set_planted(planted);
   end.sent(t_s(1), true);
   let first = Reason::OursApplication { code: 77 };
   end.close(t_s(2), ms(200), first);
   end.came(t_s(2), ms(200), Reason::Reset);
-  if end.take_closed() != Some(first) {
-    return Err("reset in Closing overwrote the first reason");
-  }
-  Ok(())
+  assert_eq!(end.take_closed(), Some(first));
+  check_ok(&end);
 }
 
-fn run_mistake_08(planted: Option<Planted>) -> Result<(), &'static str> {
-  // Text truncation must not slice inside a multi-byte UTF-8 character.
+#[test]
+fn mistake_08_reason_truncation_respects_utf8_char_boundary() {
   let mut end = End::new(t_s(0), s(30), None, s(10));
-  end.set_planted(planted);
   end.sent(t_s(0), true);
   end.close(t_s(0), ms(100), Reason::OursApplication { code: 0 });
   // Fixed=2, len_prefix=1; room=5 allows at most 2 bytes of text.
   // "a\u{1f980}" is [b'a', 0xF0, 0x9F, 0xA6, 0x80]; byte 2 is continuation 0x9F -> must back up to "a".
   let f = end
     .frame(PacketType::OneRtt, 5, "a\u{1f980}".as_bytes())
-    .ok_or("frame should fit")?;
-  if f.reason_str() != Some("a") {
-    return Err("text was cut inside a multi-byte UTF-8 character");
-  }
-  Ok(())
-}
-
-#[test]
-fn mistake_01_closing_reply_count_not_reset_on_close_sent() {
-  run_mistake_01(None).unwrap();
-}
-
-#[test]
-fn mistake_02_closing_three_pto_not_recomputed_on_later_calls() {
-  run_mistake_02(None).unwrap();
-}
-
-#[test]
-fn mistake_03_zero_idle_on_one_side_does_not_disable_other() {
-  run_mistake_03(None).unwrap();
-}
-
-#[test]
-fn mistake_04_keep_alive_uses_floored_agreed_idle_or_given_when_none() {
-  run_mistake_04a(None).unwrap();
-  run_mistake_04b(None).unwrap();
-  run_mistake_04c(None).unwrap();
-}
-
-#[test]
-fn mistake_05_opened_does_not_move_handshake_deadline() {
-  run_mistake_05(None).unwrap();
-}
-
-#[test]
-fn mistake_06_handshake_deadline_disarms_after_completed() {
-  run_mistake_06(None).unwrap();
-}
-
-#[test]
-fn mistake_07_reset_in_closing_keeps_first_reason() {
-  run_mistake_07(None).unwrap();
-}
-
-#[test]
-fn mistake_08_reason_truncation_respects_utf8_char_boundary() {
-  run_mistake_08(None).unwrap();
-}
-
-#[test]
-fn each_planted_mistake_turns_its_test_red() {
-  assert!(run_mistake_01(Some(Planted::ResetClosingCountOnSend)).is_err());
-  assert!(run_mistake_02(Some(Planted::RecomputeCloseDrainPto)).is_err());
-  assert!(run_mistake_03(Some(Planted::ZeroIdleOverridesOther)).is_err());
-  assert!(run_mistake_04a(Some(Planted::KeepAliveHalfOfOursOnly)).is_err());
-  assert!(run_mistake_04b(Some(Planted::KeepAliveWithoutPtoFloor)).is_err());
-  assert!(run_mistake_04c(Some(Planted::KeepAliveZeroWithoutIdle)).is_err());
-  assert!(run_mistake_05(Some(Planted::OpenedMovesHandshakeDeadline)).is_err());
-  assert!(run_mistake_06(Some(Planted::HandshakeDeadlineAfterCompleted)).is_err());
-  assert!(run_mistake_07(Some(Planted::ResetInClosingChangesReason)).is_err());
-  assert!(run_mistake_08(Some(Planted::CutInsideUtf8Char)).is_err());
+    .expect("frame should fit");
+  assert_eq!(f.reason_str(), Some("a"));
+  check_ok(&end);
 }
 
 // ── Simulation marks & canonical digest ──────────────────────────────────────

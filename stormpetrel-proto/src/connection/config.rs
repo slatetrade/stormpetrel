@@ -42,7 +42,7 @@ const MAX_DATAGRAM_FRAME: u64 = 65_535;
 /// Rounds `d` up to whole milliseconds (keeping `Duration::ZERO` as zero) and
 /// clamps to `max_ms`.
 #[inline]
-const fn round_up_ms_impl(d: Duration, max_ms: u64, truncate_sub_ms: bool) -> Duration {
+const fn round_up_ms(d: Duration, max_ms: u64) -> Duration {
   if d.is_zero() {
     return Duration::ZERO;
   }
@@ -50,19 +50,10 @@ const fn round_up_ms_impl(d: Duration, max_ms: u64, truncate_sub_ms: bool) -> Du
     .as_secs()
     .saturating_mul(1_000)
     .saturating_add(d.subsec_millis() as u64);
-  let extra = if truncate_sub_ms {
-    0u64
-  } else {
-    (d.subsec_nanos() > d.subsec_millis().saturating_mul(1_000_000)) as u64
-  };
+  let extra = (d.subsec_nanos() > d.subsec_millis().saturating_mul(1_000_000)) as u64;
   let ms = base_ms.saturating_add(extra);
   let clamped = if ms > max_ms { max_ms } else { ms };
   Duration::from_millis(clamped)
-}
-
-#[inline]
-const fn round_up_ms(d: Duration, max_ms: u64) -> Duration {
-  round_up_ms_impl(d, max_ms, false)
 }
 
 /// Configuration for a QUIC connection.
@@ -322,11 +313,5 @@ impl Config {
     let old = Eight::of(&previous);
     let now = Eight::of(&ours(self, ConnectionId::EMPTY, None));
     now.holds(&old)
-  }
-
-  #[cfg(test)]
-  pub(crate) fn with_idle_planted(mut self, idle: Duration, truncate_sub_ms: bool) -> Self {
-    self.idle = round_up_ms_impl(idle, varint::MAX, truncate_sub_ms);
-    self
   }
 }

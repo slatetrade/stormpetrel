@@ -35,25 +35,18 @@ impl Eight {
     }
   }
 
+  /// Returns `true` if none of the eight limits in `self` is smaller than in `then`.
+  ///
+  /// An absent `max_datagram_frame_size` counts as `0`.
   #[inline]
-  const fn holds_impl(
-    &self,
-    then: &Self,
-    allow_cid_shrink: bool,
-    gone_datagram_unchanged: bool,
-  ) -> bool {
-    let datagram_ok = if gone_datagram_unchanged && self.limits.max_datagram_frame_size.is_none() {
-      true
-    } else {
-      let cur = match self.limits.max_datagram_frame_size {
-        Some(v) => v,
-        None => 0,
-      };
-      let prev = match then.limits.max_datagram_frame_size {
-        Some(v) => v,
-        None => 0,
-      };
-      cur >= prev
+  pub(crate) const fn holds(&self, then: &Self) -> bool {
+    let cur = match self.limits.max_datagram_frame_size {
+      Some(v) => v,
+      None => 0,
+    };
+    let prev = match then.limits.max_datagram_frame_size {
+      Some(v) => v,
+      None => 0,
     };
 
     self.limits.initial_max_data >= then.limits.initial_max_data
@@ -64,26 +57,8 @@ impl Eight {
       && self.limits.initial_max_stream_data_uni >= then.limits.initial_max_stream_data_uni
       && self.limits.initial_max_streams_bidi >= then.limits.initial_max_streams_bidi
       && self.limits.initial_max_streams_uni >= then.limits.initial_max_streams_uni
-      && (allow_cid_shrink || self.active_connection_id_limit >= then.active_connection_id_limit)
-      && datagram_ok
-  }
-
-  /// Returns `true` if none of the eight limits in `self` is smaller than in `then`.
-  ///
-  /// An absent `max_datagram_frame_size` counts as `0`.
-  #[inline]
-  pub(crate) const fn holds(&self, then: &Self) -> bool {
-    self.holds_impl(then, false, false)
-  }
-
-  #[cfg(test)]
-  pub(crate) const fn holds_planted(
-    &self,
-    then: &Self,
-    allow_cid_shrink: bool,
-    gone_datagram_unchanged: bool,
-  ) -> bool {
-    self.holds_impl(then, allow_cid_shrink, gone_datagram_unchanged)
+      && self.active_connection_id_limit >= then.active_connection_id_limit
+      && cur >= prev
   }
 }
 
@@ -99,23 +74,12 @@ pub(crate) struct Seen {
   pub(crate) theirs: ConnectionId,
 }
 
-/// Test-only fault injection switches for `parameters` verification.
-#[cfg(test)]
-#[derive(Copy, Clone, Eq, PartialEq)]
-pub(crate) enum Planted {
-  IgnoreExtraRetryId,
-  IgnoreMissingRetryId,
-  AllowCidLimitShrink,
-  GoneDatagramUnchanged,
-  IdleSubMsBecomesNone,
-  ServerUsesRetryIdAsFirst,
-}
-
-fn ours_impl(
+/// Builds our outbound [`TransportParameters`] from `config`, `our_id`, and
+/// (for a server) the observed handshake CIDs and stateless reset token.
+pub(crate) fn ours(
   config: &Config,
   our_id: ConnectionId,
   server: Option<(&Seen, ResetToken)>,
-  use_retry_as_first: bool,
 ) -> TransportParameters {
   let lim = config.limits();
   let idle_ms = config.idle().as_millis().min(u128::from(varint::MAX)) as u64;
@@ -160,13 +124,8 @@ fn ours_impl(
   }
 
   if let Some((seen, reset_token)) = server {
-    let orig_id = if use_retry_as_first {
-      seen.retry_id.unwrap_or(seen.first_id)
-    } else {
-      seen.first_id
-    };
     tp = tp
-      .with_original_destination_connection_id(Some(orig_id))
+      .with_original_destination_connection_id(Some(seen.first_id))
       .with_retry_source_connection_id(seen.retry_id)
       .with_stateless_reset_token(Some(*reset_token.octets()));
   }
@@ -174,54 +133,16 @@ fn ours_impl(
   tp
 }
 
-/// Builds our outbound [`TransportParameters`] from `config`, `our_id`, and
-/// (for a server) the observed handshake CIDs and stateless reset token.
-pub(crate) fn ours(
-  config: &Config,
-  our_id: ConnectionId,
-  server: Option<(&Seen, ResetToken)>,
-) -> TransportParameters {
-  ours_impl(config, our_id, server, false)
-}
-
-#[cfg(test)]
-pub(crate) fn ours_planted(
-  config: &Config,
-  our_id: ConnectionId,
-  server: Option<(&Seen, ResetToken)>,
-  planted: Option<Planted>,
-) -> TransportParameters {
-  ours_impl(
-    config,
-    our_id,
-    server,
-    planted == Some(Planted::ServerUsesRetryIdAsFirst),
-  )
-}
-
-#[derive(Copy, Clone)]
-struct Faults {
-  ignore_extra_retry: bool,
-  ignore_missing_retry: bool,
-  allow_cid_shrink: bool,
-  gone_datagram_unchanged: bool,
-}
-
-impl Faults {
-  const NONE: Self = Self {
-    ignore_extra_retry: false,
-    ignore_missing_retry: false,
-    allow_cid_shrink: false,
-    gone_datagram_unchanged: false,
-  };
-}
-
-fn peers_impl(
+/// Decodes and validates the peer's transport parameters against the handshake
+/// CIDs in `seen`. When `is_client` is `true` and 0-RTT early data was
+/// accepted, checks the server's parameters against the remembered limits in
+/// `then` (RFC 9000 §7.3, §7.4.1). A server does not look at `then`; it checks
+/// its own limits with [`Config::keeps`].
+pub(crate) fn peers(
   is_client: bool,
   octets: &[u8],
   seen: &Seen,
   then: Option<&Eight>,
-  faults: Faults,
 ) -> Result<TransportParameters, TransportError> {
   let peer_role = if is_client {
     EndpointRole::Server
@@ -242,52 +163,22 @@ fn peers_impl(
 
     let retry_ok = match (seen.retry_id, tp.retry_source_connection_id()) {
       (Some(expected), Some(got)) => expected == got,
-      (Some(_), None) => faults.ignore_missing_retry,
-      (None, Some(_)) => faults.ignore_extra_retry,
       (None, None) => true,
+      _ => false,
     };
     if !retry_ok {
       return Err(TransportError::TransportParameterError);
     }
-  }
 
-  if let Some(prev) = then {
-    let cur = Eight::of(&tp);
-    if !cur.holds_impl(prev, faults.allow_cid_shrink, faults.gone_datagram_unchanged) {
-      return Err(TransportError::ProtocolViolation);
+    if let Some(prev) = then {
+      let cur = Eight::of(&tp);
+      if !cur.holds(prev) {
+        return Err(TransportError::ProtocolViolation);
+      }
     }
   }
 
   Ok(tp)
-}
-
-/// Decodes and validates the peer's transport parameters against the handshake
-/// CIDs in `seen` and, when 0-RTT early data was accepted, against the
-/// remembered limits in `then` (RFC 9000 §7.3, §7.4.1).
-pub(crate) fn peers(
-  is_client: bool,
-  octets: &[u8],
-  seen: &Seen,
-  then: Option<&Eight>,
-) -> Result<TransportParameters, TransportError> {
-  peers_impl(is_client, octets, seen, then, Faults::NONE)
-}
-
-#[cfg(test)]
-pub(crate) fn peers_planted(
-  is_client: bool,
-  octets: &[u8],
-  seen: &Seen,
-  then: Option<&Eight>,
-  planted: Option<Planted>,
-) -> Result<TransportParameters, TransportError> {
-  let faults = Faults {
-    ignore_extra_retry: planted == Some(Planted::IgnoreExtraRetryId),
-    ignore_missing_retry: planted == Some(Planted::IgnoreMissingRetryId),
-    allow_cid_shrink: planted == Some(Planted::AllowCidLimitShrink),
-    gone_datagram_unchanged: planted == Some(Planted::GoneDatagramUnchanged),
-  };
-  peers_impl(is_client, octets, seen, then, faults)
 }
 
 /// Decodes remembered server transport parameters from an earlier connection

@@ -2681,3 +2681,83 @@ fn sec8_due_ack_every_trigger() {
   assert!(rx.insert(ms(10), 0, true, EcnCodepoint::Ce));
   assert_eq!(rx.ack_due(), AckDue::Immediate);
 }
+
+#[test]
+fn sec3_point4_ecn_pto_fallback_tracks_current_path_and_post_retry_marks() {
+  let mut ecn_pkt = pkt(1200, true);
+  ecn_pkt.ecn = true;
+
+  // After new_path(), unmarked packets must not trip 3-PTO ECN fallback even
+  // though the previous path sent marked packets.
+  let mut rec = new_rec(true, Limits::new());
+  let p0 = rec.sent(ms(0), Space::Data, ecn_pkt);
+  let b0 = encode_ack_buf(&[(p0, p0)], Some(EcnCounts::new(1, 0, 0).unwrap()));
+  rec
+    .handle_ack(
+      ms(20),
+      Space::Data,
+      &decode_ack_buf(&b0),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  assert!(rec.ecn_capable());
+
+  rec.new_path();
+  assert!(rec.ecn_capable());
+  let _ = rec.sent(ms(100), Space::Data, pkt(1200, true));
+  let view = confirmed_view();
+  for _ in 0..3 {
+    let due = rec.deadline(&view).expect("pto deadline");
+    let _ = rec.handle_deadline(due, &view, |_, _| {});
+  }
+  assert!(
+    rec.ecn_capable(),
+    "unmarked new-path packets must not trigger 3-PTO ECN fallback"
+  );
+
+  // Sending a marked packet on the new path arms the 3-PTO fallback again.
+  let _ = rec.sent(ms(10_000), Space::Data, ecn_pkt);
+  for _ in 0..3 {
+    let due = rec.deadline(&view).expect("pto deadline");
+    let _ = rec.handle_deadline(due, &view, |_, _| {});
+  }
+  assert!(
+    !rec.ecn_capable(),
+    "3 PTOs after sending a marked packet on the new path must disable ECN"
+  );
+
+  // After retry(), unmarked Initial packets must not inherit pre-Retry marks.
+  let mut rec2 = new_rec(true, Limits::new());
+  let _ = rec2.sent(ms(0), Space::Initial, ecn_pkt);
+  rec2.retry(|_, _| {});
+  assert!(rec2.ecn_capable());
+  let _ = rec2.sent(ms(10), Space::Initial, pkt(1200, true));
+  let init_view = View {
+    client: true,
+    confirmed: false,
+    keys: [true, false, false],
+    waiting: [None, None],
+    heard: ms(0),
+    may_send: true,
+  };
+  for _ in 0..3 {
+    let due = rec2.deadline(&init_view).expect("initial pto deadline");
+    let _ = rec2.handle_deadline(due, &init_view, |_, _| {});
+  }
+  assert!(
+    rec2.ecn_capable(),
+    "unmarked post-Retry packets must not trigger 3-PTO ECN fallback"
+  );
+
+  let _ = rec2.sent(ms(10_000), Space::Initial, ecn_pkt);
+  for _ in 0..3 {
+    let due = rec2.deadline(&init_view).expect("initial pto deadline");
+    let _ = rec2.handle_deadline(due, &init_view, |_, _| {});
+  }
+  assert!(
+    !rec2.ecn_capable(),
+    "3 PTOs after a post-Retry marked packet must disable ECN"
+  );
+}

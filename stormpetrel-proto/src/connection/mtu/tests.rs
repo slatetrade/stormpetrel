@@ -702,17 +702,18 @@ fn a_gap_of_17_octets_is_tried_again_after_ten_minutes() {
     pn += 1;
     t = t.saturating_add(Duration::from_secs(1));
   }
+  let mut done_at = t;
   for expected in [1_325u16, 1_388, 1_419, 1_435] {
     assert_eq!(m.owed(t), Some(expected));
     m.asked(t, pn, expected);
     m.acked(pn, expected, true);
     assert_eq!(m.look(t), Change::Grown);
+    done_at = t;
     pn += 1;
     t = t.saturating_add(Duration::from_secs(1));
   }
   assert_eq!(m.size(), 1_435);
   assert_eq!(m.owed(t), None);
-  let done_at = t.saturating_sub(Duration::from_secs(1));
 
   // After MTU_AGAIN (600 s), top = 1,452 MUST be tried despite the 17-octet gap,
   // even when look() runs before owed() and across probe retries.

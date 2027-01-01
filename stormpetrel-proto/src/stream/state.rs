@@ -1022,13 +1022,19 @@ impl<B, A: Allocator> Streams<B, A> {
   // ── Receive Window Updates ─────────────────────────────────────────────────
 
   fn credit_connection(&mut self, octets: u64) {
-    if octets == 0 {
-      return;
+    if octets > 0 {
+      self.conn_recv_consumed = self.conn_recv_consumed.saturating_add(octets);
     }
-    self.conn_recv_consumed = self.conn_recv_consumed.saturating_add(octets);
+    self.maybe_update_conn_window();
+  }
+
+  fn maybe_update_conn_window(&mut self) {
     let cap = self.limits.connection_window();
     let target = self.conn_recv_consumed.saturating_add(cap).min(varint::MAX);
     let pending = target.saturating_sub(self.conn_recv_max_data);
+    if pending == 0 {
+      return;
+    }
     let avail = self
       .conn_recv_max_data
       .saturating_sub(self.conn_recv_highest);

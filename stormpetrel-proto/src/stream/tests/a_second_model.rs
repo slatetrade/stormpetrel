@@ -258,13 +258,16 @@ impl SecondModel {
   }
 
   fn credit_conn(&mut self, n: u64) {
-    if n == 0 {
-      return;
-    }
     self.conn_recv_consumed += n;
     let cap = self.limits.connection_window();
-    let target = self.conn_recv_consumed + cap;
+    let target = self
+      .conn_recv_consumed
+      .saturating_add(cap)
+      .min(crate::varint::MAX);
     let pending = target.saturating_sub(self.conn_recv_max_data);
+    if pending == 0 {
+      return;
+    }
     let avail = self
       .conn_recv_max_data
       .saturating_sub(self.conn_recv_highest);
@@ -355,6 +358,8 @@ impl SecondModel {
     }
     s.advance_ready();
     if !direct_at_ready {
+      self.credit_conn(0);
+      self.credit_stream(id);
       return Ok((Vec::new(), false));
     }
     let mut out = Vec::new();

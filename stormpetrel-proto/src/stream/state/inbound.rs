@@ -250,6 +250,8 @@ impl<B, A: Allocator> Streams<B, A> {
       if !slice.is_empty() {
         self.recv_pool.store_slice(&mut s.recv, None, start, slice);
       }
+      self.maybe_update_conn_window();
+      self.maybe_update_stream_window(place, false);
       return Ok(());
     }
     let number = s.attached;
@@ -635,6 +637,15 @@ impl<B, A: Allocator> Streams<B, A> {
         "streams: conn_recv_highest exceeds conn_recv_max_data",
       ));
     }
+    let conn_target = self
+      .conn_recv_consumed
+      .saturating_add(self.limits.connection_window())
+      .min(varint::MAX);
+    if self.conn_recv_highest == self.conn_recv_max_data && conn_target > self.conn_recv_max_data {
+      return Err(Broken::new(
+        "streams: conn_recv window exhausted while credit is owed",
+      ));
+    }
     if self.conn_send_used > self.peer_max_data {
       return Err(Broken::new("streams: conn_send_used exceeds peer_max_data"));
     }
@@ -662,6 +673,20 @@ impl<B, A: Allocator> Streams<B, A> {
         } else if s.recv.highest > s.recv_max_data {
           err = Some(Broken::new(
             "streams: stream recv.highest exceeds recv_max_data",
+          ));
+        } else if !s.recv_ended
+          && !s.stopped_locally
+          && s.recv.final_size.is_none()
+          && s.recv.highest == s.recv_max_data
+          && s
+            .recv
+            .read
+            .saturating_add(s.recv_window_cap)
+            .min(varint::MAX)
+            > s.recv_max_data
+        {
+          err = Some(Broken::new(
+            "streams: stream recv window exhausted while credit is owed",
           ));
         } else if s.recv.final_size.is_some_and(|fs| s.recv.highest > fs) {
           err = Some(Broken::new(

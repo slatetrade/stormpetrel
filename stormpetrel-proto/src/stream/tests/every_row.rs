@@ -1803,3 +1803,213 @@ fn consume_reports_receive_end_without_re_reading_and_takes_empty_end() {
   assert_eq!(s2.consume(sid5, 4), Consumed::new(4, true));
   assert_eq!(s2.consume(sid5, 0), Consumed::ZERO);
 }
+
+fn pump_pair_once(
+  src: &mut Streams<Vec<u8>, Global>,
+  dst: &mut Streams<Vec<u8>, Global>,
+  on: &mut impl FnMut(crate::stream::types::Piece<'_>) -> usize,
+) -> bool {
+  let mut buf = [0u8; 1_225];
+  let mut items = Vec::new();
+  let mut pos = src.write_control(&mut buf, |it| {
+    items.push(it);
+    true
+  });
+  pos += src.write_again(Level::Data, &mut buf[pos..], |it| {
+    items.push(it);
+    true
+  });
+  pos += src.write_new(Level::Data, &mut buf[pos..], |it| {
+    items.push(it);
+    true
+  });
+  if pos == 0 {
+    return false;
+  }
+  let frames: Vec<Frame<'_>> = decode_payload(&buf[..pos])
+    .expect("valid payload")
+    .map(|r| r.expect("valid frame"))
+    .collect();
+  let mut need = crate::stream::Needed::default();
+  for f in &frames {
+    if let Frame::Stream(sf) = f {
+      let sid = StreamId::new(sf.stream_id()).unwrap();
+      dst
+        .make_room(&mut need, sid, sf.offset(), sf.data().len())
+        .unwrap();
+    }
+  }
+  for f in frames {
+    match f {
+      Frame::Stream(sf) => dst.receive(&sf, |p| on(p)).unwrap(),
+      Frame::MaxData(md) => dst.handle_max_data(&md),
+      Frame::MaxStreamData(msd) => dst.handle_max_stream_data(&msd).unwrap(),
+      Frame::MaxStreams(ms) => dst.handle_max_streams(&ms),
+      _ => {}
+    }
+  }
+  for it in items {
+    src.settle(it, Fate::Acked);
+  }
+  #[cfg(feature = "simulation")]
+  {
+    src.check().unwrap();
+    dst.check().unwrap();
+  }
+  true
+}
+
+#[test]
+fn window_update_fires_when_highest_exhausts_stream_or_connection_window() {
+  // Case A: single stream with 64 KiB window; 30,000 octets consumed (below
+  // half-window threshold), then a 40,000-octet message buffered unread while
+  // waiting for the full unit. Exhausting the 64 KiB stream window must push
+  // MAX_STREAM_DATA for the owed 30,000 octets so the sender finishes.
+  let ls = Limits::new()
+    .with_stream_window(65_536)
+    .with_connection_window(1 << 20);
+  let lc = Limits::new()
+    .with_stream_window(4 << 20)
+    .with_connection_window(16 << 20);
+  let mut c: Streams<Vec<u8>, Global> = Streams::new_in(true, lc, Global);
+  let mut s: Streams<Vec<u8>, Global> = Streams::new_in(false, ls, Global);
+  c.peer_limits(peer_limits_for(
+    ls.connection_window(),
+    ls.stream_window(),
+    u64::from(ls.max_peer_bidi_streams()),
+    u64::from(ls.max_peer_uni_streams()),
+    None,
+  ))
+  .unwrap();
+  s.peer_limits(peer_limits_for(
+    lc.connection_window(),
+    lc.stream_window(),
+    u64::from(lc.max_peer_bidi_streams()),
+    u64::from(lc.max_peer_uni_streams()),
+    None,
+  ))
+  .unwrap();
+  let sid = c.open(StreamDir::Bidi).unwrap();
+  let first = 30_000usize;
+  let unit = 40_000usize;
+  let total = first + unit;
+  let mut queued = 0usize;
+  let mut want = first;
+  loop {
+    while queued < total {
+      let room = c.send_room(sid).octets();
+      if room == 0 {
+        break;
+      }
+      let take = (room as usize).min(total - queued).min(16_384);
+      c.send(sid, vec![0xaa; take]).unwrap();
+      queued += take;
+    }
+    let mut moved = false;
+    while pump_pair_once(&mut c, &mut s, &mut |p| {
+      let t = p.octets.len().min(want);
+      want -= t;
+      t
+    }) {
+      moved = true;
+    }
+    while pump_pair_once(&mut s, &mut c, &mut |_| 0) {
+      moved = true;
+    }
+    let snap = s.inspect_stream(sid).unwrap();
+    if snap.recv_ready.saturating_sub(snap.recv_read) >= unit as u64 {
+      let consumed = s.consume(sid, unit);
+      assert_eq!(consumed, Consumed::new(unit, false));
+      break;
+    }
+    assert!(
+      moved,
+      "single stream stalled with {} of {} octets queued",
+      queued, total
+    );
+  }
+  assert_eq!(queued, total);
+
+  // Case B: connection window exhausted by four unread request streams after
+  // an encoder stream consumed 30,000 octets (below threshold). A subsequent
+  // 100-octet encoder update must not stall behind the owed connection credit.
+  let ls2 = Limits::new();
+  let lc2 = Limits::new()
+    .with_stream_window(4 << 20)
+    .with_connection_window(16 << 20);
+  let mut c2: Streams<Vec<u8>, Global> = Streams::new_in(true, lc2, Global);
+  let mut s2: Streams<Vec<u8>, Global> = Streams::new_in(false, ls2, Global);
+  c2.peer_limits(peer_limits_for(
+    ls2.connection_window(),
+    ls2.stream_window(),
+    u64::from(ls2.max_peer_bidi_streams()),
+    u64::from(ls2.max_peer_uni_streams()),
+    None,
+  ))
+  .unwrap();
+  s2.peer_limits(peer_limits_for(
+    lc2.connection_window(),
+    lc2.stream_window(),
+    u64::from(lc2.max_peer_bidi_streams()),
+    u64::from(lc2.max_peer_uni_streams()),
+    None,
+  ))
+  .unwrap();
+  let enc = c2.open(StreamDir::Uni).unwrap();
+  let reqs = [
+    c2.open(StreamDir::Bidi).unwrap(),
+    c2.open(StreamDir::Bidi).unwrap(),
+    c2.open(StreamDir::Bidi).unwrap(),
+    c2.open(StreamDir::Bidi).unwrap(),
+  ];
+  let mut enc_taken = 0usize;
+  let feed = |c: &mut Streams<Vec<u8>, Global>,
+              s: &mut Streams<Vec<u8>, Global>,
+              targets: &mut [(StreamId, usize)],
+              taken: &mut usize| {
+    loop {
+      for (id, left) in targets.iter_mut() {
+        while *left > 0 {
+          let room = c.send_room(*id).octets();
+          if room == 0 {
+            break;
+          }
+          let take = (room as usize).min(*left).min(16_384);
+          c.send(*id, vec![0xbb; take]).unwrap();
+          *left -= take;
+        }
+      }
+      let mut moved = false;
+      while pump_pair_once(c, s, &mut |p| {
+        if p.stream == enc {
+          *taken += p.octets.len();
+          p.octets.len()
+        } else {
+          0
+        }
+      }) {
+        moved = true;
+      }
+      while pump_pair_once(s, c, &mut |_| 0) {
+        moved = true;
+      }
+      if !moved {
+        break;
+      }
+    }
+  };
+  let mut phase1 = [(enc, 30_000)];
+  feed(&mut c2, &mut s2, &mut phase1, &mut enc_taken);
+  assert_eq!(enc_taken, 30_000);
+  let mut phase2 = [
+    (reqs[0], 520_000),
+    (reqs[1], 520_000),
+    (reqs[2], 520_000),
+    (reqs[3], 520_000),
+  ];
+  feed(&mut c2, &mut s2, &mut phase2, &mut enc_taken);
+  let mut phase3 = [(enc, 100)];
+  feed(&mut c2, &mut s2, &mut phase3, &mut enc_taken);
+  assert_eq!(phase3[0].1, 0);
+  assert_eq!(enc_taken, 30_100);
+}

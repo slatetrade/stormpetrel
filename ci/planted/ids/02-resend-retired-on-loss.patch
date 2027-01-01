@@ -1,0 +1,12 @@
+diff --git a/stormpetrel-proto/src/connection/ids.rs b/stormpetrel-proto/src/connection/ids.rs
+index c187f9f..8245f2c 100644
+--- a/stormpetrel-proto/src/connection/ids.rs
++++ b/stormpetrel-proto/src/connection/ids.rs
+@@ -304,7 +304,6 @@ impl Ids {
+           return Err(TransportError::ProtocolViolation);
+         }
+         let retired_id = slot.id;
+-        *slot = OurSlot::EMPTY;
+         self.push_retired_our(retired_id);
+         return Ok(());
+       }

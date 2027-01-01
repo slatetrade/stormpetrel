@@ -1046,3 +1046,127 @@ fn model_matches_nobody_10000_seeds_200_steps() {
     }
   }
 }
+
+#[test]
+fn version_negotiation_copies_incoming_scid_to_dcid() {
+  let mut nobody = Nobody::new();
+  let crypto = plain_crypto();
+  let dcid = [0x10u8, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17];
+  let scid = [0xa0u8, 0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9];
+  let dgram = make_unknown_version_datagram(0xface_b00c, &dcid, &scid, 1_200, true);
+  let mut out = [0u8; 1_500];
+
+  let len = nobody.answer(
+    Time::from_nanos(1_000),
+    &dgram,
+    8,
+    &crypto,
+    |buf| buf.fill(0x20),
+    &mut out,
+  );
+  assert!(len > 0);
+  let (consumed, parsed) = decode_packet(&out[..len], 8).unwrap();
+  assert_eq!(consumed, len);
+  let ProtectedPacket::VersionNegotiation(vn) = parsed else {
+    panic!("expected VersionNegotiation, got {parsed:?}");
+  };
+  assert_eq!(vn.dcid(), scid.as_slice());
+}
+
+#[test]
+fn version_negotiation_copies_incoming_dcid_to_scid() {
+  let mut nobody = Nobody::new();
+  let crypto = plain_crypto();
+  let dcid = [0x31u8, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39];
+  let scid = [0xc1u8, 0xc2, 0xc3, 0xc4];
+  let dgram = make_unknown_version_datagram(0xface_b00c, &dcid, &scid, 1_200, true);
+  let mut out = [0u8; 1_500];
+
+  let len = nobody.answer(
+    Time::from_nanos(2_000),
+    &dgram,
+    8,
+    &crypto,
+    |buf| buf.fill(0x30),
+    &mut out,
+  );
+  assert!(len > 0);
+  let (consumed, parsed) = decode_packet(&out[..len], 8).unwrap();
+  assert_eq!(consumed, len);
+  let ProtectedPacket::VersionNegotiation(vn) = parsed else {
+    panic!("expected VersionNegotiation, got {parsed:?}");
+  };
+  assert_eq!(vn.scid(), dcid.as_slice());
+}
+
+#[test]
+fn version_negotiation_ignores_v1_cid_length_limits() {
+  let mut nobody = Nobody::new();
+  let crypto = plain_crypto();
+  let mut out = [0u8; 1_500];
+
+  for (dcid_len, scid_len) in [
+    (0usize, 0usize),
+    (0, 255),
+    (255, 0),
+    (3, 5),
+    (7, 21),
+    (21, 7),
+    (64, 128),
+    (255, 255),
+  ] {
+    let dcid: Vec<u8> = (0..dcid_len).map(|i| (i as u8).wrapping_mul(5)).collect();
+    let scid: Vec<u8> = (0..scid_len).map(|i| (i as u8).wrapping_add(11)).collect();
+    let dgram = make_unknown_version_datagram(0x0000_0002, &dcid, &scid, 1_200, false);
+
+    let len = nobody.answer(
+      Time::from_nanos(3_000),
+      &dgram,
+      8,
+      &crypto,
+      |buf| buf.fill(0x44),
+      &mut out,
+    );
+    assert_eq!(len, 15 + dcid_len + scid_len);
+    let (consumed, parsed) = decode_packet(&out[..len], 8).unwrap();
+    assert_eq!(consumed, len);
+    let ProtectedPacket::VersionNegotiation(vn) = parsed else {
+      panic!("expected VersionNegotiation, got {parsed:?}");
+    };
+    assert_eq!(vn.dcid(), scid.as_slice());
+    assert_eq!(vn.scid(), dcid.as_slice());
+  }
+}
+
+#[test]
+fn single_datagram_emits_at_most_one_version_negotiation() {
+  let mut nobody = Nobody::new();
+  let crypto = plain_crypto();
+  let p1 = make_unknown_version_datagram(0x0000_0002, &[0x11; 8], &[0x22; 8], 600, true);
+  let p2 = make_unknown_version_datagram(0x0000_0003, &[0x33; 8], &[0x44; 8], 600, true);
+  let mut coalesced = Vec::with_capacity(p1.len() + p2.len());
+  coalesced.extend_from_slice(&p1);
+  coalesced.extend_from_slice(&p2);
+  assert_eq!(coalesced.len(), 1_200);
+
+  let mut out = [0u8; 1_500];
+  let len = nobody.answer(
+    Time::from_nanos(4_000),
+    &coalesced,
+    8,
+    &crypto,
+    |buf| buf.fill(0x55),
+    &mut out,
+  );
+  // Exactly one Version Negotiation packet (for the leading unknown-version packet),
+  // carrying two 4-byte versions (GREASE + v1) and no second packet behind it.
+  assert_eq!(len, 15 + 8 + 8);
+  let (consumed, parsed) = decode_packet(&out[..len], 8).unwrap();
+  assert_eq!(consumed, len);
+  let ProtectedPacket::VersionNegotiation(vn) = parsed else {
+    panic!("expected VersionNegotiation, got {parsed:?}");
+  };
+  assert_eq!(vn.dcid(), &[0x22; 8]);
+  assert_eq!(vn.scid(), &[0x11; 8]);
+  assert_eq!(vn.supported_versions().count(), 2);
+}

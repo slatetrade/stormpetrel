@@ -4050,9 +4050,13 @@ fn newreno_recovery_single_cut_across_flights_and_post_exit_old_loss() {
   .unwrap();
   assert_eq!(rec.window(), 6_000);
 
-  // Send post-recovery pn 7 at 86 ms (> 85 ms); ACK pn 7 at 126 ms -> exits recovery and
-  // accumulates 1_200 acked_bytes while pn 6 (age 42 ms < 45 ms) arms loss timer at 129 ms.
+  // Fill the 6_000-byte cwnd (pn 6 + 4 post-recovery packets pn 7..=10) at 86 ms so the round
+  // is window-limited, then ACK pn 7 at 126 ms -> exits recovery and accumulates 1_200
+  // acked_bytes while pn 6 (age 42 ms < 45 ms) arms the loss timer at 129 ms.
   let p7 = rec.sent(ms(86), Space::Data, pkt(1_200, true));
+  let p8 = rec.sent(ms(86), Space::Data, pkt(1_200, true));
+  let _p9 = rec.sent(ms(86), Space::Data, pkt(1_200, true));
+  let _p10 = rec.sent(ms(86), Space::Data, pkt(1_200, true));
   ack_ranges_at(
     &mut rec,
     ms(126),
@@ -4070,24 +4074,15 @@ fn newreno_recovery_single_cut_across_flights_and_post_exit_old_loss() {
   let _ = rec.handle_deadline(ms(129), &view, |_, _| {});
   assert_eq!(rec.window(), 6_000);
 
-  // Fill the full 6_000-byte cwnd (5 packets -> window_limited) and ACK 4 of them (4_800 B):
-  // 1_200 preserved + 4_800 = 6_000 -> grows to 7_200!
-  let mut lo = 0u64;
-  let mut hi = 0u64;
-  for k in 0..5u64 {
-    let pn = rec.sent(ms(130), Space::Data, pkt(1_200, true));
-    if k == 0 {
-      lo = pn;
-    }
-    if k == 3 {
-      hi = pn;
-    }
-  }
+  // Refill the 6_000-byte cwnd (pn 8..=10 still in flight + pn 11..=12 -> window_limited) and
+  // ACK 4 packets pn 8..=11 (4_800 B): 1_200 preserved + 4_800 = 6_000 -> grows to 7_200!
+  let p11 = rec.sent(ms(130), Space::Data, pkt(1_200, true));
+  let _p12 = rec.sent(ms(130), Space::Data, pkt(1_200, true));
   ack_ranges_at(
     &mut rec,
     ms(170),
     Space::Data,
-    &[(lo, hi)],
+    &[(p8, p11)],
     None,
     Duration::ZERO,
     true,

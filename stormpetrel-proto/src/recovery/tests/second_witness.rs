@@ -758,7 +758,8 @@ impl VerbatimRfc9002 {
     if self.guarded_mode {
       let last_now = self.last_event_time;
       for sp in &mut self.spaces {
-        sp.sent_packets.retain(|_, p| p.in_flight);
+        sp.sent_packets
+          .retain(|_, p| p.in_flight || !p.current_path);
         for p in sp.sent_packets.values_mut() {
           p.current_path = false;
           p.in_flight = false;

@@ -1,13 +1,18 @@
 //! Benchmark hooks for private `recovery`, `received` and `keys` modules (W12 perf).
 //! Doc-hidden and exempt from semver.
 
-use core::time::Duration;
+use core::{
+  net::{IpAddr, Ipv4Addr, SocketAddr},
+  time::Duration,
+};
 use std::{alloc::Global, vec::Vec};
 
 use crate::{
   cid::ConnectionId,
+  endpoint::table::{TOKENS_EACH, Table},
   frame::{AckFrame, AckRange, Frame, StreamDir, StreamFrame, decode_frame, encode_ack},
   keys::{
+    ResetToken,
     hollow::{Hollow, HollowKeys},
     levels::Levels,
     protect::Purpose,
@@ -483,5 +488,107 @@ impl BenchKeys {
       packet,
     );
     opened.map_or(0, |opened| opened.payload().len())
+  }
+}
+
+/// Zero-allocation endpoint lookup table benchmark harness.
+pub struct BenchTable {
+  table: Table<Global>,
+  find_ids: Vec<[u8; 8]>,
+}
+
+impl BenchTable {
+  /// Pre-populates a table with `count` connections, each holding 3 IDs, a
+  /// first-packet entry, and 3 reset tokens.
+  pub fn populated(count: u32) -> Option<Self> {
+    let mut table = Table::new_in(count, [0x24; 16], Global).ok()?;
+    let mut find_ids = Vec::new();
+    let _ = find_ids.try_reserve_exact(count as usize);
+    for i in 0..count {
+      let h = table.open()?;
+      let b = i.to_le_bytes();
+      let id0 = [b[0], b[1], b[2], b[3], 0x10, 0x20, 0x30, 0x00];
+      let id1 = [b[0], b[1], b[2], b[3], 0x10, 0x20, 0x30, 0x01];
+      let id2 = [b[0], b[1], b[2], b[3], 0x10, 0x20, 0x30, 0x02];
+      let first_id = [b[0], b[1], b[2], b[3], 0xaa, 0xbb, 0xcc, 0xdd];
+      if let Ok(c) = ConnectionId::from_slice(&id0) {
+        let _ = table.add_id(h, &c);
+      }
+      if let Ok(c) = ConnectionId::from_slice(&id1) {
+        let _ = table.add_id(h, &c);
+      }
+      if let Ok(c) = ConnectionId::from_slice(&id2) {
+        let _ = table.add_id(h, &c);
+      }
+      let peer = SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(10, (i >> 16) as u8, (i >> 8) as u8, i as u8)),
+        40_000u16.wrapping_add((i & 0x3fff) as u16),
+      );
+      if let Ok(c) = ConnectionId::from_slice(&first_id) {
+        let _ = table.set_first(h, peer, &c);
+      }
+      let t0 = ResetToken::new([b[0], b[1], b[2], b[3], 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+      let t1 = ResetToken::new([b[0], b[1], b[2], b[3], 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+      let t2 = ResetToken::new([b[0], b[1], b[2], b[3], 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+      let toks: [Option<ResetToken>; TOKENS_EACH] = [Some(t0), Some(t1), Some(t2)];
+      table.set_tokens(h, toks);
+      find_ids.push(id0);
+    }
+    Some(Self { table, find_ids })
+  }
+
+  /// Creates an empty table with capacity `most` for open/close churn benchmarks.
+  pub fn empty(most: u32) -> Option<Self> {
+    let table = Table::new_in(most, [0x42; 16], Global).ok()?;
+    Some(Self {
+      table,
+      find_ids: Vec::new(),
+    })
+  }
+
+  /// Runs `n` `find_id` lookups across the pre-populated table.
+  #[inline]
+  pub fn run_find(&self, n: usize) -> u64 {
+    let len = self.find_ids.len();
+    if len == 0 {
+      return 0;
+    }
+    let mut acc = 0u64;
+    let mut idx = 0usize;
+    for _ in 0..n {
+      if let Some(id) = self.find_ids.get(idx)
+        && let Some(h) = self.table.find_id(id)
+      {
+        acc = acc.wrapping_add(u64::from(h.place()));
+      }
+      idx = idx.saturating_add(7);
+      if idx >= len {
+        idx = idx.saturating_sub(len);
+      }
+    }
+    acc
+  }
+
+  /// Runs `n` open -> add_id -> set_first -> set_tokens -> close cycles.
+  #[inline]
+  pub fn run_open_close(&mut self, n: usize) -> u64 {
+    let mut acc = 0u64;
+    let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 5000);
+    for i in 0..n {
+      if let Some(h) = self.table.open() {
+        let b = (i as u32).to_le_bytes();
+        let id = [b[0], b[1], b[2], b[3], 1, 2, 3, 4];
+        if let Ok(cid) = ConnectionId::from_slice(&id) {
+          let _ = self.table.add_id(h, &cid);
+          let _ = self.table.set_first(h, peer, &cid);
+        }
+        let tok = ResetToken::new([b[0], b[1], b[2], b[3], 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        self.table.set_tokens(h, [Some(tok), None, None]);
+        if self.table.close(h) {
+          acc = acc.wrapping_add(1);
+        }
+      }
+    }
+    acc
   }
 }

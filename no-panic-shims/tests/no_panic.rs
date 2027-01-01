@@ -42,11 +42,11 @@ use stormpetrel_proto::{
   TransportParameters, TruncatedDetail, VERSION_1, VersionNegotiationHeader,
   frame::{ack_encoded_len, decode_frame, decode_payload, encode_ack},
   no_panic_internals::{
-    NoPanicKeys, NoPanicRecovery, NoPanicStreams, RESET_CHANCE, keys_move_on, keys_open, keys_seal,
-    received_insert_and_write, recovery_handle_ack, recovery_handle_deadline,
+    NoPanicKeys, NoPanicRecovery, NoPanicStreams, NoPanicTable, RESET_CHANCE, keys_move_on,
+    keys_open, keys_seal, received_insert_and_write, recovery_handle_ack, recovery_handle_deadline,
     recovery_lifecycle_ops, recovery_sent, reset_write_and_find, retry_write_and_check,
-    streams_receive, streams_settle, streams_write_control, streams_write_octets, token_read,
-    token_write,
+    streams_receive, streams_settle, streams_write_control, streams_write_octets, table_packet_ops,
+    token_read, token_write,
   },
   packet::{decode_datagram, decode_packet, decode_unprotected_long, decode_unprotected_short},
   packet_number, transport_params, varint,
@@ -1174,6 +1174,40 @@ fn tokens_retries_and_resets_are_panic_free() {
     ),
     1
   );
+}
+
+// ── Endpoint Table ───────────────────────────────────────────────────────────
+
+no_panic_shim! {
+  fn shim_table_packet_ops(
+    table: &mut NoPanicTable,
+    place: u32,
+    generation: u32,
+    peer: SocketAddr,
+    id_bytes: &[u8],
+    token_bytes: [u8; 16],
+    op: u8,
+  ) -> u64 {
+    table_packet_ops(table, place, generation, peer, id_bytes, token_bytes, op)
+  }
+}
+
+#[test]
+fn table_is_panic_free() {
+  let mut table = NoPanicTable::new(8, [0x42; 16]).expect("table allocates");
+  let peer = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 5000));
+  let id = [1u8, 2, 3, 4, 5, 6, 7, 8];
+  for op in 0u8..16 {
+    black_box(shim_table_packet_ops(
+      black_box(&mut table),
+      black_box(0),
+      black_box(0),
+      black_box(peer),
+      black_box(id.as_slice()),
+      black_box([op; 16]),
+      black_box(op),
+    ));
+  }
 }
 
 // ── the lie-check: this file's own guard against going vacuous ────────────────

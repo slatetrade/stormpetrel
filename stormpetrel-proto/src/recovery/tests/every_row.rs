@@ -2063,6 +2063,89 @@ fn sec4_owed_two_probes_when_single_space_active_and_one_each_when_both() {
 }
 
 #[test]
+fn sec4_owed_client_probes_data_alongside_single_handshake_space() {
+  // 1. Client Finished (Handshake) and 1-RTT request (Data) lost together at
+  //    50 ms on a 50 ms RTT (25 ms one-way) path: PTO fires at 200 ms with
+  //    [0, 1, 1], so the request reaches the server at 225 ms (175 ms elapsed,
+  //    one full RTT ahead of 225 ms elapsed under [0, 2, 0]).
+  let mut rec = new_rec(true, Limits::new());
+  let owd_ms = 25u64;
+  let _ = rec.sent(ms(0), Space::Initial, pkt(1200, true));
+  let init_ack = encode_ack_buf(&[(0, 0)], None);
+  rec
+    .handle_ack(
+      ms(50),
+      Space::Initial,
+      &decode_ack_buf(&init_ack),
+      Duration::ZERO,
+      false,
+      |_, _| {},
+    )
+    .unwrap();
+  rec.discard(Space::Initial, |_, _| {});
+  assert_eq!(rec.rtt(), Duration::from_millis(50));
+  assert_eq!(rec.rtt_var(), Duration::from_millis(25));
+
+  // Finished + request leave at 50 ms and are both dropped on the wire.
+  let sent_at = 50u64;
+  assert!(rec.item(Space::Handshake, 1));
+  let _ = rec.sent(ms(sent_at), Space::Handshake, pkt(100, true));
+  assert!(rec.item(Space::Data, 2));
+  let _ = rec.sent(ms(sent_at), Space::Data, pkt(1200, true));
+
+  let view = View {
+    client: true,
+    confirmed: false,
+    keys: [false, true, true],
+    waiting: [None, None],
+    heard: ms(sent_at),
+    may_send: true,
+  };
+  // base_pto = 50 + 4 * 25 = 150 ms -> deadline at 200 ms.
+  let due = rec.deadline(&view).expect("handshake PTO");
+  assert_eq!(due, ms(200));
+  let owed = rec.handle_deadline(due, &view, |_, _| {});
+  assert_eq!(owed.get(Space::Initial), 0);
+  assert_eq!(owed.get(Space::Handshake), 1);
+  assert_eq!(owed.get(Space::Data), 1);
+  let request_elapsed_ms = due.as_nanos() / 1_000_000 + owd_ms - sent_at;
+  assert_eq!(request_elapsed_ms, 175);
+
+  // 2. Early data (0-RTT) alongside Initial alone -> [1, 0, 1].
+  let mut r_early = new_rec(true, Limits::new());
+  let _ = r_early.sent(ms(0), Space::Initial, pkt(1200, true));
+  let _ = r_early.sent(ms(0), Space::Data, pkt(1200, true));
+  let mut v_early = base_view(true, false);
+  v_early.keys = [true, false, true];
+  let due_early = r_early.deadline(&v_early).unwrap();
+  let owed_early = r_early.handle_deadline(due_early, &v_early, |_, _| {});
+  assert_eq!(owed_early.get(Space::Initial), 1);
+  assert_eq!(owed_early.get(Space::Handshake), 0);
+  assert_eq!(owed_early.get(Space::Data), 1);
+
+  // 3. When both Initial and Handshake have work, stays [1, 1, 0].
+  let _ = r_early.sent(ms(10), Space::Handshake, pkt(1200, true));
+  v_early.keys = [true, true, true];
+  let due_both = r_early.deadline(&v_early).unwrap();
+  let owed_both = r_early.handle_deadline(due_both, &v_early, |_, _| {});
+  assert_eq!(owed_both.get(Space::Initial), 1);
+  assert_eq!(owed_both.get(Space::Handshake), 1);
+  assert_eq!(owed_both.get(Space::Data), 0);
+
+  // 4. Server stays [0, 2, 0] before confirmation even with 0.5-RTT Data in flight.
+  let mut r_srv = new_rec(false, Limits::new());
+  let _ = r_srv.sent(ms(0), Space::Handshake, pkt(1200, true));
+  let _ = r_srv.sent(ms(0), Space::Data, pkt(1200, true));
+  let mut v_srv = base_view(false, false);
+  v_srv.keys = [false, true, true];
+  let due_srv = r_srv.deadline(&v_srv).unwrap();
+  let owed_srv = r_srv.handle_deadline(due_srv, &v_srv, |_, _| {});
+  assert_eq!(owed_srv.get(Space::Initial), 0);
+  assert_eq!(owed_srv.get(Space::Handshake), 2);
+  assert_eq!(owed_srv.get(Space::Data), 0);
+}
+
+#[test]
 fn sec4_row4_client_anti_deadlock_and_not_confirmed_until_flag() {
   let mut rec = new_rec(true, Limits::new());
   let mut view = base_view(true, false);

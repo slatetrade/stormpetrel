@@ -1398,13 +1398,16 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     if view.confirmed {
       return Owed { counts: [0, 0, 2] };
     }
-    let [k_init, k_hs, _] = view.keys;
+    let [k_init, k_hs, k_data] = view.keys;
     let [w_init, w_hs] = view.waiting;
     let has_init = k_init && (self.space(Space::Initial).eliciting > 0 || w_init.is_some());
     let has_hs = k_hs && (self.space(Space::Handshake).eliciting > 0 || w_hs.is_some());
+    let has_data = view.client && k_data && self.space(Space::Data).eliciting > 0;
     match (has_init, has_hs) {
       (true, true) => Owed { counts: [1, 1, 0] },
+      (true, false) if has_data => Owed { counts: [1, 0, 1] },
       (true, false) => Owed { counts: [2, 0, 0] },
+      (false, true) if has_data => Owed { counts: [0, 1, 1] },
       (false, true) => Owed { counts: [0, 2, 0] },
       (false, false) if k_hs => Owed { counts: [0, 1, 0] },
       (false, false) if k_init => Owed { counts: [1, 0, 0] },

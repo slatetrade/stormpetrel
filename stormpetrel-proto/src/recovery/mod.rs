@@ -766,10 +766,22 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
   }
 
   /// Prepares `space` before sending an owed PTO probe.
-  pub(crate) fn probe(&mut self, space: Space, waits: bool, mut settle: impl FnMut(T, Fate)) {
+  ///
+  /// Returns `true` when `space` has room for at least one packet record and
+  /// one item, or `false` if the ring is empty and the allocator refused to
+  /// grow it (in which case the caller must not send a probe in `space`).
+  #[must_use]
+  pub(crate) fn probe(
+    &mut self,
+    space: Space,
+    waits: bool,
+    mut settle: impl FnMut(T, Fate),
+  ) -> bool {
+    let mut has_room = false;
     loop {
       let sp = self.space_mut(space);
       if sp.packets.has_places(1) && sp.items.has_places(1) {
+        has_room = true;
         break;
       }
       let Some(&front) = sp.packets.get(0) else {
@@ -794,9 +806,12 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       }
       self.space_mut(space).drain_settled();
     }
+    if !has_room {
+      return false;
+    }
 
     if waits {
-      return;
+      return true;
     }
     let mut stole = false;
     let sp = self.space_mut(space);
@@ -836,6 +851,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     }
     #[cfg(not(feature = "simulation"))]
     let _ = stole;
+    true
   }
 
   /// Processes an incoming `ACK` frame in `space` (RFC 9002 Appendix A.7,

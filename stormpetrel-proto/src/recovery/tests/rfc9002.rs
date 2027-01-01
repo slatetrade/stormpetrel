@@ -630,11 +630,11 @@ fn recovery_matches_rfc9002_model_over_10_000_histories() {
         if eliciting && rec.ring_packets_len(space) >= model.cap_pkts[space.index()] {
           // Divergence #4: probe eviction frees a slot without cutting window.
           let mut rec_lost = Vec::new();
-          rec.probe(space, true, |pn, fate| {
+          assert!(rec.probe(space, true, |pn, fate| {
             if fate == Fate::Lost {
               rec_lost.push(u64::from(pn));
             }
-          });
+          }));
           let mod_lost = model.probe_evict(space);
           assert_eq!(rec_lost, mod_lost, "seed={seed} probe evict mismatch");
         }

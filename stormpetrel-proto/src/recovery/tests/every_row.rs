@@ -59,7 +59,7 @@ fn sec2_lazy_new_grows_via_room_item_and_probe() {
   let pn0 = rec.sent(ms(0), Space::Data, pkt(1200, true));
   assert_eq!(pn0, 0);
   assert_eq!(rec.in_flight(), 1200);
-  rec.probe(Space::Handshake, true, |_, _| {});
+  assert!(rec.probe(Space::Handshake, true, |_, _| {}));
   let pn_h = rec.sent(ms(1), Space::Handshake, pkt(1200, true));
   assert_eq!(pn_h, 0);
   assert_eq!(rec.in_flight(), 2400);
@@ -183,7 +183,7 @@ fn sec2_probe_evicts_full_ring_without_cutting_window_and_steals_items() {
 
   // Full ring + waits=true: evicts oldest (pkt 0, item 10) without touching window.
   let mut log = Vec::new();
-  rec.probe(Space::Data, true, collect_fates(&mut log));
+  assert!(rec.probe(Space::Data, true, collect_fates(&mut log)));
   assert_eq!(log, [(10, Fate::Lost)]);
   assert_eq!(rec.window(), w0);
   assert_eq!(rec.ring_packets_len(Space::Data), 31);
@@ -192,7 +192,7 @@ fn sec2_probe_evicts_full_ring_without_cutting_window_and_steals_items() {
   // Room exists + waits=false: steals oldest remaining packet's items (pkt 1, item 11),
   // keeping pkt 1's record in flight.
   log.clear();
-  rec.probe(Space::Data, false, collect_fates(&mut log));
+  assert!(rec.probe(Space::Data, false, collect_fates(&mut log)));
   assert_eq!(log, [(11, Fate::Lost)]);
   assert_eq!(rec.ring_packets_len(Space::Data), 31);
   assert_eq!(rec.in_flight(), 31 * 1200);

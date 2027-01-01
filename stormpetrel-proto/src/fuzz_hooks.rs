@@ -235,7 +235,7 @@ pub fn fuzz_recovery(data: &[u8]) -> Result<(), &'static str> {
       }
       7 => {
         let Some(b) = cur.u8() else { break };
-        rec.probe(space_of(b), (b & 0x80) != 0, |id, _| tracker.settle(id));
+        let _ = rec.probe(space_of(b), (b & 0x80) != 0, |id, _| tracker.settle(id));
       }
       8 => {
         let Some(b) = cur.u8() else { break };

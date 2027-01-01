@@ -382,7 +382,7 @@ fn recovery_all_marks_are_reachable_and_named() {
     );
   }
   assert_eq!(rec2.ring_packets_len(Space::Data), 32);
-  rec2.probe(Space::Data, false, |_, _| {});
+  assert!(rec2.probe(Space::Data, false, |_, _| {}));
 
   // Fire PTO.
   let view2 = View {

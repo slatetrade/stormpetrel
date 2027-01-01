@@ -188,8 +188,9 @@ fn simulate(alg: CongestionAlgorithm, line: LineSpec, seed: u64) -> f64 {
         }
         let owed = rec.handle_deadline(now, &view, |_, _| {});
         for _ in 0..owed.get(Space::Data) {
-          rec.probe(Space::Data, true, |_, _| {});
-          send_one(&mut rec, now_ns, &mut free_ns, &mut rng, &mut q, &mut seq);
+          if rec.probe(Space::Data, true, |_, _| {}) {
+            send_one(&mut rec, now_ns, &mut free_ns, &mut rng, &mut q, &mut seq);
+          }
         }
         send_burst(
           &mut rec,

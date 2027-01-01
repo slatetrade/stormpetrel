@@ -31,6 +31,10 @@ alloc = []
 simulation = []
 # Internal: exposes `pub(crate)` leaf forwarders for `no-panic-shims`. Implies `std`.
 test-no-panic = ["std"]
+# Internal: exposes `pub(crate)` benchmark hooks for workspace `perf`.
+__bench = []
+# Internal: exposes `pub(crate)` arena-gate hooks for `tests/no_global_alloc.rs`.
+__alloc_gate = []
 
 [dependencies]
 thiserror.workspace = true
@@ -38,6 +42,10 @@ derive_more.workspace = true
 
 [dev-dependencies]
 proptest = "1"
+
+[[test]]
+name = "no_global_alloc"
+required-features = ["__alloc_gate"]
 
 [package.metadata.docs.rs]
 all-features = true

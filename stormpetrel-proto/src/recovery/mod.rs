@@ -179,6 +179,7 @@ struct InSpace<T, A: Allocator> {
   quiet: Option<(u64, Time, bool)>,
   marked: u64,
   counted: EcnCounts,
+  discarded: bool,
 }
 
 impl<T: Copy + Default, A: Allocator> InSpace<T, A> {
@@ -199,6 +200,7 @@ impl<T: Copy + Default, A: Allocator> InSpace<T, A> {
       quiet: None,
       marked: 0,
       counted: EcnCounts::ZERO,
+      discarded: false,
     }
   }
 
@@ -1556,11 +1558,15 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.in_flight = self.in_flight.saturating_sub(removed);
     if space != Space::Data {
       let sp = self.space_mut(space);
+      let already_discarded = sp.discarded;
+      sp.discarded = true;
       sp.largest_acked = None;
       sp.skipped = None;
       sp.packets.release();
       sp.items.release();
-      self.pto_count = 0;
+      if !already_discarded {
+        self.pto_count = 0;
+      }
     } else {
       self.quiet_marks.clear();
     }
@@ -1576,6 +1582,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       let sp = self.space_mut(space);
       let _ = sp.clear_with_fate(Fate::Lost, &mut settle);
       sp.largest_acked = None;
+      sp.discarded = false;
     }
     self.handshake_acked = false;
     self.old_path_until = None;
@@ -1795,6 +1802,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       h.write_u64(sp.counted.ect0());
       h.write_u64(sp.counted.ect1());
       h.write_u64(sp.counted.ecn_ce());
+      h.write_bool(sp.discarded);
     }
     h.finish()
   }
@@ -1827,6 +1835,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       sp.quiet = None;
       sp.marked = 0;
       sp.counted = EcnCounts::ZERO;
+      sp.discarded = false;
     }
     self.pto_count = 0;
     self.handshake_acked = false;

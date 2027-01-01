@@ -281,6 +281,44 @@ fn sec2_discard_releases_handshake_ring_memory_and_keeps_data() {
 }
 
 #[test]
+fn sec2_discard_of_already_dead_space_preserves_pto_count() {
+  let mut rec = new_rec(false, Limits::new());
+  let _ = rec.sent(ms(0), Space::Initial, pkt(1200, true));
+  let _ = rec.sent(ms(5), Space::Handshake, pkt(1200, true));
+
+  // First discard of Initial resets pto_count.
+  let mut view = base_view(false, false);
+  view.keys = [true, true, false];
+  let due1 = rec.deadline(&view).unwrap();
+  let _ = rec.handle_deadline(due1, &view, |_, _| {});
+  assert_eq!(rec.pto_count(), 1);
+  rec.discard(Space::Initial, |_, _| {});
+  assert_eq!(rec.pto_count(), 0);
+
+  // Fire PTO again in Handshake, then discard Initial a second time: dead space
+  // must leave pto_count untouched.
+  view.keys = [false, true, false];
+  let due2 = rec.deadline(&view).unwrap();
+  let _ = rec.handle_deadline(due2, &view, |_, _| {});
+  assert_eq!(rec.pto_count(), 1);
+  rec.discard(Space::Initial, |_, _| {});
+  assert_eq!(rec.pto_count(), 1);
+
+  // First discard of Handshake resets pto_count; a second discard leaves it
+  // untouched after a Data PTO fires.
+  rec.discard(Space::Handshake, |_, _| {});
+  assert_eq!(rec.pto_count(), 0);
+  let _ = rec.sent(ms(2_000), Space::Data, pkt(1200, true));
+  view.confirmed = true;
+  view.keys = [false, false, true];
+  let due3 = rec.deadline(&view).unwrap();
+  let _ = rec.handle_deadline(due3, &view, |_, _| {});
+  assert_eq!(rec.pto_count(), 1);
+  rec.discard(Space::Handshake, |_, _| {});
+  assert_eq!(rec.pto_count(), 1);
+}
+
+#[test]
 fn sec2_retry_settles_lost_resets_state_and_keeps_packet_numbers() {
   let mut rec = new_rec(true, Limits::new());
   assert!(rec.item(Space::Initial, 7));

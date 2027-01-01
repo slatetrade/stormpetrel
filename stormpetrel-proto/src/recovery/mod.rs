@@ -1327,48 +1327,58 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
 
     // 6. Settle newly acknowledged records and grow the congestion window.
     if any_record_acked {
+      let [init, hs, data] = &mut self.spaces;
+      let sp = match space {
+        Space::Initial => init,
+        Space::Handshake => hs,
+        Space::Data => data,
+      };
+      let in_flight = &mut self.in_flight;
+      let congestion = &mut self.congestion;
+      let used_twice = self
+        .most_in_flight
+        .max(self.prev_most_in_flight)
+        .saturating_mul(2);
+      let paced_used = (self.paced || self.prev_paced) && !(self.dry || self.prev_dry);
+      let win_limited = self.window_limited || self.prev_window_limited;
+      let smoothed_rtt = self.smoothed_rtt;
+
       for idx in 0..end_idx {
-        let Some(&pkt) = self.space(space).packets.get(idx) else {
+        let Some(slot) = sp.packets.get_mut(idx) else {
           break;
         };
+        let pkt = *slot;
         if pkt.has(FLAG_JUST_ACKED) {
-          {
-            let sp = self.space_mut(space);
+          slot.items = 0;
+          slot.flags = (pkt.flags & !FLAG_JUST_ACKED) | FLAG_SETTLED;
+          if pkt.items > 0 {
             sp.settle_packet_items(pkt, Fate::Acked, &mut settle);
-            settle.packet(Settled {
-              space,
-              number: pkt.number,
-              at: pkt.at,
-              size: pkt.size,
-              path_probe: pkt.has(FLAG_PATH_PROBE),
-              fate: Fate::Acked,
-            });
-            if let Some(slot) = sp.packets.get_mut(idx) {
-              slot.items = 0;
-              slot.flags = (slot.flags & !FLAG_JUST_ACKED) | FLAG_SETTLED;
-            }
-            if pkt.has(FLAG_ELICITING) {
-              sp.eliciting = sp.eliciting.saturating_sub(1);
-            }
+          }
+          settle.packet(Settled {
+            space,
+            number: pkt.number,
+            at: pkt.at,
+            size: pkt.size,
+            path_probe: pkt.has(FLAG_PATH_PROBE),
+            fate: Fate::Acked,
+          });
+          if pkt.has(FLAG_ELICITING) {
+            sp.eliciting = sp.eliciting.saturating_sub(1);
           }
           if pkt.has(FLAG_IN_FLIGHT) && pkt.has(FLAG_CURRENT_PATH) {
             let size = u64::from(pkt.size);
-            self.in_flight = self.in_flight.saturating_sub(size);
-            let used = self.most_in_flight.max(self.prev_most_in_flight);
-            let window = self.congestion.window();
-            let paced_used = (self.paced || self.prev_paced) && !(self.dry || self.prev_dry);
+            *in_flight = in_flight.saturating_sub(size);
+            let window = congestion.window();
             let underused = !paced_used
-              && if window < self.congestion.ssthresh() {
-                window >= used.saturating_mul(2)
+              && if window < congestion.ssthresh() {
+                window >= used_twice
               } else {
-                !(self.window_limited || self.prev_window_limited)
+                !win_limited
               };
             if underused {
-              self.congestion.on_unused_ack(eff_now);
+              congestion.on_unused_ack(eff_now);
             } else {
-              self
-                .congestion
-                .on_ack(size, pkt.at, eff_now, self.smoothed_rtt);
+              congestion.on_ack(size, pkt.at, eff_now, smoothed_rtt);
             }
           }
         }
@@ -1683,10 +1693,13 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     let mut undo_mask = 0u64;
 
     for idx in 0..end_idx {
-      let Some(&pkt) = sp.packets.get(idx) else {
+      let Some(slot) = sp.packets.get_mut(idx) else {
         break;
       };
+      let pkt = *slot;
       if pkt.has(FLAG_JUST_LOST) {
+        slot.items = 0;
+        slot.flags = (pkt.flags & !FLAG_JUST_LOST) | FLAG_SETTLED;
         if pkt.items > 0 {
           sp.settle_packet_items(pkt, Fate::Lost, settle);
         }
@@ -1698,10 +1711,6 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
           path_probe: pkt.has(FLAG_PATH_PROBE),
           fate: Fate::Lost,
         });
-        if let Some(slot) = sp.packets.get_mut(idx) {
-          slot.items = 0;
-          slot.flags = (slot.flags & !FLAG_JUST_LOST) | FLAG_SETTLED;
-        }
         if pkt.has(FLAG_ELICITING) {
           sp.eliciting = sp.eliciting.saturating_sub(1);
         }

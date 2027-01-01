@@ -367,6 +367,69 @@ fn sec3_point2_duplicate_ack_acknowledging_nothing_changes_nothing() {
 }
 
 #[test]
+fn sec3_point2_ack_of_quiet_packet_alone_resets_pto_and_clears_quiet() {
+  let mut rec = new_rec(false, Limits::new());
+  let _ = rec.sent(ms(0), Space::Data, pkt(1200, true)); // pn 0
+  let _ = rec.sent(ms(10), Space::Data, pkt(40, false)); // pn 1 (quiet)
+  let _ = rec.sent(ms(20), Space::Data, pkt(1200, true)); // pn 2
+
+  // First ACK covers pn 2 only: largest_acked rises to 2 while quiet (pn 1) stays open.
+  let b2 = encode_ack_buf(&[(2, 2)], None);
+  rec
+    .handle_ack(
+      ms(40),
+      Space::Data,
+      &decode_ack_buf(&b2),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  // Fire loss timer for pn 0 and then send pn 3 so PTO fires once (pto_count == 1).
+  let mut view = base_view(false, true);
+  view.keys = [false, false, true];
+  let _ = rec.sent(ms(50), Space::Data, pkt(1200, true)); // pn 3
+  let loss_due = rec.deadline(&view).unwrap();
+  let _ = rec.handle_deadline(loss_due, &view, |_, _| {});
+  let pto_due = rec.deadline(&view).unwrap();
+  let _ = rec.handle_deadline(pto_due, &view, |_, _| {});
+  assert_eq!(rec.pto_count(), 1);
+
+  // ACK covering 1..=2 newly acknowledges quiet (pn 1) without raising largest_acked
+  // and without acknowledging any tracked record: must not return early, so
+  // pto_count resets to 0 and quiet is cleared.
+  let b12 = encode_ack_buf(&[(1, 2)], None);
+  rec
+    .handle_ack(
+      pto_due.saturating_add(Duration::from_millis(5)),
+      Space::Data,
+      &decode_ack_buf(&b12),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  assert_eq!(rec.pto_count(), 0);
+
+  // Fire PTO again; repeating the exact same ACK 1..=2 now acknowledges nothing
+  // (quiet was already cleared), so pto_count stays at 1.
+  let pto_due2 = rec.deadline(&view).unwrap();
+  let _ = rec.handle_deadline(pto_due2, &view, |_, _| {});
+  assert_eq!(rec.pto_count(), 1);
+  rec
+    .handle_ack(
+      pto_due2.saturating_add(Duration::from_millis(5)),
+      Space::Data,
+      &decode_ack_buf(&b12),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  assert_eq!(rec.pto_count(), 1);
+}
+
+#[test]
 fn sec3_point3_rtt_ignored_when_largest_not_newly_acked() {
   let mut rec = new_rec(true, Limits::new());
   let _ = rec.sent(ms(10), Space::Data, pkt(1200, true)); // pn 0

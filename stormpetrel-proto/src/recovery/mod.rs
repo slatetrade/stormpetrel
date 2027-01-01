@@ -910,7 +910,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       largest_newly_acked_at = self.quiet_marks.when(ack_largest).map(|at| (at, true));
     }
 
-    if !any_record_acked && !raised_largest {
+    if !any_record_acked && !quiet_acked && !raised_largest {
       return Ok(());
     }
 

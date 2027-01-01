@@ -352,7 +352,7 @@ impl Rfc9002Model {
 
     let acked_keys: Vec<u64> = sp.sent.keys().copied().filter(|&n| in_ranges(n)).collect();
     let quiet_hit = sp.quiet.filter(|&(qn, _)| in_ranges(qn));
-    if acked_keys.is_empty() && !raised {
+    if acked_keys.is_empty() && quiet_hit.is_none() && !raised {
       return Vec::new();
     }
     sp.largest_acked = Some(sp.largest_acked.map_or(ack_largest, |p| p.max(ack_largest)));

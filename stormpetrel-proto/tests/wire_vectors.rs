@@ -5,11 +5,12 @@ use core::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
 use stormpetrel_proto::{
   AckRange, ConnectionCloseFrame, ConnectionId, CryptoFrame, DataBlockedFrame, EcnCounts,
-  EncodedPacketNumber, EndpointRole, Frame, LongHeader, LongHeaderKind, MaxDataFrame,
-  MaxStreamDataFrame, MaxStreamsFrame, PacketNumberLen, PacketType, PathChallengeFrame,
-  PathResponseFrame, PreferredAddress, ProtectedPacket, ResetStreamFrame, RetireConnectionIdFrame,
-  ShortHeader, StopSendingFrame, StreamDataBlockedFrame, StreamDir, StreamFrame,
-  StreamsBlockedFrame, TransportParameters, VERSION_1, VersionNegotiationHeader,
+  EncodedPacketNumber, EndpointRole, Frame, FrameError, InitialHeader, LongHeader, LongHeaderKind,
+  MaxDataFrame, MaxStreamDataFrame, MaxStreamsFrame, PacketNumberLen, PacketType,
+  PathChallengeFrame, PathResponseFrame, PreferredAddress, ProtectedPacket, ResetStreamFrame,
+  RetireConnectionIdFrame, RetryHeader, ShortHeader, StopSendingFrame, StreamDataBlockedFrame,
+  StreamDir, StreamFrame, StreamsBlockedFrame, TransportParameters, VERSION_1,
+  VersionNegotiationHeader,
   frame::{decode_frame, decode_payload, encode_ack},
   packet::{decode_packet, decode_unprotected_long, decode_unprotected_short},
   transport_params::{
@@ -187,7 +188,7 @@ fn preferred_address_wire_layout_dual_stack_v4_v6_and_20_byte_cid() {
     let got = decoded.preferred_address().unwrap();
     assert_eq!(got.ipv4(), v4);
     assert_eq!(got.ipv6(), v6);
-    assert_eq!(got.cid().as_slice(), cid_bytes.as_slice());
+    assert_eq!(got.cid().as_bytes(), cid_bytes.as_slice());
     assert_eq!(got.stateless_reset_token(), &token);
   }
 }
@@ -264,6 +265,21 @@ fn long_header_zero_rtt_and_handshake_raw_wire_layout_and_distinction() {
   assert_eq!(unp_hs.pn_len(), PacketNumberLen::One);
   assert_eq!(unp_hs.truncated_pn(), 0x07);
   assert_eq!(unp_hs.payload(), &payload);
+
+  // Distinguish from Initial (0xc0) and Retry (0xf0) long headers.
+  let init_hdr = InitialHeader::new(dcid, scid, &[], payload.len(), pn1);
+  let w_init = init_hdr.encode(&mut buf).unwrap();
+  let total_init = w_init.len() + payload.len();
+  buf[w_init.len()..total_init].copy_from_slice(&payload);
+  assert_eq!(buf[0] & 0xf0, 0xc0);
+  let (_, pkt_init) = decode_packet(&buf[..total_init], 4).unwrap();
+  assert!(matches!(pkt_init, ProtectedPacket::Initial(_)));
+
+  let retry_hdr = RetryHeader::new(dcid, scid, b"tok", [0x11; 16]);
+  let n_retry = retry_hdr.encode(&mut buf).unwrap();
+  assert_eq!(buf[0] & 0xf0, 0xf0);
+  let (_, pkt_retry) = decode_packet(&buf[..n_retry], 4).unwrap();
+  assert!(matches!(pkt_retry, ProtectedPacket::Retry(_)));
 }
 
 #[test]
@@ -292,7 +308,7 @@ fn short_header_independent_fixed_spin_key_phase_and_pn_len_bits() {
             | (if key_phase { 0x04 } else { 0 })
             | pn_bits;
           assert_eq!(buf[0], want_first);
-          assert_eq!(&buf[1..6], dcid.as_slice());
+          assert_eq!(&buf[1..6], dcid.as_bytes());
 
           let (used, pkt) = decode_packet(&buf[..total], dcid.len()).unwrap();
           assert_eq!(used, total);
@@ -394,7 +410,7 @@ fn crypto_max_data_len_accounts_for_1_2_4_8_byte_offset_and_length_varints() {
     assert_eq!(CryptoFrame::max_data_len(offset, min_hdr - 1), None);
     assert_eq!(CryptoFrame::max_data_len(offset, min_hdr), Some(0));
 
-    // Room around 1-to-2-byte length jump (63 -> 64) and 2-to-4-byte length jump (16383 -> 16384).
+    // Room around 1->2 (63->64), 2->4 (16383->16384), and 4->8 (2^30 - 1 -> 2^30) length jumps.
     for room in [
       min_hdr + 1,
       min_hdr + 62,
@@ -406,6 +422,13 @@ fn crypto_max_data_len_accounts_for_1_2_4_8_byte_offset_and_length_varints() {
       min_hdr + 16_385,
       min_hdr + 16_386,
       min_hdr + 16_387,
+      min_hdr + 1_073_741_826,
+      min_hdr + 1_073_741_827,
+      min_hdr + 1_073_741_828,
+      min_hdr + 1_073_741_829,
+      min_hdr + 1_073_741_830,
+      min_hdr + 1_073_741_831,
+      min_hdr + 1_073_741_832,
     ] {
       let cap = CryptoFrame::max_data_len(offset, room).unwrap();
       let encoded_cap = 1 + off_len + varint::len_of(cap as u64) + cap;
@@ -478,48 +501,91 @@ fn stop_sending_raw_wire_order_non_minimal_varints_and_permissions() {
 
 #[test]
 fn stream_frame_raw_wire_flags_non_zero_offset_len_boundary_and_permissions() {
-  // 1. OFF=1, LEN=1, FIN=1 (type 0x0f), non-zero offset=0x100, followed by PING (0x01).
-  let s1 = StreamFrame::new(0x08, 0x100, b"abc", true).unwrap();
-  let f1 = Frame::Stream(s1);
-  assert_allowed_matrix(&f1, [false, true, false, true]);
-  let expected1: &[u8] = &[0x0f, 0x08, 0x41, 0x00, 0x03, b'a', b'b', b'c'];
-  let mut buf = [0u8; 32];
-  let n1 = f1.encode(&mut buf).unwrap();
-  assert_eq!(&buf[..n1], expected1);
+  // 1. Exhaustive encode and decode of all 8 STREAM type bytes 0x08..=0x0f
+  //    (OFF=0x04, LEN=0x02, FIN=0x01), covering every OFF != FIN combination.
+  let mut buf = [0u8; 64];
+  for has_off in [false, true] {
+    for has_len in [false, true] {
+      for fin in [false, true] {
+        let want_ty = 0x08u8
+          | (if has_off { 0x04 } else { 0 })
+          | (if has_len { 0x02 } else { 0 })
+          | (if fin { 0x01 } else { 0 });
+        let offset = if has_off { 0x100u64 } else { 0u64 };
+        let payload = b"abc";
+        let sf = if has_len {
+          StreamFrame::new(0x08, offset, payload, fin).unwrap()
+        } else {
+          StreamFrame::without_length(0x08, offset, payload, fin).unwrap()
+        };
+        let frame = Frame::Stream(sf);
+        assert_allowed_matrix(&frame, [false, true, false, true]);
 
-  let mut combined = expected1.to_vec();
-  combined.push(0x01); // trailing PING must remain unconsumed when LEN=1
+        let mut expected = vec![want_ty, 0x08];
+        if has_off {
+          expected.extend_from_slice(&[0x41, 0x00]); // 0x100 as 2-byte varint
+        }
+        if has_len {
+          expected.push(payload.len() as u8);
+        }
+        expected.extend_from_slice(payload);
+
+        let n = frame.encode(&mut buf).unwrap();
+        assert_eq!(&buf[..n], expected.as_slice(), "type=0x{want_ty:02x}");
+
+        let (used, decoded) = decode_frame(&expected).unwrap();
+        assert_eq!(used, expected.len(), "type=0x{want_ty:02x}");
+        let Frame::Stream(got) = decoded else {
+          panic!("expected Frame::Stream for type=0x{want_ty:02x}");
+        };
+        assert_eq!(got.stream_id(), 0x08);
+        assert_eq!(got.offset(), offset);
+        assert_eq!(got.fin(), fin);
+        assert_eq!(got.has_length(), has_len);
+        assert_eq!(got.data(), payload);
+      }
+    }
+  }
+
+  // 2. LEN=1 leaves a trailing PING (0x01) unconsumed; LEN=0 consumes the remainder.
+  let with_len = Frame::Stream(StreamFrame::new(0x08, 0x100, b"abc", true).unwrap());
+  let n_wl = with_len.encode(&mut buf).unwrap();
+  let mut combined = buf[..n_wl].to_vec();
+  combined.push(0x01);
   let frames: Vec<Frame<'_>> = decode_payload(&combined)
     .unwrap()
     .map(|r| r.unwrap())
     .collect();
-  assert_eq!(frames, vec![f1, Frame::Ping]);
+  assert_eq!(frames, vec![with_len, Frame::Ping]);
 
-  // 2. OFF=0, LEN=0, FIN=0 (type 0x08) consumes the remainder of the packet.
   let raw_no_len: &[u8] = &[0x08, 0x04, b'x', b'y', 0x01];
   let (used_nl, dec_nl) = decode_frame(raw_no_len).unwrap();
   assert_eq!(used_nl, raw_no_len.len());
   let Frame::Stream(sf_nl) = dec_nl else {
     panic!("expected Frame::Stream");
   };
-  assert_eq!(sf_nl.stream_id(), 4);
-  assert_eq!(sf_nl.offset(), 0);
-  assert!(!sf_nl.fin());
-  assert!(!sf_nl.has_length());
   assert_eq!(sf_nl.data(), &[b'x', b'y', 0x01]);
+}
 
-  // 3. OFF=1, LEN=0, FIN=1 (type 0x0d) with non-zero offset consumes remainder.
-  let raw_off_fin: &[u8] = &[0x0d, 0x0c, 0x10, b'z'];
-  let (used_of, dec_of) = decode_frame(raw_off_fin).unwrap();
-  assert_eq!(used_of, raw_off_fin.len());
-  let Frame::Stream(sf_of) = dec_of else {
-    panic!("expected Frame::Stream");
-  };
-  assert_eq!(sf_of.stream_id(), 12);
-  assert_eq!(sf_of.offset(), 0x10);
-  assert!(sf_of.fin());
-  assert!(!sf_of.has_length());
-  assert_eq!(sf_of.data(), b"z");
+#[test]
+fn stream_frame_oversized_declared_length_returns_truncated() {
+  // STREAM (type 0x0a: LEN=1, OFF=0, FIN=0), stream_id=4, declared length=0x0000cfff (53,247 B)
+  // with only 4 trailing payload octets -> must return FrameError::Truncated(_).
+  let wire_4b_len: &[u8] = &[0x0a, 0x04, 0x80, 0x00, 0xcf, 0xff, b'a', b'b', b'c', b'd'];
+  assert!(matches!(
+    decode_frame(wire_4b_len),
+    Err(FrameError::Truncated(_))
+  ));
+
+  // STREAM (type 0x0e: OFF=1, LEN=1), stream_id=4, offset=1, declared length=0x10_0000_0000
+  // (8-byte varint) with 2 trailing octets -> FrameError::Truncated(_).
+  let wire_8b_len: &[u8] = &[
+    0x0e, 0x04, 0x01, 0xc0, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x00, b'x', b'y',
+  ];
+  assert!(matches!(
+    decode_frame(wire_8b_len),
+    Err(FrameError::Truncated(_))
+  ));
 }
 
 #[test]

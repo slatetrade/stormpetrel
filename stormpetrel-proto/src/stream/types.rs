@@ -150,6 +150,16 @@ pub enum Held {
 }
 
 /// Remaining outbound send room on a stream and, when zero, what holds it.
+///
+/// A [`SendRoom`] is in one of three states:
+/// - open: [`octets`](Self::octets) is non-zero, [`held`](Self::held) is `None`,
+///   and [`is_closed`](Self::is_closed) is `false`;
+/// - held: [`octets`](Self::octets) is `0`, [`held`](Self::held) is `Some(_)`
+///   (and the matching room event has been armed), and [`is_closed`](Self::is_closed)
+///   is `false`;
+/// - closed: [`octets`](Self::octets) is `0`, [`held`](Self::held) is `None`
+///   (no event is armed), and [`is_closed`](Self::is_closed) is `true` — the
+///   stream is unknown, finished, reset, stopped, or cannot send.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub struct SendRoom {
   octets: u64,
@@ -174,17 +184,37 @@ impl SendRoom {
     }
   }
 
+  /// Creates a closed [`SendRoom`] for a stream that cannot accept further
+  /// octets and arms no event.
+  #[cfg(any(feature = "alloc", feature = "std"))]
+  #[inline]
+  pub(crate) const fn closed() -> Self {
+    Self {
+      octets: 0,
+      held: None,
+    }
+  }
+
   /// Returns how many octets can currently be handed to the stream without blocking.
   #[inline]
   pub const fn octets(self) -> u64 {
     self.octets
   }
 
-  /// Returns which limit holds the stream when [`octets`](Self::octets) is `0`,
-  /// or `None` when room is available.
+  /// Returns which limit holds the stream when [`octets`](Self::octets) is `0`
+  /// and an event was armed, or `None` when room is available or the stream is
+  /// closed.
   #[inline]
   pub const fn held(self) -> Option<Held> {
     self.held
+  }
+
+  /// Returns `true` when the stream cannot accept further outbound octets
+  /// (unknown, finished, reset, stopped, or receive-only) and no room event
+  /// was armed.
+  #[inline]
+  pub const fn is_closed(self) -> bool {
+    self.octets == 0 && self.held.is_none()
   }
 
   /// Returns `true` when zero octets can currently be accepted.

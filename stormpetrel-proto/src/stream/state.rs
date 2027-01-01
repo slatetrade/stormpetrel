@@ -882,13 +882,13 @@ impl<B, A: Allocator> Streams<B, A> {
 
   pub(crate) fn send_room(&mut self, stream: StreamId) -> SendRoom {
     let Some(place) = self.stores.find(stream, self.is_client) else {
-      return SendRoom::blocked(Held::Stream);
+      return SendRoom::closed();
     };
     let Some((_, s)) = self.stores.get_mut(place) else {
-      return SendRoom::blocked(Held::Stream);
+      return SendRoom::closed();
     };
     if !s.can_accept_send() {
-      return SendRoom::blocked(Held::Stream);
+      return SendRoom::closed();
     }
     let by_stream = s.peer_max_data.saturating_sub(s.queued_end);
     let by_conn = self.peer_max_data.saturating_sub(self.conn_send_used);

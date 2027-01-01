@@ -2176,3 +2176,68 @@ fn receive_without_room_for_octets_returns_internal_error() {
     .unwrap_err();
   assert_eq!(err_crypto, TransportError::InternalError);
 }
+
+#[test]
+fn send_room_closed_for_unknown_finished_reset_and_stopped_streams() {
+  let limits = Limits::new()
+    .with_max_local_bidi_streams(8)
+    .with_max_peer_uni_streams(4);
+  let mut s: Streams<Vec<u8>, Global> = Streams::with_reserved(true, limits, Global).unwrap();
+  s.peer_limits(peer_limits_for(65_536, 16_384, 8, 4, None))
+    .unwrap();
+
+  // 1. Unknown stream: closed, zero octets, held == None, no event armed.
+  let unknown = StreamId::from_parts(7, true, StreamDir::Bidi).unwrap();
+  let r_unknown = s.send_room(unknown);
+  assert_eq!(r_unknown.octets(), 0);
+  assert_eq!(r_unknown.held(), None);
+  assert!(r_unknown.is_closed());
+  assert!(r_unknown.is_empty());
+
+  // 2. Finished stream: closed after finish().
+  let finished = s.open(StreamDir::Bidi).unwrap();
+  assert!(!s.send_room(finished).is_closed());
+  s.finish(finished).unwrap();
+  let r_finished = s.send_room(finished);
+  assert_eq!(r_finished.octets(), 0);
+  assert_eq!(r_finished.held(), None);
+  assert!(r_finished.is_closed());
+  assert!(r_finished.is_empty());
+
+  // 3. Reset stream: closed after local reset().
+  let reset = s.open(StreamDir::Bidi).unwrap();
+  assert!(s.reset(reset, 0x10));
+  let r_reset = s.send_room(reset);
+  assert_eq!(r_reset.octets(), 0);
+  assert_eq!(r_reset.held(), None);
+  assert!(r_reset.is_closed());
+  assert!(r_reset.is_empty());
+
+  // 4. Stopped stream: closed after peer STOP_SENDING.
+  let stopped = s.open(StreamDir::Bidi).unwrap();
+  s.handle_stop_sending(&StopSendingFrame::new(stopped.get(), 0x20).unwrap())
+    .unwrap();
+  let r_stopped = s.send_room(stopped);
+  assert_eq!(r_stopped.octets(), 0);
+  assert_eq!(r_stopped.held(), None);
+  assert!(r_stopped.is_closed());
+  assert!(r_stopped.is_empty());
+
+  // Also verify receive-only peer uni stream reports closed.
+  let peer_uni = StreamId::from_parts(0, false, StreamDir::Uni).unwrap();
+  s.receive(
+    &StreamFrame::new(peer_uni.get(), 0, b"hi", false).unwrap(),
+    |p| p.octets.len(),
+  )
+  .unwrap();
+  let r_peer_uni = s.send_room(peer_uni);
+  assert_eq!(r_peer_uni.octets(), 0);
+  assert_eq!(r_peer_uni.held(), None);
+  assert!(r_peer_uni.is_closed());
+
+  // Raising peer limits later must not fire StreamRoom for any closed stream.
+  let _ = drain_events(&mut s);
+  s.peer_limits(peer_limits_for(131_072, 32_768, 16, 8, None))
+    .unwrap();
+  assert!(drain_events(&mut s).is_empty());
+}

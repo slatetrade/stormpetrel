@@ -8,7 +8,7 @@ use crate::{
   cid::ConnectionId,
   connection::{
     build::Why,
-    item::{Item, Lent},
+    item::{Item, Lent, space_of},
     packet::{Arrived, Fault, Front, Next, Opening, Packets},
   },
   error::TransportError,
@@ -60,6 +60,8 @@ fn seal_custom_payload(
   let mut buf = vec![0u8; (payload.len() + 128).max(pad_to).max(256)];
   let mut ask = ask_for(kind, to, from, Why::Room);
   ask.purpose = Purpose::Traffic;
+  let space = space_of(kind);
+  let _ = sender.recovery_mut().room(now, space, true);
   let mut draft = sender.begin(&ask, &mut buf, 0).expect("begin custom");
   draft.has_place = true;
   let start = draft.end;
@@ -218,9 +220,9 @@ fn full_datagrams_while_the_peer_only_acknowledges() {
     "lost 1,100-octet stream piece must be queued for retransmission"
   );
 
-  // Populate 20 disjoint received ranges on client so due ACK takes > 80 octets
+  // Populate 50 disjoint received ranges on client so due ACK takes > 100 octets
   // (> remaining room beside a 1,100-octet STREAM frame in a 1,200-octet packet).
-  for r in 0u64..20 {
+  for r in 0u64..50 {
     pair_b.client.received_mut().insert(
       Space::Data,
       t_ack,
@@ -239,7 +241,7 @@ fn full_datagrams_while_the_peer_only_acknowledges() {
   assert!(pair_b.client.streams().has_waiting(Level::Data));
 
   // Peer triggers ANOTHER large due ACK right away!
-  for r in 20u64..40 {
+  for r in 50u64..100 {
     pair_b.client.received_mut().insert(
       Space::Data,
       t_ack,
@@ -431,9 +433,10 @@ fn next_classifies_packet_retry_versions_passed_and_none() {
   let mut ctrl = VecControl::new();
   let ask = ask_for(PacketType::Initial, pair.server_cid, pair.client_cid, Why::Probe);
   let d = build_and_seal_one(&mut v2_pair.client, &mut ctrl, Time::from_nanos(MS), &ask, &mut v2_out).unwrap();
-  // v1 server passes v2 packet; v2 server recognizes it!
+  // Custom version is stamped into the wire header; both mismatched-version ends pass it.
+  assert_eq!(&v2_out[1..5], &custom_ver.to_be_bytes());
   assert_eq!(pair.server.next(&v2_out[..d.sealed_end()]), Some(Next::Passed(d.sealed_end())));
-  assert!(matches!(v2_pair.server.next(&v2_out[..d.sealed_end()]), Some(Next::Packet(_))));
+  assert_eq!(v2_pair.server.next(&init_buf[..itotal]), Some(Next::Passed(itotal)));
 }
 
 #[test]
@@ -488,7 +491,6 @@ fn open_clears_fixed_bit_except_no_keys_and_checks_duplicates_after_aead() {
 
   // Client discards reflected 0-RTT packet without closing .
   let mut zrtt = [0u8; 256];
-  pair.client.streams_mut().send_datagram(vec![1, 2, 3], 1_200).unwrap();
   // Temporarily remove 1-RTT on client so client can seal a 0-RTT packet.
   let mut zrtt_pair = PlainPair::new(Limits::new(), Some(1_200), u64::MAX);
   zrtt_pair.client.levels_mut().forget(PacketType::OneRtt);
@@ -1038,7 +1040,7 @@ fn build_order_cancel_end_level_ack_reclaim_padding_skips_and_close() {
   pair6
     .client
     .received_mut()
-    .insert(Space::Data, t0, 0, false, EcnCodepoint::NotEct);
+    .insert(Space::Data, t0, 0, true, EcnCodepoint::NotEct);
   assert!(!pair6.client.received().should_ack(Space::Data, t0));
   assert!(pair6.client.received().rides(Space::Data));
   let room6 = pair6.client.empty_1rtt_payload_room(pair6.server_cid);

@@ -1,0 +1,14 @@
+diff --git a/stormpetrel-proto/src/connection/mtu.rs b/stormpetrel-proto/src/connection/mtu.rs
+--- a/stormpetrel-proto/src/connection/mtu.rs
++++ b/stormpetrel-proto/src/connection/mtu.rs
+@@ -387,6 +387,10 @@ impl Mtu {
+     }
+ 
+     self.record_burst(number, at, size, rtt);
++    let open_sus = usize::from(self.flag(FLAG_HAS_OPEN) && self.open_least > MTU_FLOOR);
++    if usize::from(self.burst_len).saturating_add(open_sus) > MTU_BURSTS {
++      self.size = MTU_FLOOR;
++    }
+   }
+ 
+   /// Evaluates pending search transitions and suspicious loss bursts after all

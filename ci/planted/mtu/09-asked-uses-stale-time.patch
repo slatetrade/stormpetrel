@@ -1,0 +1,12 @@
+diff --git a/stormpetrel-proto/src/connection/mtu.rs b/stormpetrel-proto/src/connection/mtu.rs
+--- a/stormpetrel-proto/src/connection/mtu.rs
++++ b/stormpetrel-proto/src/connection/mtu.rs
+@@ -298,7 +298,7 @@ impl Mtu {
+     }
+     self.probe_number = number;
+     self.probe_size = bounded;
+-    self.probe_asked_at = now;
++    self.probe_asked_at = Time::from_nanos(0);
+     self.phase = Phase::Asked;
+   }
+ 

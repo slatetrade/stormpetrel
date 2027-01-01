@@ -4,7 +4,7 @@ use core::{
 };
 use std::vec::Vec;
 
-use super::{ANSWERS_MOST, Moved, Origin, Outcome, Paths, Planted, Spot, Validation};
+use super::{ANSWERS_MOST, Answered, Moved, Origin, Outcome, Paths, Planted, Spot, Validation};
 use crate::{
   connection::{Path, canonical_ip, same_addr},
   time::Time,
@@ -226,7 +226,12 @@ fn row_answer_small_to_address_whole_to_whole_and_forgetting_idle_last() {
   // Small challenge answered -> Validation::Address, allows lifts to u64::MAX, new round starts at now!
   assert_eq!(
     s.answer(t_ms(100), &[0x11; 8]),
-    Some((Spot::InUse, Validation::Address))
+    Some(Answered {
+      spot: Spot::InUse,
+      validation: Validation::Address,
+      last_forgotten: false,
+      gone: None,
+    })
   );
   assert_eq!(s.allows(Spot::InUse), u64::MAX);
   assert!(s.owes_question(t_ms(100), Spot::InUse));
@@ -236,15 +241,25 @@ fn row_answer_small_to_address_whole_to_whole_and_forgetting_idle_last() {
   // Last's round ends first via answer; Last stays because InUse is not Whole yet.
   assert_eq!(
     s.answer(t_ms(150), &[0x22; 8]),
-    Some((Spot::Last, Validation::Whole))
+    Some(Answered {
+      spot: Spot::Last,
+      validation: Validation::Whole,
+      last_forgotten: false,
+      gone: None,
+    })
   );
   assert_eq!(s.path(Spot::Last), Some(&p_a));
   assert!(!s.owes_question(t_ms(1_500), Spot::Last));
 
-  // Whole challenge on InUse answered -> InUse becomes Whole AND idle Last is forgotten!
+  // Whole challenge on InUse answered -> InUse becomes Whole AND idle Last is forgotten with gone = Some(0)!
   assert_eq!(
     s.answer(t_ms(200), &[0x33; 8]),
-    Some((Spot::InUse, Validation::Whole))
+    Some(Answered {
+      spot: Spot::InUse,
+      validation: Validation::Whole,
+      last_forgotten: true,
+      gone: Some(0),
+    })
   );
   assert_eq!(s.path(Spot::Last), None);
   assert_eq!(s.deadline(), None);
@@ -252,7 +267,7 @@ fn row_answer_small_to_address_whole_to_whole_and_forgetting_idle_last() {
 }
 
 #[test]
-fn row_in_use_whole_then_last_answered_forgets_last() {
+fn answer_in_use_first_then_last_forgets_last_and_reports_gone() {
   let p_a = p(1, 443, 2, 5000);
   let p_b = p(1, 443, 3, 5001);
   let mut s = Paths::new(false, true, p_a, true);
@@ -264,18 +279,123 @@ fn row_in_use_whole_then_last_answered_forgets_last() {
   // InUse finishes Whole first; Last still has an active round so Last stays until answered.
   assert_eq!(
     s.answer(t_ms(100), &[0x11; 8]),
-    Some((Spot::InUse, Validation::Whole))
+    Some(Answered {
+      spot: Spot::InUse,
+      validation: Validation::Whole,
+      last_forgotten: false,
+      gone: None,
+    })
   );
   assert_eq!(s.path(Spot::Last), Some(&p_a));
 
-  // Answering Last ends its round; since InUse is Whole, Last is now forgotten.
+  // Answering Last ends its round; since InUse is Whole, Last is forgotten and ID 0 is gone.
   assert_eq!(
     s.answer(t_ms(200), &[0x22; 8]),
-    Some((Spot::Last, Validation::Whole))
+    Some(Answered {
+      spot: Spot::Last,
+      validation: Validation::Whole,
+      last_forgotten: true,
+      gone: Some(0),
+    })
   );
   assert_eq!(s.path(Spot::Last), None);
   assert_eq!(s.deadline(), None);
   check_ok(&s);
+}
+
+#[test]
+fn answer_last_first_then_in_use_forgets_last_and_reports_gone() {
+  let p_a = p(1, 443, 2, 5000);
+  let p_b = p(1, 443, 3, 5001);
+  let mut s = Paths::new(false, true, p_a, true);
+  s.confirmed();
+  s.moved(t_ms(0), &p_b, 1_200, 1, ms(1_000));
+  s.asked(t_ms(0), Spot::InUse, [0x11; 8], true);
+  s.asked(t_ms(0), Spot::Last, [0x22; 8], true);
+
+  // Last finishes first; InUse is still Unknown so Last is kept as fallback.
+  assert_eq!(
+    s.answer(t_ms(100), &[0x22; 8]),
+    Some(Answered {
+      spot: Spot::Last,
+      validation: Validation::Whole,
+      last_forgotten: false,
+      gone: None,
+    })
+  );
+  assert_eq!(s.path(Spot::Last), Some(&p_a));
+
+  // InUse finishes Whole second; idle Last is forgotten and ID 0 is gone.
+  assert_eq!(
+    s.answer(t_ms(200), &[0x11; 8]),
+    Some(Answered {
+      spot: Spot::InUse,
+      validation: Validation::Whole,
+      last_forgotten: true,
+      gone: Some(0),
+    })
+  );
+  assert_eq!(s.path(Spot::Last), None);
+  assert_eq!(s.deadline(), None);
+  check_ok(&s);
+}
+
+#[test]
+fn answer_forgets_last_with_shared_peer_id_reports_gone_none() {
+  // Both orders with a shared peer ID 0 (NAT rebinding under same local CID):
+  // Last is forgotten (last_forgotten = true), yet gone MUST be None because InUse still holds 0.
+  for in_use_first in [true, false] {
+    let p_a = p(1, 443, 2, 5000);
+    let p_a_port = p(1, 443, 2, 5001);
+    let mut s = Paths::new(false, true, p_a, true);
+    s.confirmed();
+    s.moved(t_ms(0), &p_a_port, 1_200, 0, ms(1_000));
+    s.asked(t_ms(0), Spot::InUse, [0x11; 8], true);
+    s.asked(t_ms(0), Spot::Last, [0x22; 8], true);
+
+    if in_use_first {
+      assert_eq!(
+        s.answer(t_ms(50), &[0x11; 8]),
+        Some(Answered {
+          spot: Spot::InUse,
+          validation: Validation::Whole,
+          last_forgotten: false,
+          gone: None,
+        })
+      );
+      assert_eq!(
+        s.answer(t_ms(100), &[0x22; 8]),
+        Some(Answered {
+          spot: Spot::Last,
+          validation: Validation::Whole,
+          last_forgotten: true,
+          gone: None,
+        })
+      );
+    } else {
+      assert_eq!(
+        s.answer(t_ms(50), &[0x22; 8]),
+        Some(Answered {
+          spot: Spot::Last,
+          validation: Validation::Whole,
+          last_forgotten: false,
+          gone: None,
+        })
+      );
+      assert_eq!(
+        s.answer(t_ms(100), &[0x11; 8]),
+        Some(Answered {
+          spot: Spot::InUse,
+          validation: Validation::Whole,
+          last_forgotten: true,
+          gone: None,
+        })
+      );
+    }
+    assert_eq!(s.path(Spot::Last), None);
+    assert_eq!(s.theirs(Spot::InUse), Some(0));
+    check_ok(&s);
+  }
 }
 
 #[test]
@@ -540,12 +660,26 @@ fn run_mistake_02(planted: Option<Planted>) -> Result<(), &'static str> {
   s.asked(t_ms(0), Spot::Last, [0x22; 8], true);
   // Datagram arrives on Last carrying InUse's PATH_RESPONSE.
   let _ = s.came(&p_a, 100);
-  if s.answer(t_ms(50), &[0x11; 8]) != Some((Spot::InUse, Validation::Whole)) {
+  if s.answer(t_ms(50), &[0x11; 8])
+    != Some(Answered {
+      spot: Spot::InUse,
+      validation: Validation::Whole,
+      last_forgotten: false,
+      gone: None,
+    })
+  {
     return Err("PATH_RESPONSE carried on Last failed to validate InUse");
   }
   // Datagram arrives on InUse carrying Last's PATH_RESPONSE.
   let _ = s.came(&p_b, 100);
-  if s.answer(t_ms(60), &[0x22; 8]) != Some((Spot::Last, Validation::Whole)) {
+  if s.answer(t_ms(60), &[0x22; 8])
+    != Some(Answered {
+      spot: Spot::Last,
+      validation: Validation::Whole,
+      last_forgotten: true,
+      gone: Some(0),
+    })
+  {
     return Err("PATH_RESPONSE carried on InUse failed to end Last's round");
   }
   Ok(())
@@ -561,7 +695,14 @@ fn run_mistake_03(planted: Option<Planted>) -> Result<(), &'static str> {
   s.moved(t_ms(0), &p_b, 200, 1, ms(1_000));
   s.asked(t_ms(0), Spot::InUse, [0x55; 8], false);
   let res = s.answer(t_ms(50), &[0x55; 8]);
-  if res != Some((Spot::InUse, Validation::Address)) {
+  if res
+    != Some(Answered {
+      spot: Spot::InUse,
+      validation: Validation::Address,
+      last_forgotten: false,
+      gone: None,
+    })
+  {
     return Err("small question produced Whole instead of Address");
   }
   if !s.owes_question(t_ms(50), Spot::InUse) {
@@ -699,6 +840,31 @@ fn run_mistake_11(planted: Option<Planted>) -> Result<(), &'static str> {
   Ok(())
 }
 
+fn run_mistake_12(planted: Option<Planted>, in_use_first: bool) -> Result<(), &'static str> {
+  // Finishing the second of (InUse, Last) rounds forgets Last and must report last_forgotten & gone.
+  let p_a = p(1, 443, 2, 5000);
+  let p_b = p(1, 443, 3, 5001);
+  let mut s = Paths::new(false, true, p_a, true);
+  s.set_planted(planted);
+  s.confirmed();
+  s.moved(t_ms(0), &p_b, 1_200, 1, ms(1_000));
+  s.asked(t_ms(0), Spot::InUse, [0x11; 8], true);
+  s.asked(t_ms(0), Spot::Last, [0x22; 8], true);
+
+  let second = if in_use_first {
+    let _ = s.answer(t_ms(50), &[0x11; 8]);
+    s.answer(t_ms(60), &[0x22; 8])
+  } else {
+    let _ = s.answer(t_ms(50), &[0x22; 8]);
+    s.answer(t_ms(60), &[0x11; 8])
+  }
+  .ok_or("second answer did not match")?;
+  if !second.last_forgotten || second.gone != Some(0) {
+    return Err("answer forgot Last without reporting last_forgotten and gone");
+  }
+  Ok(())
+}
+
 #[test]
 fn mistake_01_unvalidated_former_path_is_not_kept() {
   run_mistake_01(None).unwrap();
@@ -756,6 +922,12 @@ fn mistake_11_client_accepts_server_packets_to_old_local_address() {
 }
 
 #[test]
+fn mistake_12_answer_forgetting_last_reports_flag_and_gone_in_both_orders() {
+  run_mistake_12(None, true).unwrap();
+  run_mistake_12(None, false).unwrap();
+}
+
+#[test]
 fn each_planted_mistake_turns_its_test_red() {
   assert!(run_mistake_01(Some(Planted::KeepUnvalidatedFormerPath)).is_err());
   assert!(run_mistake_02(Some(Planted::AnswerRequiresSamePath)).is_err());
@@ -769,6 +941,8 @@ fn each_planted_mistake_turns_its_test_red() {
   assert!(run_mistake_10a(Some(Planted::MayChangeAllowsSameAddr)).is_err());
   assert!(run_mistake_10b(Some(Planted::MayChangeBeforeConfirmed)).is_err());
   assert!(run_mistake_11(Some(Planted::ClientRefusesOldLocalAddr)).is_err());
+  assert!(run_mistake_12(Some(Planted::AnswerOmitsLastForgotten), true).is_err());
+  assert!(run_mistake_12(Some(Planted::AnswerOmitsLastForgotten), false).is_err());
 }
 
 // ── Simulation marks & canonical digest ──────────────────────────────────────
@@ -982,13 +1156,15 @@ impl ReferencePaths {
     Some(n)
   }
 
-  fn maybe_forget_idle_last(&mut self) {
+  fn maybe_forget_idle_last(&mut self) -> (bool, Option<u64>) {
     if self.in_use.validation == Validation::Whole
       && self.last.as_ref().is_some_and(|l| l.round.is_none())
     {
+      let old = self.last.take().and_then(|l| l.theirs);
       self.answers.retain(|(s, _)| *s != Spot::Last);
-      self.last = None;
+      return (true, self.gone_if_unused(old));
     }
+    (false, None)
   }
 
   fn allows(&self, spot: Spot) -> u64 {
@@ -1024,7 +1200,7 @@ impl ReferencePaths {
   fn validated(&mut self) {
     self.in_use.validation = Validation::Whole;
     self.in_use.round = None;
-    self.maybe_forget_idle_last();
+    let _ = self.maybe_forget_idle_last();
   }
 
   fn question(&mut self, path: &Path, octets: usize, data: [u8; 8]) -> Option<u64> {
@@ -1058,7 +1234,7 @@ impl ReferencePaths {
     self.gone_if_unused(old)
   }
 
-  fn answer(&mut self, now: Time, data: &[u8; 8]) -> Option<(Spot, Validation)> {
+  fn answer(&mut self, now: Time, data: &[u8; 8]) -> Option<Answered> {
     if let Some(ref r) = self.in_use.round
       && r.sent.iter().any(|(d, _)| d == data)
     {
@@ -1066,13 +1242,23 @@ impl ReferencePaths {
       if is_whole {
         self.in_use.validation = Validation::Whole;
         self.in_use.round = None;
-        self.maybe_forget_idle_last();
-        return Some((Spot::InUse, Validation::Whole));
+        let (last_forgotten, gone) = self.maybe_forget_idle_last();
+        return Some(Answered {
+          spot: Spot::InUse,
+          validation: Validation::Whole,
+          last_forgotten,
+          gone,
+        });
       }
       let span = r.span;
       self.in_use.validation = Validation::Address;
       self.in_use.round = Some(ModelRound::new(now, span));
-      return Some((Spot::InUse, Validation::Address));
+      return Some(Answered {
+        spot: Spot::InUse,
+        validation: Validation::Address,
+        last_forgotten: false,
+        gone: None,
+      });
     }
     if let Some(ref mut last) = self.last
       && let Some(ref r) = last.round
@@ -1080,8 +1266,13 @@ impl ReferencePaths {
     {
       let val = last.validation;
       last.round = None;
-      self.maybe_forget_idle_last();
-      return Some((Spot::Last, val));
+      let (last_forgotten, gone) = self.maybe_forget_idle_last();
+      return Some(Answered {
+        spot: Spot::Last,
+        validation: val,
+        last_forgotten,
+        gone,
+      });
     }
     None
   }
@@ -1208,7 +1399,7 @@ impl ReferencePaths {
     self.in_use.went = 0;
     self.in_use.round = None;
     self.in_use.theirs = Some(theirs);
-    self.maybe_forget_idle_last();
+    let _ = self.maybe_forget_idle_last();
     Moved {
       is_back: false,
       is_port_only,

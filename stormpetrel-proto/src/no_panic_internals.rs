@@ -656,8 +656,12 @@ pub fn paths_packet_ops(
       acc = acc.wrapping_add(paths.0.question(&path, octets, data).unwrap_or(0));
     }
     6 => {
-      if let Some((s, v)) = paths.0.answer(now, &data) {
-        acc = acc.wrapping_add(s as u64).wrapping_add(v as u64);
+      if let Some(a) = paths.0.answer(now, &data) {
+        acc = acc
+          .wrapping_add(a.spot as u64)
+          .wrapping_add(a.validation as u64)
+          .wrapping_add(u64::from(a.last_forgotten))
+          .wrapping_add(a.gone.unwrap_or(0));
       }
     }
     7 => {

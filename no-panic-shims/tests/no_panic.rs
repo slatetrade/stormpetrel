@@ -1198,10 +1198,9 @@ fn paths_is_panic_free() {
   let peer_a = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 5000));
   let peer_b = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 2), 5001));
   let mut paths = NoPanicPaths::new(false, true, local, peer_a);
-  let mut acc = 0u64;
   for op in 0u8..48 {
     let peer = if (op & 1) == 0 { peer_a } else { peer_b };
-    acc = acc.wrapping_add(shim_paths_packet_ops(
+    black_box(shim_paths_packet_ops(
       black_box(&mut paths),
       black_box(u64::from(op).saturating_mul(100_000_000)),
       black_box(local),
@@ -1211,7 +1210,6 @@ fn paths_is_panic_free() {
       black_box(op),
     ));
   }
-  black_box(acc);
 }
 
 // ── the lie-check: this file's own guard against going vacuous ────────────────

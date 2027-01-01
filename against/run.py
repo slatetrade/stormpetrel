@@ -57,11 +57,14 @@ def parse_per_end_ir(callgrind_out):
         "server_recv_step",
     )
     found = {k: 0 for k in wanted}
-    # Matches both demangled (`::client_send_step`) and mangled (`16client_send_step`) symbols.
+    # Matches top-level wrappers (`::client_send_step` or mangled `16client_send_step`)
+    # and skips nested closure frames so inclusive Ir is never double-counted.
     line_re = re.compile(
-        r"^\s*([0-9,]+)\s+\([^)]+\)\s+.*(client_drive_step|client_send_step|client_recv_step|server_drive_step|server_send_step|server_recv_step)"
+        r"^\s*([0-9,]+)\s+\([^)]+\)\s+.*?(client_drive_step|client_send_step|client_recv_step|server_drive_step|server_send_step|server_recv_step)(?!::)"
     )
     for line in out.splitlines():
+        if "closure" in line.lower():
+            continue
         m = line_re.match(line)
         if m:
             ir = int(m.group(1).replace(",", ""))

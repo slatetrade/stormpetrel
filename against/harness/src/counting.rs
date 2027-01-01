@@ -219,26 +219,30 @@ pub fn disarm_post_handshake() {
 /// bucket even on unwind.
 #[inline]
 pub fn in_bucket<R>(bucket: Bucket, f: impl FnOnce() -> R) -> R {
-  if !is_enabled() {
-    return f();
-  }
-  struct Guard(Bucket);
+  struct Guard(Option<Bucket>);
   impl Drop for Guard {
+    #[inline]
     fn drop(&mut self) {
-      STATE.with(|cell| {
-        let mut s = cell.get();
-        s.active = self.0;
-        cell.set(s);
-      });
+      if let Some(prev) = self.0 {
+        STATE.with(|cell| {
+          let mut s = cell.get();
+          s.active = prev;
+          cell.set(s);
+        });
+      }
     }
   }
-  let prev = STATE.with(|cell| {
-    let mut s = cell.get();
-    let prev = s.active;
-    s.active = bucket;
-    cell.set(s);
-    prev
-  });
+  let prev = if is_enabled() {
+    Some(STATE.with(|cell| {
+      let mut s = cell.get();
+      let prev = s.active;
+      s.active = bucket;
+      cell.set(s);
+      prev
+    }))
+  } else {
+    None
+  };
   let _guard = Guard(prev);
   f()
 }

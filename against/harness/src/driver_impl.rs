@@ -656,6 +656,33 @@ fn client_send_step(
   })
 }
 
+#[inline]
+fn handle_client_datagram(
+  ep: &mut qp::Endpoint,
+  ch: qp::ConnectionHandle,
+  conn: &mut qp::Connection,
+  now: Instant,
+  from: SocketAddr,
+  ecn_cp: Option<qp::EcnCodepoint>,
+  chunk: BytesMut,
+  resp_buf: &mut Vec<u8>,
+  out: &mut Option<qp::Transmit>,
+) {
+  if out.is_none() {
+    resp_buf.clear();
+  }
+  match ep.handle(now, from, None, ecn_cp, chunk, resp_buf) {
+    Some(qp::DatagramEvent::ConnectionEvent(h, ev)) => {
+      debug_assert_eq!(h, ch);
+      conn.handle_event(ev);
+    }
+    Some(qp::DatagramEvent::Response(tx)) => {
+      *out = Some(tx);
+    }
+    Some(qp::DatagramEvent::NewConnection(_)) | None => {}
+  }
+}
+
 #[inline(never)]
 fn client_recv_step(
   ep: &mut qp::Endpoint,
@@ -676,30 +703,15 @@ fn client_recv_step(
     let mut data = BytesMut::from(raw);
     let ecn_cp = bits_to_ecn(ecn);
     let mut out = None;
-    let mut handle_chunk = |chunk: BytesMut| {
-      if out.is_none() {
-        resp_buf.clear();
-      }
-      match ep.handle(now, from, None, ecn_cp, chunk, resp_buf) {
-        Some(qp::DatagramEvent::ConnectionEvent(h, ev)) => {
-          debug_assert_eq!(h, ch);
-          conn.handle_event(ev);
-        }
-        Some(qp::DatagramEvent::Response(tx)) => {
-          out = Some(tx);
-        }
-        Some(qp::DatagramEvent::NewConnection(_)) | None => {}
-      }
-    };
     match stride {
       Some(seg) if seg > 0 && seg < data.len() => {
         while !data.is_empty() {
           let take = seg.min(data.len());
           let chunk = data.split_to(take);
-          handle_chunk(chunk);
+          handle_client_datagram(ep, ch, conn, now, from, ecn_cp, chunk, resp_buf, &mut out);
         }
       }
-      _ => handle_chunk(data),
+      _ => handle_client_datagram(ep, ch, conn, now, from, ecn_cp, data, resp_buf, &mut out),
     }
     while let Some(ev) = conn.poll_endpoint_events() {
       if let Some(cev) = ep.handle_event(ch, ev) {
@@ -762,6 +774,38 @@ fn server_send_step(
   })
 }
 
+#[inline]
+fn handle_server_datagram(
+  ep: &mut qp::Endpoint,
+  server_slot: &mut Option<(qp::ConnectionHandle, qp::Connection)>,
+  now: Instant,
+  from: SocketAddr,
+  ecn_cp: Option<qp::EcnCodepoint>,
+  chunk: BytesMut,
+  resp_buf: &mut Vec<u8>,
+  out: &mut Option<qp::Transmit>,
+) {
+  if out.is_none() {
+    resp_buf.clear();
+  }
+  match ep.handle(now, from, None, ecn_cp, chunk, resp_buf) {
+    Some(qp::DatagramEvent::NewConnection(inc)) => {
+      let (h, c) = ep.accept(inc, now, resp_buf, None).expect("server accept");
+      *server_slot = Some((h, c));
+    }
+    Some(qp::DatagramEvent::ConnectionEvent(h, ev)) => {
+      if let Some((sh, sc)) = server_slot.as_mut() {
+        debug_assert_eq!(h, *sh);
+        sc.handle_event(ev);
+      }
+    }
+    Some(qp::DatagramEvent::Response(tx)) => {
+      *out = Some(tx);
+    }
+    None => {}
+  }
+}
+
 #[inline(never)]
 fn server_recv_step(
   ep: &mut qp::Endpoint,
@@ -780,36 +824,33 @@ fn server_recv_step(
     let mut data = BytesMut::from(raw);
     let ecn_cp = bits_to_ecn(ecn);
     let mut out = None;
-    let mut handle_chunk = |chunk: BytesMut| {
-      if out.is_none() {
-        resp_buf.clear();
-      }
-      match ep.handle(now, from, None, ecn_cp, chunk, resp_buf) {
-        Some(qp::DatagramEvent::NewConnection(inc)) => {
-          let (h, c) = ep.accept(inc, now, resp_buf, None).expect("server accept");
-          *server_slot = Some((h, c));
-        }
-        Some(qp::DatagramEvent::ConnectionEvent(h, ev)) => {
-          if let Some((sh, sc)) = server_slot.as_mut() {
-            debug_assert_eq!(h, *sh);
-            sc.handle_event(ev);
-          }
-        }
-        Some(qp::DatagramEvent::Response(tx)) => {
-          out = Some(tx);
-        }
-        None => {}
-      }
-    };
     match stride {
       Some(seg) if seg > 0 && seg < data.len() => {
         while !data.is_empty() {
           let take = seg.min(data.len());
           let chunk = data.split_to(take);
-          handle_chunk(chunk);
+          handle_server_datagram(
+            ep,
+            server_slot,
+            now,
+            from,
+            ecn_cp,
+            chunk,
+            resp_buf,
+            &mut out,
+          );
         }
       }
-      _ => handle_chunk(data),
+      _ => handle_server_datagram(
+        ep,
+        server_slot,
+        now,
+        from,
+        ecn_cp,
+        data,
+        resp_buf,
+        &mut out,
+      ),
     }
     if let Some((sh, sc)) = server_slot.as_mut() {
       while let Some(ev) = sc.poll_endpoint_events() {

@@ -2420,3 +2420,83 @@ fn ensure_places_grows_when_more_than_half_live_and_squeezes_when_half_empty() {
   );
   assert_eq!(half.list_back(), 4);
 }
+
+#[test]
+fn recv_pool_reuses_empty_rows_and_free_all_wraps_from_row_head() {
+  // Small 16 KiB window -> row_len = 6 slots, easy to wrap row_head across
+  // multiple blocks before freeing via stop() and reusing the same row.
+  let limits = Limits::new()
+    .with_max_peer_bidi_streams(4)
+    .with_stream_window(16_384)
+    .with_connection_window(65_536);
+  let mut s: Streams<Vec<u8>, Global> = Streams::new_in(false, limits, Global);
+  let s0 = StreamId::from_parts(0, true, StreamDir::Bidi).unwrap();
+  let s1 = StreamId::from_parts(1, true, StreamDir::Bidi).unwrap();
+
+  // Seed an out-of-order block at block 1 (+10 gap) so the row stays live,
+  // then advance read across 5 blocks (20 KiB) so row_head wraps to slot 5
+  // with blocks stored at slots 5 and 0 before free_all runs via stop().
+  let mut seed_need = crate::stream::Needed::default();
+  s.make_room(&mut seed_need, s0, 4_096 + 10, 10).unwrap();
+  s.receive(
+    &StreamFrame::new(s0.get(), 4_096 + 10, &[0xdd; 10], false).unwrap(),
+    |_| 0,
+  )
+  .unwrap();
+  for i in 0u64..5 {
+    let off = i * 4_096;
+    let mut need = crate::stream::Needed::default();
+    s.make_room(&mut need, s0, off + 8_192 + 10, 10).unwrap();
+    s.make_room(&mut need, s0, off, 4_096).unwrap();
+    s.receive(
+      &StreamFrame::new(s0.get(), off + 8_192 + 10, &[i as u8; 10], false).unwrap(),
+      |_| 0,
+    )
+    .unwrap();
+    s.receive(
+      &StreamFrame::new(s0.get(), off, &[0xaa; 4_096], false).unwrap(),
+      |p| p.octets.len(),
+    )
+    .unwrap();
+  }
+  assert_eq!(s.live_rows(), 1);
+  assert_eq!(s.live_stream_blocks(), 2);
+  assert_eq!(s.recv_rows_capacity(), 1);
+  assert!(s.stop(s0, 0x33));
+  assert_eq!(s.live_rows(), 0);
+  assert_eq!(s.live_stream_blocks(), 0);
+  #[cfg(feature = "simulation")]
+  s.check().unwrap();
+
+  // Reuse the freed row on stream s1 without growing row capacity; verify exact
+  // out-of-order reassembly across the reused row.
+  let mut need2 = crate::stream::Needed::default();
+  s.make_room(&mut need2, s1, 4_096, 300).unwrap();
+  s.make_room(&mut need2, s1, 0, 4_096).unwrap();
+  s.receive(
+    &StreamFrame::new(s1.get(), 4_096, &[0x77; 300], true).unwrap(),
+    |_| 0,
+  )
+  .unwrap();
+  assert_eq!(s.live_rows(), 1);
+  assert_eq!(s.recv_rows_capacity(), 1);
+  let mut got = Vec::new();
+  let mut ended = false;
+  s.receive(
+    &StreamFrame::new(s1.get(), 0, &[0x55; 4_096], false).unwrap(),
+    |p| {
+      got.extend_from_slice(p.octets);
+      ended |= p.end;
+      p.octets.len()
+    },
+  )
+  .unwrap();
+  assert_eq!(got.len(), 4_396);
+  assert!(ended);
+  assert_eq!(&got[..4_096], &[0x55; 4_096][..]);
+  assert_eq!(&got[4_096..], &[0x77; 300][..]);
+  assert_eq!(s.live_rows(), 0);
+  assert_eq!(s.live_stream_blocks(), 0);
+  #[cfg(feature = "simulation")]
+  s.check().unwrap();
+}

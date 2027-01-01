@@ -480,26 +480,28 @@ impl<A: Allocator> RecvPool<A> {
 
   fn alloc_row_no_grow(&mut self) -> Option<u32> {
     let row_len = self.bounds.stream_row_len;
-    let idx = if self.free_row != NONE {
+    let (idx, is_fresh) = if self.free_row != NONE {
       let i = usize::try_from(self.free_row).ok()?;
       self.free_row = *self.row_next.as_slice().get(i)?;
-      i
+      (i, false)
     } else if self.fresh_rows < self.row_next.len()
       && self.fresh_rows.saturating_add(1).saturating_mul(row_len) <= self.rows.len()
     {
       let i = self.fresh_rows;
       self.fresh_rows = self.fresh_rows.saturating_add(1);
-      i
+      (i, true)
     } else {
       return None;
     };
     let idx_u32 = u32::try_from(idx).ok()?;
-    let base = idx.saturating_mul(row_len);
-    self
-      .rows
-      .as_mut()
-      .get_mut(base..base.saturating_add(row_len))?
-      .fill(NONE);
+    if is_fresh {
+      let base = idx.saturating_mul(row_len);
+      self
+        .rows
+        .as_mut()
+        .get_mut(base..base.saturating_add(row_len))?
+        .fill(NONE);
+    }
     self.live_rows = self.live_rows.saturating_add(1);
     Some(idx_u32)
   }
@@ -685,9 +687,17 @@ impl<A: Allocator> RecvPool<A> {
           .map(|r| r.saturating_mul(row_len)),
         _ => None,
       };
-      if let Some(base) = base {
-        for off in 0..row_len {
-          let pos = base.saturating_add(off);
+      if let Some(base) = base
+        && row_len > 0
+      {
+        let mut remaining = state.stored_blocks;
+        let mut idx = if state.row_head < row_len {
+          state.row_head
+        } else {
+          0
+        };
+        for _ in 0..row_len {
+          let pos = base.saturating_add(idx);
           let slice = if is_crypto {
             self.crypto_rows.as_mut()
           } else {
@@ -699,6 +709,14 @@ impl<A: Allocator> RecvPool<A> {
             .unwrap_or(NONE);
           if blk != NONE {
             self.free_block(blk, is_crypto);
+            remaining = remaining.saturating_sub(1);
+            if remaining == 0 {
+              break;
+            }
+          }
+          idx = idx.saturating_add(1);
+          if idx >= row_len {
+            idx = 0;
           }
         }
       }
@@ -711,5 +729,34 @@ impl<A: Allocator> RecvPool<A> {
     }
     state.row_base_blk = state.read >> BLOCK_SHIFT;
     state.row_head = 0;
+  }
+
+  /// Verifies that every row currently on the free list is completely empty (`NONE`).
+  #[cfg(feature = "simulation")]
+  pub(crate) fn check_free_rows_empty(&self) -> bool {
+    let row_len = self.bounds.stream_row_len;
+    let mut cur = self.free_row;
+    let mut steps = 0usize;
+    while cur != NONE {
+      if steps >= self.fresh_rows {
+        return false;
+      }
+      let Ok(i) = usize::try_from(cur) else {
+        return false;
+      };
+      let base = i.saturating_mul(row_len);
+      let Some(slice) = self.rows.as_slice().get(base..base.saturating_add(row_len)) else {
+        return false;
+      };
+      if slice.iter().any(|&slot| slot != NONE) {
+        return false;
+      }
+      let Some(&next) = self.row_next.as_slice().get(i) else {
+        return false;
+      };
+      cur = next;
+      steps = steps.saturating_add(1);
+    }
+    true
   }
 }

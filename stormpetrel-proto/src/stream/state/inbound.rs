@@ -666,6 +666,9 @@ impl<B, A: Allocator> Streams<B, A> {
     if self.live_data_items > self.limits.max_items() {
       return Err(Broken::new("streams: live_data_items exceeds max_items"));
     }
+    if !self.recv_pool.check_free_rows_empty() {
+      return Err(Broken::new("streams: freed receive row is not empty"));
+    }
     let mut err: Option<Broken> = None;
     for st in &self.stores.by_kind {
       st.for_each(|_, _, s| {

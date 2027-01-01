@@ -893,6 +893,760 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     true
   }
 
+  /// Processes an incoming `ACK` frame in `space` (RFC 9002 Appendix A.7,
+  /// RFC 9000 §13.4.2).
+  pub(crate) fn handle_ack(
+    &mut self,
+    now: Time,
+    space: Space,
+    ack: &AckFrame<'_>,
+    delay: Duration,
+    confirmed: bool,
+    mut settle: impl FnMut(T, Fate),
+  ) -> Result<(), TransportError> {
+    self.record_now(now);
+
+    // 1. Validate before any state mutation.
+    let ack_largest = ack.largest_acked();
+    let (next, skipped, prev_largest) = {
+      let sp = self.space(space);
+      (sp.next, sp.skipped, sp.largest_acked)
+    };
+    if ack_largest >= next {
+      return Err(TransportError::ProtocolViolation);
+    }
+    if let Some(skip) = skipped {
+      for range in ack.ranges() {
+        if range.smallest() <= skip && skip <= range.largest() {
+          #[cfg(feature = "simulation")]
+          {
+            self.marks |= MARK_RECOVERY_OPTIMISTIC_ACK_REJECTED;
+          }
+          return Err(TransportError::ProtocolViolation);
+        }
+        if range.largest() < skip {
+          break;
+        }
+      }
+    }
+
+    let new_largest = prev_largest.map_or(ack_largest, |prev| prev.max(ack_largest));
+    let raised_largest = prev_largest.is_none_or(|prev| ack_largest > prev);
+
+    // 2. Single descending walk over records <= new_largest and ACK ranges.
+    let mut largest_newly_acked_at: Option<(Time, bool)> = None;
+    let mut newest_acked_current_path: Option<Time> = None;
+    let mut any_record_acked = false;
+    let mut any_eliciting_acked = false;
+    let mut newly_acked_marked = 0u64;
+    let mut waiting = [0usize; 2];
+    let mut waiting_len = 0usize;
+    let mut any_lost = false;
+    let mut pkt_threshold_lost = false;
+    let mut quiet_acked = false;
+
+    let end_idx = {
+      let sp = self.space_mut(space);
+      let end = sp.upper_bound(new_largest);
+      let quiet = sp.quiet;
+      let mut ranges = ack.ranges();
+      let mut cur_range = ranges.next();
+
+      for idx in (0..end).rev() {
+        let Some(&pkt) = sp.packets.get(idx) else {
+          break;
+        };
+        if pkt.has(FLAG_SETTLED) {
+          continue;
+        }
+        while let Some(r) = cur_range {
+          if r.smallest() > pkt.number {
+            check_quiet_range(
+              quiet,
+              r,
+              ack_largest,
+              &mut quiet_acked,
+              &mut largest_newly_acked_at,
+              &mut newly_acked_marked,
+            );
+            cur_range = ranges.next();
+          } else {
+            break;
+          }
+        }
+        if cur_range.is_some_and(|r| pkt.number <= r.largest()) {
+          if let Some(slot) = sp.packets.get_mut(idx) {
+            slot.flags |= FLAG_JUST_ACKED;
+          }
+          any_record_acked = true;
+          if pkt.has(FLAG_ELICITING) {
+            any_eliciting_acked = true;
+          }
+          if pkt.has(FLAG_ECN) && pkt.has(FLAG_CURRENT_PATH) {
+            newly_acked_marked = newly_acked_marked.saturating_add(1);
+          }
+          if pkt.has(FLAG_CURRENT_PATH) {
+            newest_acked_current_path =
+              Some(newest_acked_current_path.map_or(pkt.at, |prev| prev.max(pkt.at)));
+          }
+          if pkt.number == ack_largest {
+            largest_newly_acked_at = Some((
+              pkt.at,
+              pkt.has(FLAG_CURRENT_PATH) && !pkt.has(FLAG_PATH_PROBE),
+            ));
+          }
+        } else if new_largest >= pkt.number.saturating_add(PACKET_THRESHOLD) {
+          if let Some(slot) = sp.packets.get_mut(idx) {
+            slot.flags |= FLAG_JUST_LOST;
+          }
+          any_lost = true;
+          pkt_threshold_lost = true;
+        } else if let Some(slot) = waiting.get_mut(waiting_len) {
+          *slot = idx;
+          waiting_len = waiting_len.saturating_add(1);
+        }
+      }
+
+      if let Some((q_num, _, _)) = quiet
+        && !quiet_acked
+      {
+        while let Some(r) = cur_range {
+          check_quiet_range(
+            quiet,
+            r,
+            ack_largest,
+            &mut quiet_acked,
+            &mut largest_newly_acked_at,
+            &mut newly_acked_marked,
+          );
+          if quiet_acked || r.largest() < q_num {
+            break;
+          }
+          cur_range = ranges.next();
+        }
+      }
+      end
+    };
+
+    if raised_largest && space == Space::Data && largest_newly_acked_at.is_none() {
+      largest_newly_acked_at = self.quiet_marks.when(ack_largest).map(|at| (at, true));
+    }
+
+    if !any_record_acked && !quiet_acked && !raised_largest {
+      return Ok(());
+    }
+
+    {
+      let sp = self.space_mut(space);
+      sp.largest_acked = Some(new_largest);
+      if quiet_acked {
+        if let Some((_, q_at, _)) = sp.quiet {
+          newest_acked_current_path =
+            Some(newest_acked_current_path.map_or(q_at, |prev| prev.max(q_at)));
+        }
+        sp.quiet = None;
+      }
+    }
+
+    // 3. Round-trip sample (RFC 9002 §5.3).
+    if let Some((sent_at, current_path)) = largest_newly_acked_at
+      && current_path
+      && any_eliciting_acked
+    {
+      self.update_rtt(now, space, now.since(sent_at), delay, confirmed);
+    }
+
+    // 4. ECN validation (RFC 9000 §13.4.2), only when largest_acked rose.
+    if raised_largest {
+      let ecn_sent_at = match (newest_acked_current_path, largest_newly_acked_at) {
+        (Some(a), Some((b, true))) => Some(a.max(b)),
+        (Some(a), _) => Some(a),
+        (None, Some((b, true))) => Some(b),
+        (None, _) => None,
+      };
+      self.process_ecn(now, space, ack.ecn(), newly_acked_marked, ecn_sent_at);
+    }
+
+    // 5. Time-threshold losses (with the updated RTT), congestion event, then
+    //    persistent congestion.
+    #[cfg(feature = "simulation")]
+    if pkt_threshold_lost {
+      self.marks |= MARK_RECOVERY_PACKET_THRESHOLD_LOSS;
+    }
+    #[cfg(not(feature = "simulation"))]
+    let _ = pkt_threshold_lost;
+    let mut time_threshold_lost = false;
+    let loss_delay = self.loss_delay();
+    {
+      let sp = self.space_mut(space);
+      sp.loss_at = None;
+      for &pkt_idx in waiting.get(..waiting_len).unwrap_or(&[]) {
+        if let Some(&pkt) = sp.packets.get(pkt_idx) {
+          if is_late(pkt, now, loss_delay) {
+            if let Some(slot) = sp.packets.get_mut(pkt_idx) {
+              slot.flags |= FLAG_JUST_LOST;
+            }
+            any_lost = true;
+            time_threshold_lost = true;
+          } else {
+            let at = pkt.at.saturating_add(loss_delay);
+            sp.loss_at = Some(sp.loss_at.map_or(at, |prev| prev.min(at)));
+          }
+        }
+      }
+    }
+    #[cfg(feature = "simulation")]
+    if time_threshold_lost {
+      self.marks |= MARK_RECOVERY_TIME_THRESHOLD_LOSS;
+    }
+    #[cfg(not(feature = "simulation"))]
+    let _ = time_threshold_lost;
+    if any_lost {
+      self.settle_lost(now, space, end_idx, Some((ack, prev_largest)), &mut settle);
+    }
+
+    // 6. Settle newly acknowledged records and grow the congestion window.
+    if any_record_acked {
+      for idx in 0..end_idx {
+        let Some(&pkt) = self.space(space).packets.get(idx) else {
+          break;
+        };
+        if pkt.has(FLAG_JUST_ACKED) {
+          {
+            let sp = self.space_mut(space);
+            sp.settle_packet_items(pkt, Fate::Acked, &mut settle);
+            if let Some(slot) = sp.packets.get_mut(idx) {
+              slot.items = 0;
+              slot.flags = (slot.flags & !FLAG_JUST_ACKED) | FLAG_SETTLED;
+            }
+            if pkt.has(FLAG_ELICITING) {
+              sp.eliciting = sp.eliciting.saturating_sub(1);
+            }
+          }
+          if pkt.has(FLAG_IN_FLIGHT) && pkt.has(FLAG_CURRENT_PATH) {
+            let size = u64::from(pkt.size);
+            self.in_flight = self.in_flight.saturating_sub(size);
+            let used = self.most_in_flight.max(self.prev_most_in_flight);
+            let window = self.congestion.window();
+            let underused = if window < self.congestion.ssthresh() {
+              window >= used.saturating_mul(2)
+            } else {
+              !(self.window_limited || self.prev_window_limited)
+            };
+            if underused {
+              self.congestion.on_unused_ack(now);
+            } else {
+              self.congestion.on_ack(size, pkt.at, now, self.smoothed_rtt);
+            }
+          }
+        }
+      }
+    }
+
+    // 7. Reset PTO backoff once peer address validation is done, and drain.
+    if space == Space::Handshake {
+      self.handshake_acked = true;
+    }
+    if !self.client || self.handshake_acked || confirmed {
+      self.pto_count = 0;
+    }
+    self.space_mut(space).drain_settled();
+    Ok(())
+  }
+
+  #[inline]
+  fn update_rtt(
+    &mut self,
+    now: Time,
+    space: Space,
+    latest: Duration,
+    delay: Duration,
+    confirmed: bool,
+  ) {
+    self.latest_rtt = latest;
+    if !self.has_rtt_sample {
+      self.has_rtt_sample = true;
+      self.first_rtt_sample = Some(now);
+      self.min_rtt = latest;
+      self.smoothed_rtt = latest;
+      self.rtt_var = duration_from_ns(latest.as_nanos() >> 1);
+      return;
+    }
+    if latest < self.min_rtt {
+      self.min_rtt = latest;
+    }
+    let ack_delay = match space {
+      Space::Initial => Duration::ZERO,
+      Space::Handshake => delay,
+      Space::Data if confirmed => delay.min(self.peer_max_ack_delay),
+      Space::Data => delay,
+    };
+    let adjusted = match latest.checked_sub(ack_delay) {
+      Some(rest) if rest >= self.min_rtt => rest,
+      _ => latest,
+    };
+    let diff_ns = self.smoothed_rtt.as_nanos().abs_diff(adjusted.as_nanos());
+    let var_ns = self
+      .rtt_var
+      .as_nanos()
+      .saturating_mul(3)
+      .saturating_add(diff_ns)
+      >> 2;
+    let smoothed_ns = self
+      .smoothed_rtt
+      .as_nanos()
+      .saturating_mul(7)
+      .saturating_add(adjusted.as_nanos())
+      >> 3;
+    self.rtt_var = duration_from_ns(var_ns);
+    self.smoothed_rtt = duration_from_ns(smoothed_ns);
+  }
+
+  #[inline]
+  fn process_ecn(
+    &mut self,
+    now: Time,
+    space: Space,
+    ecn: Option<EcnCounts>,
+    newly_acked_marked: u64,
+    ecn_sent_at: Option<Time>,
+  ) {
+    let Some(counts) = ecn else {
+      if self.ecn_capable && newly_acked_marked > 0 {
+        self.ecn_capable = false;
+        #[cfg(feature = "simulation")]
+        {
+          self.marks |= MARK_RECOVERY_ECN_FAILED;
+        }
+      }
+      return;
+    };
+    let (prev, marked) = {
+      let sp = self.space_mut(space);
+      let prev = sp.counted;
+      sp.counted = counts;
+      (prev, sp.marked)
+    };
+    if !self.ecn_capable {
+      return;
+    }
+    if counts.ect1() > prev.ect1()
+      || counts.ect0() < prev.ect0()
+      || counts.ect1() < prev.ect1()
+      || counts.ecn_ce() < prev.ecn_ce()
+      || counts.ect0().saturating_add(counts.ecn_ce()) > marked
+    {
+      self.ecn_capable = false;
+      #[cfg(feature = "simulation")]
+      {
+        self.marks |= MARK_RECOVERY_ECN_FAILED;
+      }
+      return;
+    }
+    let d_ect0 = counts.ect0().saturating_sub(prev.ect0());
+    let d_ce = counts.ecn_ce().saturating_sub(prev.ecn_ce());
+    if d_ect0.saturating_add(d_ce) < newly_acked_marked {
+      self.ecn_capable = false;
+      #[cfg(feature = "simulation")]
+      {
+        self.marks |= MARK_RECOVERY_ECN_FAILED;
+      }
+      return;
+    }
+    if newly_acked_marked > 0 {
+      self.ecn_validated = true;
+    }
+    if d_ce > 0 {
+      let in_old_path_window = self.old_path_until.is_some_and(|until| now < until);
+      if in_old_path_window && d_ect0 >= newly_acked_marked {
+        // Old-path CE counts may still arrive within three old-path PTOs; act
+        // only when fewer ECT(0) marks returned than current-path marked
+        // packets newly acknowledged (RFC 9000 §9.4).
+      } else if let Some(sent_at) = ecn_sent_at {
+        #[cfg(feature = "simulation")]
+        {
+          self.marks |= MARK_RECOVERY_ECN_CE_CONGESTION;
+        }
+        self.congestion.on_congestion_event(sent_at, now);
+      } else if !in_old_path_window
+        && let Ok(kept) = EcnCounts::new(counts.ect0(), counts.ect1(), prev.ecn_ce())
+      {
+        self.space_mut(space).counted = kept;
+      }
+    }
+  }
+
+  #[inline]
+  fn loss_delay(&self) -> Duration {
+    let base_ns = self.latest_rtt.max(self.smoothed_rtt).as_nanos();
+    duration_from_ns((base_ns.saturating_mul(9) >> 3).max(GRANULARITY.as_nanos()))
+  }
+
+  #[inline]
+  fn base_pto(&self) -> Duration {
+    self
+      .smoothed_rtt
+      .saturating_add(self.rtt_var.saturating_mul(4).max(GRANULARITY))
+  }
+
+  #[inline]
+  fn settle_lost(
+    &mut self,
+    now: Time,
+    space: Space,
+    end_idx: usize,
+    persistent_ack: Option<(&AckFrame<'_>, Option<u64>)>,
+    settle: &mut impl FnMut(T, Fate),
+  ) {
+    let mut persistent = false;
+    if let (Some((ack, prev_largest)), Some(first_sample)) = (persistent_ack, self.first_rtt_sample)
+    {
+      let pc_duration = self
+        .base_pto()
+        .saturating_add(self.peer_max_ack_delay)
+        .saturating_mul(PERSISTENT_CONGESTION_THRESHOLD);
+      let mut run_last_at: Option<Time> = None;
+      let mut run_prev_pn: Option<u64> = None;
+      let mut ranges = ack.ranges();
+      let mut cur_range = ranges.next();
+
+      for idx in (0..end_idx).rev() {
+        let Some(&pkt) = self.space(space).packets.get(idx) else {
+          break;
+        };
+        if let Some(hi_pn) = run_prev_pn {
+          while cur_range.is_some_and(|r| r.smallest() >= hi_pn) {
+            cur_range = ranges.next();
+          }
+          let acked_between = cur_range.is_some_and(|r| r.largest() > pkt.number)
+            || prev_largest.is_some_and(|pl| pkt.number < pl && pl < hi_pn);
+          if acked_between {
+            run_last_at = None;
+            run_prev_pn = None;
+          }
+        }
+        if pkt.has(FLAG_JUST_LOST) {
+          if pkt.has(FLAG_ELICITING)
+            && pkt.has(FLAG_CURRENT_PATH)
+            && !pkt.has(FLAG_PATH_PROBE)
+            && pkt.at > first_sample
+          {
+            match run_last_at {
+              None => {
+                run_last_at = Some(pkt.at);
+                run_prev_pn = Some(pkt.number);
+              }
+              Some(last_at) => {
+                if last_at.since(pkt.at) > pc_duration {
+                  persistent = true;
+                  break;
+                }
+                run_prev_pn = Some(pkt.number);
+              }
+            }
+          }
+        } else if pkt.has(FLAG_SETTLED) || pkt.has(FLAG_JUST_ACKED) {
+          run_last_at = None;
+          run_prev_pn = None;
+        }
+      }
+    }
+
+    let mut newest_lost_for_cc: Option<Time> = None;
+
+    for idx in 0..end_idx {
+      let Some(&pkt) = self.space(space).packets.get(idx) else {
+        break;
+      };
+      if pkt.has(FLAG_JUST_LOST) {
+        {
+          let sp = self.space_mut(space);
+          sp.settle_packet_items(pkt, Fate::Lost, settle);
+          if let Some(slot) = sp.packets.get_mut(idx) {
+            slot.items = 0;
+            slot.flags = (slot.flags & !FLAG_JUST_LOST) | FLAG_SETTLED;
+          }
+          if pkt.has(FLAG_ELICITING) {
+            sp.eliciting = sp.eliciting.saturating_sub(1);
+          }
+        }
+        if pkt.has(FLAG_IN_FLIGHT) && pkt.has(FLAG_CURRENT_PATH) {
+          self.in_flight = self.in_flight.saturating_sub(u64::from(pkt.size));
+          if !pkt.has(FLAG_PATH_PROBE) {
+            newest_lost_for_cc = Some(newest_lost_for_cc.map_or(pkt.at, |prev| prev.max(pkt.at)));
+          }
+        }
+      }
+    }
+
+    if let Some(sent_at) = newest_lost_for_cc {
+      self.congestion.on_congestion_event(sent_at, now);
+    }
+    if persistent {
+      #[cfg(feature = "simulation")]
+      {
+        self.marks |= MARK_RECOVERY_PERSISTENT_CONGESTION;
+      }
+      self.min_rtt = self.latest_rtt;
+      self.congestion.on_persistent_congestion();
+    }
+  }
+
+  fn earliest_loss(&self) -> Option<(Time, Space)> {
+    let mut best: Option<(Time, Space)> = None;
+    for space in Space::ALL {
+      if let Some(at) = self.space(space).loss_at
+        && best.is_none_or(|(b, _)| at < b)
+      {
+        best = Some((at, space));
+      }
+    }
+    best
+  }
+
+  fn pto_deadline(&self, view: &View) -> Option<Time> {
+    if !view.may_send {
+      return None;
+    }
+    let mult = 1u32 << u32::from(self.pto_count.min(MAX_PTO_BACKOFF));
+    let base = self.base_pto().saturating_mul(mult);
+    let [k_init, k_hs, _] = view.keys;
+    let [w_init, w_hs] = view.waiting;
+
+    if !view.confirmed {
+      let mut best: Option<Time> = None;
+      for (space, has_keys, waiting) in [
+        (Space::Initial, k_init, w_init),
+        (Space::Handshake, k_hs, w_hs),
+      ] {
+        if !has_keys {
+          continue;
+        }
+        let sp = self.space(space);
+        let anchor = if sp.eliciting > 0 {
+          sp.last_eliciting
+        } else {
+          waiting.map(|w| sp.last_eliciting.map_or(w, |last| last.max(w)))
+        };
+        if let Some(a) = anchor {
+          let due = a.saturating_add(base);
+          if best.is_none_or(|b| due < b) {
+            best = Some(due);
+          }
+        }
+      }
+      if best.is_some() {
+        return best;
+      }
+      if view.client && !self.handshake_acked && (k_init || k_hs) {
+        let mut anchor = view.heard;
+        for space in Space::ALL {
+          if let Some(last) = self.space(space).last_eliciting {
+            anchor = anchor.max(last);
+          }
+        }
+        return Some(anchor.saturating_add(base));
+      }
+      return None;
+    }
+
+    let data = self.space(Space::Data);
+    if data.eliciting > 0
+      && let Some(last) = data.last_eliciting
+    {
+      let delay = self.peer_max_ack_delay.saturating_mul(mult);
+      return Some(last.saturating_add(base).saturating_add(delay));
+    }
+    None
+  }
+
+  /// Returns the next loss-detection or PTO timer deadline, if any.
+  pub(crate) fn deadline(&self, view: &View) -> Option<Time> {
+    self
+      .earliest_loss()
+      .map(|(at, _)| at)
+      .or_else(|| self.pto_deadline(view))
+  }
+
+  /// Fires the loss-detection or PTO timer at `now`, returning any probes owed.
+  pub(crate) fn handle_deadline(
+    &mut self,
+    now: Time,
+    view: &View,
+    mut settle: impl FnMut(T, Fate),
+  ) -> Owed {
+    self.record_now(now);
+    if let Some((due, space)) = self.earliest_loss() {
+      if now >= due {
+        self.expire_loss_timer(now, space, &mut settle);
+      }
+      return Owed::NONE;
+    }
+
+    let Some(due) = self.pto_deadline(view) else {
+      return Owed::NONE;
+    };
+    if now < due {
+      return Owed::NONE;
+    }
+
+    self.pto_count = self.pto_count.saturating_add(1);
+    #[cfg(feature = "simulation")]
+    {
+      self.marks |= MARK_RECOVERY_PTO_FIRED;
+    }
+    if self.ecn_capable && !self.ecn_validated && self.ecn_marked_on_path {
+      self.ecn_pto_count = self.ecn_pto_count.saturating_add(1);
+      if self.ecn_pto_count >= ECN_MAX_PTOS_WITHOUT_ACK {
+        self.ecn_capable = false;
+        #[cfg(feature = "simulation")]
+        {
+          self.marks |= MARK_RECOVERY_ECN_FAILED;
+        }
+      }
+    }
+
+    if view.confirmed {
+      return Owed { counts: [0, 0, 2] };
+    }
+    let [k_init, k_hs, k_data] = view.keys;
+    let [w_init, w_hs] = view.waiting;
+    let has_init = k_init && (self.space(Space::Initial).eliciting > 0 || w_init.is_some());
+    let has_hs = k_hs && (self.space(Space::Handshake).eliciting > 0 || w_hs.is_some());
+    let has_data = view.client && k_data && self.space(Space::Data).eliciting > 0;
+    match (has_init, has_hs) {
+      (true, true) => Owed { counts: [1, 1, 0] },
+      (true, false) if has_data => Owed { counts: [1, 0, 1] },
+      (true, false) => Owed { counts: [2, 0, 0] },
+      (false, true) if has_data => Owed { counts: [0, 1, 1] },
+      (false, true) => Owed { counts: [0, 2, 0] },
+      (false, false) if k_hs && has_data => Owed { counts: [0, 1, 1] },
+      (false, false) if k_hs => Owed { counts: [0, 1, 0] },
+      (false, false) if k_init && has_data => Owed { counts: [1, 0, 1] },
+      (false, false) if k_init => Owed { counts: [1, 0, 0] },
+      (false, false) => Owed::NONE,
+    }
+  }
+
+  fn expire_loss_timer(&mut self, now: Time, space: Space, settle: &mut impl FnMut(T, Fate)) {
+    let Some(largest) = self.space(space).largest_acked else {
+      self.space_mut(space).loss_at = None;
+      return;
+    };
+    let loss_delay = self.loss_delay();
+    let mut any_lost = false;
+    let mut pkt_threshold_lost = false;
+    let mut time_threshold_lost = false;
+    let end_idx = {
+      let sp = self.space_mut(space);
+      sp.loss_at = None;
+      let end = sp.upper_bound(largest);
+      for idx in 0..end {
+        let Some(&pkt) = sp.packets.get(idx) else {
+          break;
+        };
+        if !pkt.has(FLAG_SETTLED) {
+          let by_pkt = largest >= pkt.number.saturating_add(PACKET_THRESHOLD);
+          let by_time = is_late(pkt, now, loss_delay);
+          if by_pkt || by_time {
+            if let Some(slot) = sp.packets.get_mut(idx) {
+              slot.flags |= FLAG_JUST_LOST;
+            }
+            any_lost = true;
+            pkt_threshold_lost |= by_pkt;
+            time_threshold_lost |= by_time;
+          } else {
+            let at = pkt.at.saturating_add(loss_delay);
+            sp.loss_at = Some(sp.loss_at.map_or(at, |prev| prev.min(at)));
+          }
+        }
+      }
+      end
+    };
+    #[cfg(feature = "simulation")]
+    {
+      if pkt_threshold_lost {
+        self.marks |= MARK_RECOVERY_PACKET_THRESHOLD_LOSS;
+      }
+      if time_threshold_lost {
+        self.marks |= MARK_RECOVERY_TIME_THRESHOLD_LOSS;
+      }
+    }
+    #[cfg(not(feature = "simulation"))]
+    let _ = (pkt_threshold_lost, time_threshold_lost);
+    if any_lost {
+      self.settle_lost(now, space, end_idx, None, settle);
+    }
+    self.space_mut(space).drain_settled();
+  }
+
+  /// Discards all in-flight state in `space`, settling items as [`Fate::Acked`].
+  pub(crate) fn discard(&mut self, space: Space, mut settle: impl FnMut(T, Fate)) {
+    let removed = self
+      .space_mut(space)
+      .clear_with_fate(Fate::Acked, &mut settle);
+    self.in_flight = self.in_flight.saturating_sub(removed);
+    if space != Space::Data {
+      let sp = self.space_mut(space);
+      let already_discarded = sp.discarded;
+      sp.discarded = true;
+      sp.largest_acked = None;
+      sp.skipped = None;
+      sp.packets.release();
+      sp.items.release();
+      if !already_discarded {
+        self.pto_count = 0;
+      }
+    } else {
+      let data_next = self.space(Space::Data).next;
+      self.quiet_marks.clear_from(data_next);
+    }
+  }
+
+  /// Resets recovery state upon receiving a `Retry` packet (RFC 9002 §6.3).
+  pub(crate) fn retry(&mut self, mut settle: impl FnMut(T, Fate)) {
+    #[cfg(feature = "simulation")]
+    {
+      self.marks |= MARK_RECOVERY_RETRY_RESET;
+    }
+    for space in Space::ALL {
+      let sp = self.space_mut(space);
+      let _ = sp.clear_with_fate(Fate::Lost, &mut settle);
+      sp.largest_acked = None;
+      sp.discarded = false;
+    }
+    self.handshake_acked = false;
+    self.old_path_until = None;
+    self.reset_path_state();
+  }
+
+  /// Starts a new network path while retaining older records for item
+  /// settlement only.
+  pub(crate) fn new_path(&mut self) {
+    #[cfg(feature = "simulation")]
+    {
+      self.marks |= MARK_RECOVERY_NEW_PATH_RESET;
+    }
+    let old_pto = self.base_pto().saturating_add(self.peer_max_ack_delay);
+    let until = self
+      .last_now
+      .unwrap_or(Time::from_nanos(0))
+      .saturating_add(old_pto.saturating_mul(3));
+    self.old_path_until = Some(self.old_path_until.map_or(until, |prev| prev.max(until)));
+    for sp in &mut self.spaces {
+      for idx in 0..sp.packets.len() {
+        if let Some(slot) = sp.packets.get_mut(idx) {
+          slot.flags &= !FLAG_CURRENT_PATH;
+        }
+      }
+      sp.quiet = None;
+      if sp.loss_at.is_some() {
+        sp.loss_at = self.last_now;
+      }
+    }
+    self.reset_path_state();
+  }
+
   /// Verifies all internal invariants of `Recovery` against live state.
   #[cfg(feature = "simulation")]
   pub(crate) fn check(&self) -> Result<(), Broken> {

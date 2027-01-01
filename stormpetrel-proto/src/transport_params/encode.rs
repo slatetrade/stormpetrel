@@ -54,9 +54,10 @@ struct ReservedParam {
 /// (including the deterministically generated RFC 9000 §18.1 reserved parameter
 /// derived from `seed`).
 ///
-/// The emitted reserved parameter identifier and value expose enough of the
-/// internal generator to recover `seed`, so `seed` must be a random value used
-/// for nothing else.
+/// The exact octets produced for a given `seed` may change from one version to
+/// the next. The emitted reserved parameter identifier and value expose enough
+/// of the internal generator to recover `seed`, so `seed` must be a random
+/// value used for nothing else.
 pub fn encoded_len(
   params: &TransportParameters,
   sender: EndpointRole,
@@ -138,9 +139,10 @@ pub fn encoded_len(
 /// (`31 * N + 27`). Writes nothing on error (including
 /// [`TransportParamsError::Buffer`]).
 ///
-/// The emitted reserved parameter identifier and value expose enough of the
-/// internal generator to recover `seed`, so `seed` must be a random value used
-/// for nothing else.
+/// The exact octets produced for a given `seed` may change from one version to
+/// the next. The emitted reserved parameter identifier and value expose enough
+/// of the internal generator to recover `seed`, so `seed` must be a random
+/// value used for nothing else.
 pub fn encode(
   params: &TransportParameters,
   sender: EndpointRole,

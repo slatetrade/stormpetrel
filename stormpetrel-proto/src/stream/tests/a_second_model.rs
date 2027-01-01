@@ -686,10 +686,7 @@ fn matches_second_model_across_random_operations() {
             let mut r_bytes = Vec::new();
             let mut r_end = false;
             let mut left = want;
-            loop {
-              let Some(p) = real.read(id) else {
-                break;
-              };
+            while let Some(p) = real.read(id) {
               if p.octets.is_empty() && p.end {
                 let c = real.consume(id, 0);
                 assert_eq!(c.octets(), 0);

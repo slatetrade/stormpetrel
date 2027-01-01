@@ -1,7 +1,7 @@
 //! Two-step QUIC packet header decoder and coalesced datagram iterator.
 
 use crate::{
-  cid::{CidTooLong, ConnectionId, MAX_CID_LEN},
+  cid::{CidTooLong, MAX_CID_LEN},
   error::TruncatedDetail,
   packet::{
     PacketError, ProtectedInitial, ProtectedLong, ProtectedPacket, ProtectedShort,
@@ -23,15 +23,16 @@ use crate::{
 /// coalesced packets remain in `input[bytes_consumed..]`. Short, Retry,
 /// Version Negotiation, and unknown-version packets have no length field and
 /// consume all of `input`.
+#[inline]
 pub fn decode_packet(
   input: &[u8],
   local_cid_len: usize,
 ) -> Result<(usize, ProtectedPacket<'_>), PacketError> {
   let &first_byte = input.first().ok_or(TruncatedDetail::new(1))?;
   if (first_byte & 0x80) == 0 {
-    return decode_short(input, first_byte, local_cid_len);
+    return decode_short_packet(input, local_cid_len);
   }
-  decode_long(input, first_byte)
+  decode_long_packet(input)
 }
 
 /// Returns an iterator over coalesced QUIC packets in a single UDP datagram
@@ -71,9 +72,9 @@ impl<'a> Iterator for DatagramIter<'a> {
     if self.remaining.is_empty() {
       return None;
     }
-    match decode_packet(self.remaining, self.local_cid_len) {
-      Ok((consumed, packet)) => {
-        self.remaining = self.remaining.get(consumed..).unwrap_or(&[]);
+    match decode_packet_split(self.remaining, self.local_cid_len) {
+      Ok((packet, tail)) => {
+        self.remaining = tail;
         Some(Ok(packet))
       }
       Err(err) => {
@@ -89,6 +90,7 @@ impl core::iter::FusedIterator for DatagramIter<'_> {}
 /// Step 2 for long headers (Initial, 0-RTT, Handshake): reads reserved bits,
 /// packet number length, truncated packet number, and payload slice from the
 /// header-unprotected first byte and remainder.
+#[inline]
 pub fn decode_unprotected_long(
   first_byte: u8,
   protected_part: &[u8],
@@ -97,28 +99,13 @@ pub fn decode_unprotected_long(
   if (first_byte & 0x80) == 0 {
     return Err(PacketError::InvalidHeaderForm);
   }
-  let fixed_bit = (first_byte & 0x40) != 0;
-  let reserved_bits = (first_byte >> 2) & 0x03;
-  let pn_len = PacketNumberLen::from_wire_bits(first_byte & 0x03);
-  let (truncated_pn, payload) = split_pn(protected_part, pn_len)?;
-  let payload_offset = protected_offset
-    .checked_add(pn_len.as_usize())
-    .ok_or(PacketError::InvalidLength)?;
-  Ok(UnprotectedHeader {
-    fixed_bit,
-    reserved_bits,
-    spin_bit: None,
-    key_phase: None,
-    pn_len,
-    truncated_pn,
-    payload_offset,
-    payload,
-  })
+  decode_unprotected_inner(first_byte, protected_part, protected_offset, false)
 }
 
 /// Step 2 for short headers (1-RTT): reads spin bit, reserved bits, key phase,
 /// packet number length, truncated packet number, and payload slice from the
 /// header-unprotected first byte and remainder.
+#[inline]
 pub fn decode_unprotected_short(
   first_byte: u8,
   protected_part: &[u8],
@@ -127,10 +114,26 @@ pub fn decode_unprotected_short(
   if (first_byte & 0x80) != 0 {
     return Err(PacketError::InvalidHeaderForm);
   }
+  decode_unprotected_inner(first_byte, protected_part, protected_offset, true)
+}
+
+#[inline]
+pub(crate) fn decode_unprotected_inner(
+  first_byte: u8,
+  protected_part: &[u8],
+  protected_offset: usize,
+  is_short: bool,
+) -> Result<UnprotectedHeader<'_>, PacketError> {
   let fixed_bit = (first_byte & 0x40) != 0;
-  let spin_bit = (first_byte & 0x20) != 0;
-  let reserved_bits = (first_byte >> 3) & 0x03;
-  let key_phase = (first_byte & 0x04) != 0;
+  let (reserved_bits, spin_bit, key_phase) = if is_short {
+    (
+      (first_byte >> 3) & 0x03,
+      Some((first_byte & 0x20) != 0),
+      Some((first_byte & 0x04) != 0),
+    )
+  } else {
+    ((first_byte >> 2) & 0x03, None, None)
+  };
   let pn_len = PacketNumberLen::from_wire_bits(first_byte & 0x03);
   let (truncated_pn, payload) = split_pn(protected_part, pn_len)?;
   let payload_offset = protected_offset
@@ -139,8 +142,8 @@ pub fn decode_unprotected_short(
   Ok(UnprotectedHeader {
     fixed_bit,
     reserved_bits,
-    spin_bit: Some(spin_bit),
-    key_phase: Some(key_phase),
+    spin_bit,
+    key_phase,
     pn_len,
     truncated_pn,
     payload_offset,
@@ -148,246 +151,308 @@ pub fn decode_unprotected_short(
   })
 }
 
-fn decode_short(
+#[inline]
+fn decode_short_packet(
   input: &[u8],
-  first_byte: u8,
   local_cid_len: usize,
 ) -> Result<(usize, ProtectedPacket<'_>), PacketError> {
   if local_cid_len > MAX_CID_LEN {
     return Err(PacketError::CidTooLong(CidTooLong::new(local_cid_len)));
   }
-  let protected_offset = 1usize
-    .checked_add(local_cid_len)
-    .ok_or(PacketError::InvalidLength)?;
-  let min_len = protected_offset
-    .checked_add(1)
-    .ok_or(PacketError::InvalidLength)?;
+  let protected_offset = local_cid_len.saturating_add(1);
+  let min_len = protected_offset.saturating_add(1);
   if input.len() < min_len {
     return Err(PacketError::Truncated(TruncatedDetail::new(
       min_len.saturating_sub(input.len()),
     )));
   }
-  let dcid_slice = input
-    .get(1..protected_offset)
-    .ok_or(TruncatedDetail::new(1))?;
-  let dcid = ConnectionId::from_slice(dcid_slice)?;
   Ok((
     input.len(),
     ProtectedPacket::Short(ProtectedShort {
-      first_byte,
-      dcid,
       protected_offset,
       raw: input,
     }),
   ))
 }
 
-fn decode_long(input: &[u8], first_byte: u8) -> Result<(usize, ProtectedPacket<'_>), PacketError> {
-  // Byte 0 (1) + Version (4) + DCID Len (1) = 6 bytes minimum before DCID.
-  let version_bytes = take_slice(input, 1, 4)?;
-  let version =
-    u32::from_be_bytes(<[u8; 4]>::try_from(version_bytes).map_err(|_| TruncatedDetail::new(1))?);
+#[inline(never)]
+fn decode_long_packet(input: &[u8]) -> Result<(usize, ProtectedPacket<'_>), PacketError> {
+  let (packet, tail) = decode_long(input)?;
+  Ok((input.len().saturating_sub(tail.len()), packet))
+}
 
-  let dcid_len = usize::from(*take_byte(input, 5)?);
-  if version == VERSION_1 && dcid_len > MAX_CID_LEN {
+#[inline]
+fn decode_packet_split(
+  input: &[u8],
+  local_cid_len: usize,
+) -> Result<(ProtectedPacket<'_>, &[u8]), PacketError> {
+  let &first_byte = input.first().ok_or(TruncatedDetail::new(1))?;
+  if (first_byte & 0x80) == 0 {
+    return decode_short(input, local_cid_len);
+  }
+  decode_long(input)
+}
+
+#[inline]
+fn decode_short(
+  input: &[u8],
+  local_cid_len: usize,
+) -> Result<(ProtectedPacket<'_>, &[u8]), PacketError> {
+  if local_cid_len > MAX_CID_LEN {
+    return Err(PacketError::CidTooLong(CidTooLong::new(local_cid_len)));
+  }
+  let protected_offset = local_cid_len.saturating_add(1);
+  let min_len = protected_offset.saturating_add(1);
+  if input.len() < min_len {
+    return Err(PacketError::Truncated(TruncatedDetail::new(
+      min_len.saturating_sub(input.len()),
+    )));
+  }
+  Ok((
+    ProtectedPacket::Short(ProtectedShort {
+      protected_offset,
+      raw: input,
+    }),
+    &[],
+  ))
+}
+
+#[inline]
+fn decode_long(input: &[u8]) -> Result<(ProtectedPacket<'_>, &[u8]), PacketError> {
+  // Byte 0 (1) + Version (4) + DCID Len (1) = 6 bytes minimum before DCID.
+  let Some((&[first_byte, v0, v1, v2, v3, dcid_len_u8], after_head)) =
+    input.split_first_chunk::<6>()
+  else {
+    return Err(truncated_long_head(input.len()));
+  };
+  let version = u32::from_be_bytes([v0, v1, v2, v3]);
+  if version != VERSION_1 {
+    return decode_other_version(input, version, dcid_len_u8, after_head);
+  }
+
+  let dcid_len = usize::from(dcid_len_u8);
+  if dcid_len > MAX_CID_LEN {
     return Err(PacketError::CidTooLong(CidTooLong::new(dcid_len)));
   }
-  let dcid_start = 6usize;
-  let dcid_end = dcid_start
-    .checked_add(dcid_len)
-    .ok_or(PacketError::InvalidLength)?;
-  let dcid_raw = take_slice(input, dcid_start, dcid_len)?;
-
-  let scid_len = usize::from(*take_byte(input, dcid_end)?);
-  if version == VERSION_1 && scid_len > MAX_CID_LEN {
+  let Some((_, after_dcid)) = after_head.split_at_checked(dcid_len) else {
+    return Err(PacketError::Truncated(TruncatedDetail::new(
+      dcid_len.saturating_sub(after_head.len()),
+    )));
+  };
+  let Some((&scid_len_u8, after_scid_len)) = after_dcid.split_first() else {
+    return Err(PacketError::Truncated(TruncatedDetail::new(1)));
+  };
+  let scid_len = usize::from(scid_len_u8);
+  if scid_len > MAX_CID_LEN {
     return Err(PacketError::CidTooLong(CidTooLong::new(scid_len)));
   }
-  let scid_start = dcid_end.checked_add(1).ok_or(PacketError::InvalidLength)?;
-  let scid_end = scid_start
-    .checked_add(scid_len)
-    .ok_or(PacketError::InvalidLength)?;
-  let scid_raw = take_slice(input, scid_start, scid_len)?;
-
-  if version == VERSION_NEGOTIATION {
-    let versions_bytes = input.get(scid_end..).unwrap_or(&[]);
-    if versions_bytes.is_empty() || (versions_bytes.len() & 3) != 0 {
-      return Err(PacketError::InvalidVersionNegotiation);
-    }
-    return Ok((
-      input.len(),
-      ProtectedPacket::VersionNegotiation(VersionNegotiationPacket {
-        first_byte,
-        dcid: dcid_raw,
-        scid: scid_raw,
-        versions_bytes,
-        raw: input,
-      }),
-    ));
-  }
-
-  if version != VERSION_1 {
-    let payload = input.get(scid_end..).unwrap_or(&[]);
-    return Ok((
-      input.len(),
-      ProtectedPacket::UnknownVersion(UnknownVersionPacket {
-        first_byte,
-        version,
-        dcid: dcid_raw,
-        scid: scid_raw,
-        payload,
-        raw: input,
-      }),
-    ));
-  }
-
-  // QUIC version 1 enforces 0..=20 bytes for both connection IDs (RFC 9000 §17.2).
-  let dcid = ConnectionId::from_slice(dcid_raw)?;
-  let scid = ConnectionId::from_slice(scid_raw)?;
+  let Some((_, rest)) = after_scid_len.split_at_checked(scid_len) else {
+    return Err(PacketError::Truncated(TruncatedDetail::new(
+      scid_len.saturating_sub(after_scid_len.len()),
+    )));
+  };
 
   let long_type = (first_byte >> 4) & 0x03;
   match long_type {
     // Initial (0x00)
     0x00 => {
-      let after_scid = input.get(scid_end..).unwrap_or(&[]);
-      let (tok_len_width, tok_len_u64) = map_varint(varint::decode(after_scid))?;
+      let (tok_len_u64, after_tok_len) = decode_varint_cursor(rest)?;
       let tok_len = usize::try_from(tok_len_u64).map_err(|_| PacketError::InvalidLength)?;
-      let tok_start = scid_end
-        .checked_add(tok_len_width)
-        .ok_or(PacketError::InvalidLength)?;
-      let token = take_slice(input, tok_start, tok_len)?;
-      let len_pos = tok_start
-        .checked_add(tok_len)
-        .ok_or(PacketError::InvalidLength)?;
-      let (protected_offset, packet_end) = read_length_field(input, len_pos)?;
-      let raw = input.get(..packet_end).ok_or(TruncatedDetail::new(1))?;
+      let Some((token, after_token)) = after_tok_len.split_at_checked(tok_len) else {
+        return Err(PacketError::Truncated(TruncatedDetail::new(
+          tok_len.saturating_sub(after_tok_len.len()),
+        )));
+      };
+      let (protected_offset, raw, tail) = split_length_packet(input, after_token)?;
       Ok((
-        packet_end,
         ProtectedPacket::Initial(ProtectedInitial {
-          first_byte,
-          version,
-          dcid,
-          scid,
           token,
           protected_offset,
           raw,
         }),
+        tail,
       ))
     }
     // 0-RTT (0x01) and Handshake (0x02)
     0x01 | 0x02 => {
-      let (protected_offset, packet_end) = read_length_field(input, scid_end)?;
-      let raw = input.get(..packet_end).ok_or(TruncatedDetail::new(1))?;
+      let (protected_offset, raw, tail) = split_length_packet(input, rest)?;
       let long = ProtectedLong {
-        first_byte,
-        version,
-        dcid,
-        scid,
         protected_offset,
         raw,
       };
       if long_type == 0x01 {
-        Ok((packet_end, ProtectedPacket::ZeroRtt(long)))
+        Ok((ProtectedPacket::ZeroRtt(long), tail))
       } else {
-        Ok((packet_end, ProtectedPacket::Handshake(long)))
+        Ok((ProtectedPacket::Handshake(long), tail))
       }
     }
     // Retry (0x03)
-    _ => {
-      let rest = input.get(scid_end..).unwrap_or(&[]);
-      if rest.len() < RETRY_INTEGRITY_TAG_LEN {
-        return Err(PacketError::Truncated(TruncatedDetail::new(
-          RETRY_INTEGRITY_TAG_LEN.saturating_sub(rest.len()),
-        )));
-      }
-      let token_len = rest.len().saturating_sub(RETRY_INTEGRITY_TAG_LEN);
-      if token_len == 0 {
-        return Err(PacketError::EmptyRetryToken);
-      }
-      let token = rest.get(..token_len).ok_or(TruncatedDetail::new(1))?;
-      let tag_slice = rest.get(token_len..).ok_or(TruncatedDetail::new(1))?;
-      let integrity_tag = <&[u8; RETRY_INTEGRITY_TAG_LEN]>::try_from(tag_slice)
-        .map_err(|_| TruncatedDetail::new(1))?;
-      Ok((
-        input.len(),
-        ProtectedPacket::Retry(RetryPacket {
-          first_byte,
-          version,
-          dcid,
-          scid,
-          token,
-          integrity_tag,
-          raw: input,
-        }),
-      ))
-    }
+    _ => decode_retry(input, rest),
   }
 }
 
-fn read_length_field(input: &[u8], len_pos: usize) -> Result<(usize, usize), PacketError> {
-  let rest = input.get(len_pos..).unwrap_or(&[]);
-  let (len_width, payload_len_u64) = map_varint(varint::decode(rest))?;
+#[cold]
+#[inline(never)]
+fn truncated_long_head(len: usize) -> PacketError {
+  if len < 5 {
+    PacketError::Truncated(TruncatedDetail::new(5usize.saturating_sub(len)))
+  } else {
+    PacketError::Truncated(TruncatedDetail::new(1))
+  }
+}
+
+#[cold]
+#[inline(never)]
+fn decode_other_version<'a>(
+  input: &'a [u8],
+  version: u32,
+  dcid_len_u8: u8,
+  after_head: &'a [u8],
+) -> Result<(ProtectedPacket<'a>, &'a [u8]), PacketError> {
+  let dcid_len = usize::from(dcid_len_u8);
+  let Some((_, after_dcid)) = after_head.split_at_checked(dcid_len) else {
+    return Err(PacketError::Truncated(TruncatedDetail::new(
+      dcid_len.saturating_sub(after_head.len()),
+    )));
+  };
+  let Some((&scid_len_u8, after_scid_len)) = after_dcid.split_first() else {
+    return Err(PacketError::Truncated(TruncatedDetail::new(1)));
+  };
+  let scid_len = usize::from(scid_len_u8);
+  let Some((_, tail)) = after_scid_len.split_at_checked(scid_len) else {
+    return Err(PacketError::Truncated(TruncatedDetail::new(
+      scid_len.saturating_sub(after_scid_len.len()),
+    )));
+  };
+  if version == VERSION_NEGOTIATION {
+    if tail.is_empty() || (tail.len() & 3) != 0 {
+      return Err(PacketError::InvalidVersionNegotiation);
+    }
+    return Ok((
+      ProtectedPacket::VersionNegotiation(VersionNegotiationPacket {
+        dcid_len: dcid_len_u8,
+        scid_len: scid_len_u8,
+        raw: input,
+      }),
+      &[],
+    ));
+  }
+  Ok((
+    ProtectedPacket::UnknownVersion(UnknownVersionPacket {
+      version,
+      dcid_len: dcid_len_u8,
+      scid_len: scid_len_u8,
+      raw: input,
+    }),
+    &[],
+  ))
+}
+
+#[cold]
+#[inline(never)]
+fn decode_retry<'a>(
+  input: &'a [u8],
+  rest: &'a [u8],
+) -> Result<(ProtectedPacket<'a>, &'a [u8]), PacketError> {
+  if rest.len() < RETRY_INTEGRITY_TAG_LEN {
+    return Err(PacketError::Truncated(TruncatedDetail::new(
+      RETRY_INTEGRITY_TAG_LEN.saturating_sub(rest.len()),
+    )));
+  }
+  let token_len = rest.len().saturating_sub(RETRY_INTEGRITY_TAG_LEN);
+  if token_len == 0 {
+    return Err(PacketError::EmptyRetryToken);
+  }
+  let Some((token, tag_slice)) = rest.split_at_checked(token_len) else {
+    return Err(PacketError::Truncated(TruncatedDetail::new(1)));
+  };
+  let integrity_tag =
+    <&[u8; RETRY_INTEGRITY_TAG_LEN]>::try_from(tag_slice).map_err(|_| TruncatedDetail::new(1))?;
+  Ok((
+    ProtectedPacket::Retry(RetryPacket {
+      token,
+      integrity_tag,
+      raw: input,
+    }),
+    &[],
+  ))
+}
+
+#[inline]
+fn split_length_packet<'a>(
+  input: &'a [u8],
+  len_slice: &'a [u8],
+) -> Result<(usize, &'a [u8], &'a [u8]), PacketError> {
+  let (payload_len_u64, after_len) = decode_varint_cursor(len_slice)?;
   if payload_len_u64 == 0 {
     return Err(PacketError::InvalidLength);
   }
   let payload_len = usize::try_from(payload_len_u64).map_err(|_| PacketError::InvalidLength)?;
-  let protected_offset = len_pos
-    .checked_add(len_width)
-    .ok_or(PacketError::InvalidLength)?;
+  let protected_offset = input.len().saturating_sub(after_len.len());
   let packet_end = protected_offset
     .checked_add(payload_len)
     .ok_or(PacketError::InvalidLength)?;
-  if packet_end > input.len() {
+  let Some((raw, tail)) = input.split_at_checked(packet_end) else {
     return Err(PacketError::Truncated(TruncatedDetail::new(
       packet_end.saturating_sub(input.len()),
     )));
-  }
-  Ok((protected_offset, packet_end))
+  };
+  Ok((protected_offset, raw, tail))
 }
 
+#[inline]
 fn split_pn(protected_part: &[u8], pn_len: PacketNumberLen) -> Result<(u32, &[u8]), PacketError> {
-  let width = pn_len.as_usize();
-  if protected_part.len() < width {
-    return Err(PacketError::Truncated(TruncatedDetail::new(
-      width.saturating_sub(protected_part.len()),
-    )));
-  }
-  let truncated_pn = match pn_len {
+  match pn_len {
     PacketNumberLen::One => match protected_part {
-      [b0, ..] => u32::from(*b0),
-      _ => return Err(PacketError::Truncated(TruncatedDetail::new(1))),
+      [b0, payload @ ..] => Ok((u32::from(*b0), payload)),
+      _ => Err(PacketError::Truncated(TruncatedDetail::new(1))),
     },
     PacketNumberLen::Two => match protected_part {
-      [b0, b1, ..] => u32::from_be_bytes([0, 0, *b0, *b1]),
-      _ => return Err(PacketError::Truncated(TruncatedDetail::new(1))),
+      [b0, b1, payload @ ..] => Ok((u32::from_be_bytes([0, 0, *b0, *b1]), payload)),
+      _ => Err(PacketError::Truncated(TruncatedDetail::new(
+        2usize.saturating_sub(protected_part.len()),
+      ))),
     },
     PacketNumberLen::Three => match protected_part {
-      [b0, b1, b2, ..] => u32::from_be_bytes([0, *b0, *b1, *b2]),
-      _ => return Err(PacketError::Truncated(TruncatedDetail::new(1))),
+      [b0, b1, b2, payload @ ..] => Ok((u32::from_be_bytes([0, *b0, *b1, *b2]), payload)),
+      _ => Err(PacketError::Truncated(TruncatedDetail::new(
+        3usize.saturating_sub(protected_part.len()),
+      ))),
     },
     PacketNumberLen::Four => match protected_part {
-      [b0, b1, b2, b3, ..] => u32::from_be_bytes([*b0, *b1, *b2, *b3]),
-      _ => return Err(PacketError::Truncated(TruncatedDetail::new(1))),
+      [b0, b1, b2, b3, payload @ ..] => Ok((u32::from_be_bytes([*b0, *b1, *b2, *b3]), payload)),
+      _ => Err(PacketError::Truncated(TruncatedDetail::new(
+        4usize.saturating_sub(protected_part.len()),
+      ))),
     },
+  }
+}
+
+#[inline]
+fn decode_varint_cursor(input: &[u8]) -> Result<(u64, &[u8]), PacketError> {
+  let Some((&first, rest)) = input.split_first() else {
+    return Err(PacketError::Truncated(TruncatedDetail::new(1)));
   };
-  let payload = protected_part.get(width..).unwrap_or(&[]);
-  Ok((truncated_pn, payload))
+  if first < 0x40 {
+    return Ok((u64::from(first), rest));
+  }
+  if first < 0x80 {
+    let Some((&b1, tail)) = rest.split_first() else {
+      return Err(PacketError::Truncated(TruncatedDetail::new(1)));
+    };
+    return Ok((u64::from(u16::from_be_bytes([first & 0x3f, b1])), tail));
+  }
+  decode_varint_wide(input)
 }
 
-#[inline]
-fn take_byte(input: &[u8], at: usize) -> Result<&u8, PacketError> {
-  input.get(at).ok_or_else(|| {
-    PacketError::Truncated(TruncatedDetail::new(
-      at.saturating_add(1).saturating_sub(input.len()),
-    ))
-  })
-}
-
-#[inline]
-fn take_slice(input: &[u8], start: usize, len: usize) -> Result<&[u8], PacketError> {
-  let end = start.checked_add(len).ok_or(PacketError::InvalidLength)?;
-  input
-    .get(start..end)
-    .ok_or_else(|| PacketError::Truncated(TruncatedDetail::new(end.saturating_sub(input.len()))))
+#[cold]
+#[inline(never)]
+fn decode_varint_wide(input: &[u8]) -> Result<(u64, &[u8]), PacketError> {
+  let (width, val) = map_varint(varint::decode(input))?;
+  let Some((_, tail)) = input.split_at_checked(width) else {
+    return Err(PacketError::Truncated(TruncatedDetail::new(1)));
+  };
+  Ok((val, tail))
 }
 
 #[inline]

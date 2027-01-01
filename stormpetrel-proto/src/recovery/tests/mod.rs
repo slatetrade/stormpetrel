@@ -1,4 +1,5 @@
 mod a_line;
+mod bad_lines;
 mod calls;
 mod cubic;
 mod every_row;

@@ -1268,8 +1268,9 @@ fn witness_d5_full_ring_eviction_and_app_limited_stickiness() {
 }
 
 /// D6: `new_path()` expires any running old-path `sp.loss_at` immediately at
-/// `last_now` so old-path packets are settled without waiting on the old path's
-/// RTT, while verbatim `on_new_path()` drops old-path records immediately.
+/// `last_now`, and firing it declares old-path packets below `largest_acked`
+/// lost at once (without waiting on the new path's reset RTT), whereas verbatim
+/// `on_new_path()` drops old-path records on the spot without arming a timer.
 #[test]
 fn witness_d6_new_path_stale_loss_timer_and_old_pto() {
   let limits = Limits::new().with_congestion(CongestionAlgorithm::NewReno);
@@ -1309,8 +1310,8 @@ fn witness_d6_new_path_stale_loss_timer_and_old_pto() {
   assert_eq!(rec.deadline(&view), Some(Time::from_nanos(26_250_000)));
   assert_eq!(model.loss_detection_timer(&view), Some(26_250_000));
 
-  // Migrate to a new path at t = 26 ms: RTT resets to 333 ms (loss_delay = 374.625 ms)
-  // and the running loss timer expires immediately at last_now (26 ms).
+  // Migrate to a new path at t = 26 ms: RTT resets to 333 ms and the running
+  // loss timer expires immediately at last_now (26 ms).
   rec.new_path();
   model.on_new_path();
   assert_eq!(rec.in_flight(), 0);
@@ -1319,16 +1320,16 @@ fn witness_d6_new_path_stale_loss_timer_and_old_pto() {
   assert_eq!(rec.deadline(&view), Some(Time::from_nanos(26 * MS)));
   assert_eq!(model.loss_detection_timer(&view), None);
 
-  // Firing at 26 ms recomputes under the new path's reset RTT (15 + 374.625 = 389.625 ms).
+  // Firing at 26 ms declares old-path pn 0 lost at once and clears the timer.
   let mut lost = Vec::new();
   let owed = rec.handle_deadline(Time::from_nanos(26 * MS), &view, |pn, f| {
     if f == Fate::Lost {
       lost.push(pn);
     }
   });
-  assert!(lost.is_empty());
+  assert_eq!(lost, vec![0]);
   assert_eq!(owed.get(Space::Data), 0);
-  assert_eq!(rec.deadline(&view), Some(Time::from_nanos(389_625_000)));
+  assert_eq!(rec.deadline(&view), None);
 }
 
 /// D7: Unconfirmed PTO differences:

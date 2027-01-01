@@ -84,6 +84,9 @@ pub(crate) struct Received {
   floor: u64,
   /// The peer knows what we have below this one: it is not acknowledged again.
   settled: u64,
+  /// The lowest number that has come since a frame with all open ranges was written, `u64::MAX` if
+  /// there is none.
+  unsent: u64,
   largest_seen: Option<u64>,
   largest_eliciting: Option<u64>,
   largest_at: Time,
@@ -109,6 +112,7 @@ impl Received {
       len: 0,
       floor: 0,
       settled: 0,
+      unsent: u64::MAX,
       largest_seen: None,
       largest_eliciting: None,
       largest_at: Time::from_nanos(0),
@@ -205,6 +209,8 @@ impl Received {
     }
 
     self.insert_range(number);
+    self.settled = self.settled.min(number);
+    self.unsent = self.unsent.min(number);
 
     if eliciting {
       match self.space {
@@ -585,6 +591,9 @@ impl Received {
       *slot = orig;
     }
     let written = encoded?;
+    if fit == limit {
+      self.unsent = u64::MAX;
+    }
     self.ack_due = AckDue::None;
     self.eliciting_since_ack = 0;
     Some((written, largest))
@@ -595,7 +604,7 @@ impl Received {
   /// again (RFC 9000 §13.2.4) while keeping stored ranges for duplicate
   /// suppression across slower paths (RFC 9000 §12.3).
   pub(crate) fn ack_acked(&mut self, largest: u64) {
-    self.settled = self.settled.max(largest.saturating_add(1));
+    self.settled = self.settled.max(largest.saturating_add(1)).min(self.unsent);
   }
 
   /// Verifies all internal invariants of `Received`.
@@ -649,6 +658,9 @@ impl Received {
         return Err(Broken::new("received: settled exceeds largest_seen + 1"));
       }
     }
+    if self.settled > self.unsent {
+      return Err(Broken::new("received: settled exceeds unsent"));
+    }
     if let Some(le) = self.largest_eliciting
       && self.largest_seen.is_none_or(|seen| le > seen)
     {
@@ -671,6 +683,7 @@ impl Received {
     }
     h.write_u64(self.floor);
     h.write_u64(self.settled);
+    h.write_u64(self.unsent);
     h.write_opt_u64(self.largest_seen);
     h.write_opt_u64(self.largest_eliciting);
     h.write_u64(self.largest_at.as_nanos());

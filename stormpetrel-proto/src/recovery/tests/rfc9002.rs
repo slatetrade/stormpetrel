@@ -78,6 +78,9 @@ impl ModelQuietMarks {
         return Some(at);
       }
     }
+    if self.marks.len() < 16 {
+      return None;
+    }
     self.marks.front().map(|&(_, at)| at)
   }
 }

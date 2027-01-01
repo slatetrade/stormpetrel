@@ -122,7 +122,7 @@ no_panic_shim! {
         .len()
         .wrapping_add(usize::from(cid.is_empty()))
         .wrapping_add(cid.as_bytes().len()),
-      Err(err) => err.len().wrapping_add(usize::from(err.is_empty())),
+      Err(err) => err.len(),
     }
   }
 }

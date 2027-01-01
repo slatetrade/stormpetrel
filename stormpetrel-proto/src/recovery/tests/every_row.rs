@@ -258,14 +258,61 @@ fn sec2_new_path_resets_pto_count_and_backoff() {
 }
 
 #[test]
-fn sec2_new_path_expires_running_loss_timer_at_once() {
+fn sec2_new_path_mark_does_not_timestamp_old_path_ack_only_packet() {
   let mut rec = new_rec(true, Limits::new());
-  // Establish a slow 2,000 ms old path (`loss_delay` = 2,250 ms).
+  // Establish a 20 ms RTT on the old path.
   let p0 = rec.sent(ms(0), Space::Data, pkt(1200, true));
   let b0 = encode_ack_buf(&[(p0, p0)], None);
   rec
     .handle_ack(
-      ms(2_000),
+      ms(20),
+      Space::Data,
+      &decode_ack_buf(&b0),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  assert_eq!(rec.rtt(), Duration::from_millis(20));
+
+  // Receiving side on the old 20 ms path: one MAX_DATA (eliciting) and ACK-only packets in flight.
+  let max_data = rec.sent(ms(25), Space::Data, pkt(60, true));
+  let _ack1 = rec.sent(ms(26), Space::Data, pkt(40, false));
+  let _ack2 = rec.sent(ms(30), Space::Data, pkt(40, false));
+  let newest_old_ack = rec.sent(ms(34), Space::Data, pkt(40, false));
+
+  // Migrate to a new path, then send one ACK-only packet 0.1 ms later.
+  rec.new_path();
+  let t_new_ack = ms(34).saturating_add(Duration::from_micros(100));
+  let _new_path_ack = rec.sent(t_new_ack, Space::Data, pkt(40, false));
+
+  // 1 ms later, an ACK arrives naming the old path's MAX_DATA and newest ACK-only packet:
+  // the single new-path mark must not supply a send time for the older packet number.
+  let t_recv = t_new_ack.saturating_add(Duration::from_millis(1));
+  let old_ack = encode_ack_buf(&[(max_data, newest_old_ack)], None);
+  rec
+    .handle_ack(
+      t_recv,
+      Space::Data,
+      &decode_ack_buf(&old_ack),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  assert_eq!(rec.min_rtt(), None);
+  assert_eq!(rec.rtt(), INITIAL_RTT);
+}
+
+#[test]
+fn sec2_new_path_expires_running_loss_timer_at_once() {
+  let mut rec = new_rec(true, Limits::new());
+  // Establish a 20 ms old path (`loss_delay` = 22.5 ms).
+  let p0 = rec.sent(ms(0), Space::Data, pkt(1200, true));
+  let b0 = encode_ack_buf(&[(p0, p0)], None);
+  rec
+    .handle_ack(
+      ms(20),
       Space::Data,
       &decode_ack_buf(&b0),
       Duration::ZERO,
@@ -274,15 +321,15 @@ fn sec2_new_path_expires_running_loss_timer_at_once() {
     )
     .unwrap();
 
-  // Send p1 (carrying item 10) at 5,500 ms and p2 at 6,000 ms; ACK p2 at 7,000 ms.
-  // p1 is 1,500 ms old (< old loss_delay ~2,109 ms), so loss_at is in the future.
+  // Send p1 (carrying item 10) at 50 ms and p2 at 51 ms; ACK p2 at 71 ms.
+  // p1 is 21 ms old (< 22.5 ms loss_delay), so loss_at is in the future.
   assert!(rec.item(Space::Data, 10));
-  let _p1 = rec.sent(ms(5_500), Space::Data, pkt(1200, true));
-  let p2 = rec.sent(ms(6_000), Space::Data, pkt(1200, true));
+  let _p1 = rec.sent(ms(50), Space::Data, pkt(1200, true));
+  let p2 = rec.sent(ms(51), Space::Data, pkt(1200, true));
   let b2 = encode_ack_buf(&[(p2, p2)], None);
   rec
     .handle_ack(
-      ms(7_000),
+      ms(71),
       Space::Data,
       &decode_ack_buf(&b2),
       Duration::ZERO,
@@ -294,16 +341,38 @@ fn sec2_new_path_expires_running_loss_timer_at_once() {
   let mut view = base_view(true, true);
   view.keys = [false, false, true];
   let old_dl = rec.deadline(&view).expect("loss timer armed");
-  assert!(old_dl > ms(7_000));
+  assert!(old_dl > ms(71));
 
-  // Switching path lets the running loss timer expire immediately at last_now
-  // so old-path packets settle without waiting on the old path's RTT.
+  // Switching path lets the running loss timer expire immediately at 71 ms
+  // and declares the old-path packet lost without waiting on the new path's RTT.
   rec.new_path();
-  assert_eq!(rec.deadline(&view), Some(ms(7_000)));
+  assert_eq!(rec.deadline(&view), Some(ms(71)));
   let mut log = Vec::new();
-  let owed = rec.handle_deadline(ms(7_000), &view, collect_fates(&mut log));
+  let owed = rec.handle_deadline(ms(71), &view, collect_fates(&mut log));
   assert_eq!(owed, Owed::NONE);
   assert_eq!(log, [(10, Fate::Lost)]);
+
+  // An old-path packet below a new-path ACK is also declared lost at once on
+  // handle_ack without touching the new path's congestion window.
+  assert!(rec.item(Space::Data, 20));
+  let _p3 = rec.sent(ms(72), Space::Data, pkt(1200, true));
+  rec.new_path();
+  let p4 = rec.sent(ms(73), Space::Data, pkt(1200, true));
+  let w_before = rec.window();
+  let b4 = encode_ack_buf(&[(p4, p4)], None);
+  log.clear();
+  rec
+    .handle_ack(
+      ms(80),
+      Space::Data,
+      &decode_ack_buf(&b4),
+      Duration::ZERO,
+      true,
+      collect_fates(&mut log),
+    )
+    .unwrap();
+  assert_eq!(log, [(20, Fate::Lost)]);
+  assert_eq!(rec.window(), w_before + 1200);
 }
 
 #[test]
@@ -392,6 +461,26 @@ fn sec2_new_path_ecn_tracks_counted_while_disabled_and_ect1_delta() {
   .unwrap();
   assert!(r2.ecn_capable());
   assert_eq!(r2.window(), w_new + 1200);
+
+  // 3. Old-path marked packets whose marks were bleached do not fail ECN on
+  //    the new path when acknowledged alongside a marked new-path packet.
+  let mut r3 = new_rec(true, Limits::new());
+  let old0 = r3.sent(ms(0), Space::Data, ecn_pkt);
+  let old1 = r3.sent(ms(5), Space::Data, ecn_pkt);
+  r3.new_path();
+  let new0 = r3.sent(ms(20), Space::Data, ecn_pkt);
+  let a3 = encode_ack_buf(&[(old0, new0)], Some(EcnCounts::new(1, 0, 0).unwrap()));
+  assert_eq!(old1, old0 + 1);
+  r3.handle_ack(
+    ms(40),
+    Space::Data,
+    &decode_ack_buf(&a3),
+    Duration::ZERO,
+    true,
+    |_, _| {},
+  )
+  .unwrap();
+  assert!(r3.ecn_capable());
 }
 
 // ---- Section 3: ACK handling (points 1–7) ----

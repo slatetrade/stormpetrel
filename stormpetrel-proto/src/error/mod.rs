@@ -44,13 +44,16 @@ pub struct TruncatedDetail {
 }
 
 impl TruncatedDetail {
-  /// Creates a detail from the minimum number of further bytes required.
+  /// Creates a detail from a lower bound on the further octets required.
   #[inline(always)]
   pub const fn new(needed: usize) -> Self {
     Self { needed }
   }
 
-  /// The minimum number of further bytes required.
+  /// Returns a lower bound on the further octets required to complete
+  /// decoding: at least this many further octets are needed, and more may be
+  /// required once later fields are read (for example, trailing ECN counts on
+  /// an `ACK` frame).
   #[inline(always)]
   pub const fn needed(&self) -> usize {
     self.needed

@@ -6,13 +6,14 @@ use core::{
   net::{IpAddr, Ipv4Addr, SocketAddr},
   time::Duration,
 };
-use std::alloc::Allocator;
+use std::alloc::{Allocator, Global};
 
 use crate::{
   cid::ConnectionId,
   error::TransportError,
   frame::{
-    AckRange, EcnCounts, Frame, ResetStreamFrame, StreamDir, StreamFrame, decode_frame, encode_ack,
+    AckRange, CryptoFrame, EcnCounts, Frame, ResetStreamFrame, StreamDir, StreamFrame,
+    decode_frame, encode_ack,
   },
   keys::{
     Crypto, MAX_TOKEN_LEN, Token, TokenAges, TokenFor,
@@ -512,5 +513,185 @@ fn run_recv_refusal_scenario<A: Allocator + Clone>(
   if st.check().is_err() {
     return Err("Streams::check failed after cleanup");
   }
+  Ok(())
+}
+
+/// Exercises `Streams::rest()` over `Global` using only stack scratch buffers
+/// so an external counting global allocator can verify exact live octets at
+/// each lifecycle point (`0` initially, `> 0` while active, `0` behind `rest`,
+/// `> 0` on reuse, `0` behind second `rest`, unchanged on `with_reserved`).
+pub fn exercise_streams_rest_lifecycle(mut sample: impl FnMut(usize)) -> Result<(), &'static str> {
+  let limits = Limits::new()
+    .with_max_local_bidi_streams(2)
+    .with_max_local_uni_streams(2)
+    .with_max_peer_bidi_streams(2)
+    .with_max_peer_uni_streams(2)
+    .with_max_chunks(8)
+    .with_max_items(32)
+    .with_max_crypto_octets(4_096)
+    .with_max_datagrams(4)
+    .with_connection_window(8_192)
+    .with_stream_window(4_096)
+    .with_stream_update_threshold(64)
+    .with_connection_update_threshold(64);
+  let peer_pl = PeerLimits {
+    initial_max_data: 8_192,
+    initial_max_stream_data_bidi_local: 4_096,
+    initial_max_stream_data_bidi_remote: 4_096,
+    initial_max_stream_data_uni: 4_096,
+    initial_max_streams_bidi: 4,
+    initial_max_streams_uni: 4,
+    max_datagram_frame_size: Some(1_200),
+  };
+
+  let mut st: Streams<&'static [u8], Global> = Streams::new_in(true, limits, Global);
+  sample(0);
+  st.peer_limits(peer_pl).map_err(|_| "peer_limits failed")?;
+
+  let run_cycle = |st: &mut Streams<&'static [u8], Global>,
+                   peer_seq: u64,
+                   active_slot: usize,
+                   rest_slot: usize,
+                   sample: &mut dyn FnMut(usize)|
+   -> Result<(), &'static str> {
+    let lb = st.open(StreamDir::Bidi).map_err(|_| "open bidi failed")?;
+    let lu = st.open(StreamDir::Uni).map_err(|_| "open uni failed")?;
+    st.send(lb, b"bidi-send-payload".as_slice())
+      .map_err(|_| "send bidi failed")?;
+    st.send(lu, b"uni-send-payload".as_slice())
+      .map_err(|_| "send uni failed")?;
+    st.finish(lb).map_err(|_| "finish bidi failed")?;
+    st.finish(lu).map_err(|_| "finish uni failed")?;
+
+    let _ = st.write_crypto(Level::Initial, b"initial-crypto".as_slice());
+    let _ = st.write_crypto(Level::Handshake, b"handshake-crypto".as_slice());
+    let _ = st.write_crypto(Level::Data, b"data-crypto".as_slice());
+
+    let mut wire = [0u8; 512];
+    let mut items = [Item::Window; 32];
+    let mut ilen = 0usize;
+    for lvl in Level::ALL {
+      let _ = st.write_new(lvl, &mut wire, |it| {
+        if let Some(slot) = items.get_mut(ilen) {
+          *slot = it;
+          ilen = ilen.saturating_add(1);
+          true
+        } else {
+          false
+        }
+      });
+    }
+    // Lose all written items once so all three wait rings allocate, then retransmit and ACK.
+    for &it in items.get(..ilen).unwrap_or(&[]) {
+      st.settle(it, Fate::Lost);
+    }
+    let mut re_items = [Item::Window; 32];
+    let mut rlen = 0usize;
+    for lvl in Level::ALL {
+      let _ = st.write_again(lvl, &mut wire, |it| {
+        if let Some(slot) = re_items.get_mut(rlen) {
+          *slot = it;
+          rlen = rlen.saturating_add(1);
+          true
+        } else {
+          false
+        }
+      });
+    }
+
+    // Receive out-of-order on peer bidi, peer uni, local bidi, and CRYPTO so blocks/rows allocate.
+    let mut needed = Needed::default();
+    let pb = StreamId::from_parts(peer_seq, false, StreamDir::Bidi).ok_or("bad pb")?;
+    let pu = StreamId::from_parts(peer_seq, false, StreamDir::Uni).ok_or("bad pu")?;
+    for sid in [lb, pb, pu] {
+      st.make_room(&mut needed, sid, 16, 16)
+        .map_err(|_| "make_room ooo")?;
+      let sf_hi = StreamFrame::new(sid.get(), 16, b"0123456789abcdef", true).map_err(|_| "sf")?;
+      st.receive(&sf_hi, |_| 0).map_err(|_| "recv ooo")?;
+    }
+    let crypto_lvl = if peer_seq == 0 {
+      Level::Initial
+    } else {
+      Level::Handshake
+    };
+    st.make_room_crypto(&mut needed, crypto_lvl, 8, 8)
+      .map_err(|_| "make_room_crypto")?;
+    let cf_hi = CryptoFrame::new(8, b"89abcdef").map_err(|_| "cf")?;
+    st.receive_crypto(crypto_lvl, &cf_hi, |_| 0)
+      .map_err(|_| "recv crypto ooo")?;
+    st.send_datagram(b"datagram-payload".as_slice(), 1_200, WhenFull::Refuse)
+      .map_err(|_| "send_datagram")?;
+    sample(active_slot);
+
+    // Drain and settle everything to idle.
+    for &it in re_items.get(..rlen).unwrap_or(&[]) {
+      st.settle(it, Fate::Acked);
+    }
+    for sid in [lb, pb, pu] {
+      st.make_room(&mut needed, sid, 0, 16)
+        .map_err(|_| "make_room head")?;
+      let sf_lo = StreamFrame::new(sid.get(), 0, b"fedcba9876543210", false).map_err(|_| "sf")?;
+      st.receive(&sf_lo, |p| p.octets.len())
+        .map_err(|_| "recv head")?;
+    }
+    let _ = st.reset(pb, 0);
+    st.make_room_crypto(&mut needed, crypto_lvl, 0, 8)
+      .map_err(|_| "make_room_crypto head")?;
+    let cf_lo = CryptoFrame::new(0, b"01234567").map_err(|_| "cf")?;
+    st.receive_crypto(crypto_lvl, &cf_lo, |p| p.octets.len())
+      .map_err(|_| "recv crypto head")?;
+    let _ = st.write_datagram(&mut wire, 1_200);
+    for sid in [lb, lu, pb, pu] {
+      let _ = st.release(sid);
+    }
+    // Drain control twice: first to ack RESET_STREAM (allowing pb to reclaim),
+    // second to drain any MAX_STREAMS queued upon stream reclamation.
+    for _ in 0..2 {
+      let mut ctrl_items = [Item::Window; 16];
+      let mut clen = 0usize;
+      let _ = st.write_control(&mut wire, |it| {
+        if let Some(slot) = ctrl_items.get_mut(clen) {
+          *slot = it;
+          clen = clen.saturating_add(1);
+          true
+        } else {
+          false
+        }
+      });
+      for &it in ctrl_items.get(..clen).unwrap_or(&[]) {
+        st.settle(it, Fate::Acked);
+      }
+    }
+    while st.poll_event().is_some() {}
+    if st.live_streams() != 0
+      || st.live_chunks() != 0
+      || st.live_blocks() != 0
+      || st.live_rows() != 0
+      || st.has_control()
+      || st.has_datagrams()
+    {
+      return Err("streams not idle before rest");
+    }
+    st.rest();
+    #[cfg(feature = "simulation")]
+    if st.check().is_err() {
+      return Err("Streams::check failed after rest");
+    }
+    sample(rest_slot);
+    Ok(())
+  };
+
+  run_cycle(&mut st, 0, 1, 2, &mut sample)?;
+  run_cycle(&mut st, 1, 3, 4, &mut sample)?;
+  drop(st);
+
+  // Pre-reserved instance keeps its memory across rest().
+  let mut reserved: Streams<&'static [u8], Global> =
+    Streams::with_reserved(true, limits, Global).map_err(|_| "with_reserved failed")?;
+  sample(5);
+  reserved.rest();
+  sample(6);
+  drop(reserved);
+  sample(7);
   Ok(())
 }

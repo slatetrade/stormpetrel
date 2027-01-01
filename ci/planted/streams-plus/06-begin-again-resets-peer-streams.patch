@@ -1,8 +1,8 @@
 diff --git a/stormpetrel-proto/src/stream/state.rs b/stormpetrel-proto/src/stream/state.rs
 --- a/stormpetrel-proto/src/stream/state.rs
 +++ b/stormpetrel-proto/src/stream/state.rs
-@@ -895,6 +895,7 @@ impl<B, A: Allocator> Streams<B, A> {
-     self.live_conn_ctrl_items = 0;
+@@ -889,6 +889,7 @@ impl<B, A: Allocator> Streams<B, A> {
+     self.live_end_items = 0;
      self.next_local_seq = ByDir::new(0, 0);
      self.next_peer_seq = ByDir::new(0, 0);
 +    self.peer_max_open = peer_open;

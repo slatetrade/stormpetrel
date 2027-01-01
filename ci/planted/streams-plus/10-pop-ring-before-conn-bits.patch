@@ -1,0 +1,19 @@
+diff --git a/stormpetrel-proto/src/stream/control.rs b/stormpetrel-proto/src/stream/control.rs
+--- a/stormpetrel-proto/src/stream/control.rs
++++ b/stormpetrel-proto/src/stream/control.rs
+@@ -122,11 +122,14 @@ impl<A: Allocator> ControlRing<A> {
+   /// Pops the item that [`front`](Self::front) would show.
+   #[inline]
+   pub(crate) fn pop(&mut self) -> Option<Item> {
++    if let Some(it) = self.ring.pop_front() {
++      return Some(it);
++    }
+     if let Some((bit, it)) = conn_front(self.conn_queued) {
+       self.conn_queued &= !bit;
+       return Some(it);
+     }
+-    self.ring.pop_front()
++    None
+   }
+ 
+   /// Marks `Item::Window` (`MAX_DATA`) due; returns `true` iff it was clear.

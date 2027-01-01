@@ -104,3 +104,5 @@ fn path_inequality_on_port_or_address() {
 mod end_rows;
 #[path = "ids/rows.rs"]
 mod ids_rows;
+#[path = "paths/rows.rs"]
+mod paths_rows;

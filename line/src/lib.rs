@@ -68,11 +68,14 @@ struct LateBursts {
 /// Network impairment, queue-bound, and batching parameters.
 ///
 /// Defaults: 10 ms one-way delay, in order, nothing lost, MTU of 1,452 octets,
-/// unbounded queue, unlimited rate, and each datagram delivered individually.
+/// unbounded queue, no rate limit, no burst loss, no late bursts, and each
+/// datagram delivered individually.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
   delay: Range<Duration>,
   loss: u16,
+  lost_rows_per_mille: u16,
+  lost_rows_len: u8,
   copies: u16,
   flipped_bits: u16,
   ecn_marks: u16,
@@ -80,7 +83,8 @@ pub struct Plan {
   gro: usize,
   max_queue: Option<usize>,
   reorder: Option<Reorder>,
-  rate: Option<u64>,
+  rate: u64,
+  rate_buffer: usize,
   late_bursts: Option<LateBursts>,
   down: bool,
 }
@@ -97,6 +101,8 @@ impl Plan {
     Self {
       delay: DEFAULT_DELAY..DEFAULT_DELAY,
       loss: 0,
+      lost_rows_per_mille: 0,
+      lost_rows_len: 0,
       copies: 0,
       flipped_bits: 0,
       ecn_marks: 0,
@@ -104,7 +110,8 @@ impl Plan {
       gro: 1,
       max_queue: None,
       reorder: None,
-      rate: None,
+      rate: 0,
+      rate_buffer: 0,
       late_bursts: None,
       down: false,
     }
@@ -175,16 +182,29 @@ impl Plan {
     self
   }
 
-  /// Sets the bottleneck link serialization rate in octets per second.
+  /// Limits each direction to `octets_per_second` with a byte-counted waiting
+  /// queue of `buffer` octets.
   ///
-  /// Setting `0` disables rate limiting.
+  /// Each accepted datagram is serialized one behind the other for
+  /// `(data.len() + 28) / octets_per_second` before propagation delay is added.
+  /// Datagrams that would exceed `buffer` waiting octets are tail-dropped and
+  /// counted in [`Report::queue_dropped`]. Setting `octets_per_second` to `0`
+  /// disables rate limiting and the rate buffer.
   #[must_use]
-  pub const fn with_rate(mut self, octets_per_second: u64) -> Self {
-    self.rate = if octets_per_second == 0 {
-      None
-    } else {
-      Some(octets_per_second)
-    };
+  pub const fn with_rate(mut self, octets_per_second: u64, buffer: usize) -> Self {
+    self.rate = octets_per_second;
+    self.rate_buffer = buffer;
+    self
+  }
+
+  /// Drops bursts of `length` consecutive datagrams on a direction, starting
+  /// with probability `per_mille` parts per thousand (`0..=1000`).
+  ///
+  /// Setting `per_mille` or `length` to `0` disables burst loss.
+  #[must_use]
+  pub const fn with_lost_rows(mut self, per_mille: u16, length: u8) -> Self {
+    self.lost_rows_per_mille = per_mille;
+    self.lost_rows_len = length;
     self
   }
 
@@ -322,7 +342,8 @@ pub struct Line {
   forgotten: BTreeSet<SocketAddr>,
   queue: BinaryHeap<Reverse<Packet>>,
   reorder_state: BTreeMap<(SocketAddr, SocketAddr), ReorderDir>,
-  rate_free: BTreeMap<(SocketAddr, SocketAddr), Duration>,
+  rate_state: BTreeMap<(SocketAddr, SocketAddr), RateDir>,
+  burst_loss: BTreeMap<(SocketAddr, SocketAddr), u8>,
   burst_state: BTreeMap<(SocketAddr, SocketAddr), BurstDir>,
   seq: u64,
   sent: u64,
@@ -330,6 +351,13 @@ pub struct Line {
   queue_dropped: u64,
   delivered: u64,
   fingerprint: u64,
+}
+
+#[derive(Default)]
+struct RateDir {
+  busy_until: Duration,
+  waiting: VecDeque<(Duration, usize)>,
+  waiting_bytes: usize,
 }
 
 #[derive(Default)]
@@ -363,7 +391,8 @@ impl Line {
       forgotten: BTreeSet::new(),
       queue: BinaryHeap::new(),
       reorder_state: BTreeMap::new(),
-      rate_free: BTreeMap::new(),
+      rate_state: BTreeMap::new(),
+      burst_loss: BTreeMap::new(),
       burst_state: BTreeMap::new(),
       seq: 0,
       sent: 0,
@@ -577,9 +606,64 @@ impl Line {
       .unwrap_or(&self.plan)
       .clone();
 
-    if plan.down || data.len() > plan.mtu || self.rng.chance(plan.loss) {
+    if plan.down || data.len() > plan.mtu {
       self.lost = self.lost.saturating_add(1);
       return;
+    }
+
+    let dir_key = (seen_from, delivered_to);
+
+    let depart_at = if plan.rate > 0 {
+      let wire_len = data.len().saturating_add(28);
+      let dir = self.rate_state.entry(dir_key).or_default();
+      while dir
+        .waiting
+        .front()
+        .is_some_and(|&(start_at, _)| start_at <= self.now)
+      {
+        if let Some((_, bytes)) = dir.waiting.pop_front() {
+          dir.waiting_bytes = dir.waiting_bytes.saturating_sub(bytes);
+        }
+      }
+      if self.now < dir.busy_until && dir.waiting_bytes.saturating_add(wire_len) > plan.rate_buffer
+      {
+        self.lost = self.lost.saturating_add(1);
+        self.queue_dropped = self.queue_dropped.saturating_add(1);
+        return;
+      }
+      let start_at = self.now.max(dir.busy_until);
+      let ser_ns = (wire_len as u128)
+        .saturating_mul(1_000_000_000u128)
+        .div_ceil(u128::from(plan.rate));
+      let ser_dur = Duration::from_nanos(ser_ns.min(u128::from(u64::MAX)) as u64);
+      let finish_at = start_at.saturating_add(ser_dur);
+      if start_at > self.now {
+        dir.waiting.push_back((start_at, wire_len));
+        dir.waiting_bytes = dir.waiting_bytes.saturating_add(wire_len);
+      }
+      dir.busy_until = finish_at;
+      finish_at
+    } else {
+      self.now
+    };
+
+    if self.rng.chance(plan.loss) {
+      self.lost = self.lost.saturating_add(1);
+      return;
+    }
+
+    if plan.lost_rows_per_mille > 0 && plan.lost_rows_len > 0 {
+      let rem = self.burst_loss.entry(dir_key).or_insert(0);
+      if *rem > 0 {
+        *rem -= 1;
+        self.lost = self.lost.saturating_add(1);
+        return;
+      }
+      if self.rng.chance(plan.lost_rows_per_mille) {
+        *rem = plan.lost_rows_len - 1;
+        self.lost = self.lost.saturating_add(1);
+        return;
+      }
     }
 
     if let Some(cap) = plan.max_queue
@@ -601,26 +685,6 @@ impl Line {
       let bit_idx = (self.rng.next_u64() & 7) as u8;
       payload[byte_idx] ^= 1u8 << bit_idx;
     }
-
-    let dir_key = (seen_from, delivered_to);
-    let depart_at = if let Some(rate) = plan.rate {
-      let free = self
-        .rate_free
-        .get(&dir_key)
-        .copied()
-        .unwrap_or(Duration::ZERO);
-      let start = self.now.max(free);
-      let tx_ns = u128::from(data.len() as u64)
-        .saturating_mul(1_000_000_000)
-        .checked_div(u128::from(rate))
-        .unwrap_or(0);
-      let tx_dur = Duration::from_nanos(u64::try_from(tx_ns).unwrap_or(u64::MAX));
-      let tx_end = start.saturating_add(tx_dur);
-      self.rate_free.insert(dir_key, tx_end);
-      tx_end
-    } else {
-      self.now
-    };
 
     let mut delay = self.sample_delay(&plan.delay);
     if let Some(burst) = plan.late_bursts {
@@ -691,7 +755,7 @@ impl Line {
         let dup_delay = self.sample_delay(&plan.delay);
         let dup_seq = self.next_seq();
         self.queue.push(Reverse(Packet {
-          arrive_at: self.now.saturating_add(dup_delay),
+          arrive_at: depart_at.saturating_add(dup_delay),
           seq: dup_seq,
           from: seen_from,
           to: delivered_to,

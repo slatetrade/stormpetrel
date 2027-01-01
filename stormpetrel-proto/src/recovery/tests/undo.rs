@@ -1075,14 +1075,14 @@ fn undo_and_time_meet_reordering_bar() {
 
     for s in 0..seeds {
       let plan_ord = line::Plan::new()
-        .with_rate(rate)
+        .with_rate(rate, usize::MAX)
         .with_delay(owd..owd)
         .with_loss(loss_pm);
       let (ms_o, _, _) = run_bar_transfer(plan_ord, owd, packets, 500 + s, BarReceiver::Uncapped);
       ord_sum += ms_o;
 
       let plan_jit = line::Plan::new()
-        .with_rate(rate)
+        .with_rate(rate, usize::MAX)
         .with_delay(owd..owd + jit)
         .with_loss(loss_pm);
       let (ms_j, sent_j, lost_j) =
@@ -1091,7 +1091,7 @@ fn undo_and_time_meet_reordering_bar() {
       jit_wasted += sent_j.saturating_sub(u64::from(packets).saturating_add(lost_j));
 
       let plan_burst = line::Plan::new()
-        .with_rate(rate)
+        .with_rate(rate, usize::MAX)
         .with_delay(owd..owd)
         .with_late_bursts(32, 100, jit)
         .with_loss(loss_pm);
@@ -1147,11 +1147,15 @@ fn undo_and_time_meet_reordering_bar() {
       let mut jit_sum = 0u64;
       let mut jit_wasted = 0u64;
       for s in 0..seeds {
-        let plan_ord = line::Plan::new().with_rate(rate).with_delay(owd..owd);
+        let plan_ord = line::Plan::new()
+          .with_rate(rate, usize::MAX)
+          .with_delay(owd..owd);
         let (ms_o, _, _) = run_bar_transfer(plan_ord, owd, packets, 500 + s, BarReceiver::Real);
         ord_sum += ms_o;
 
-        let plan_jit = line::Plan::new().with_rate(rate).with_delay(owd..owd + jit);
+        let plan_jit = line::Plan::new()
+          .with_rate(rate, usize::MAX)
+          .with_delay(owd..owd + jit);
         let (ms_j, sent_j, lost_j) =
           run_bar_transfer(plan_jit, owd, packets, 1_000 + s, BarReceiver::Real);
         jit_sum += ms_j;

@@ -360,6 +360,8 @@ pub(crate) struct Recovery<T: Copy + Default, A: Allocator = Global> {
   round_start: Option<Time>,
   most_in_flight: u64,
   prev_most_in_flight: u64,
+  window_limited: bool,
+  prev_window_limited: bool,
   has_sent: bool,
   has_rtt_sample: bool,
   first_rtt_sample: Option<Time>,
@@ -413,6 +415,8 @@ impl<T: Copy + Default, A: Allocator + Clone> Recovery<T, A> {
       round_start: None,
       most_in_flight: 0,
       prev_most_in_flight: 0,
+      window_limited: false,
+      prev_window_limited: false,
       has_sent: false,
       has_rtt_sample: false,
       first_rtt_sample: None,
@@ -477,6 +481,8 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.round_start = None;
     self.most_in_flight = 0;
     self.prev_most_in_flight = 0;
+    self.window_limited = false;
+    self.prev_window_limited = false;
     self.has_rtt_sample = false;
     self.first_rtt_sample = None;
     self.latest_rtt = Duration::ZERO;
@@ -574,6 +580,12 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
   #[inline]
   pub(crate) const fn ssthresh(&self) -> u64 {
     self.congestion.ssthresh()
+  }
+
+  #[cfg(test)]
+  #[inline]
+  pub(crate) const fn recovery_start(&self) -> Option<Time> {
+    self.congestion.recovery_start()
   }
 
   #[cfg(test)]
@@ -727,9 +739,14 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
           self.round_start = Some(now);
           self.prev_most_in_flight = self.most_in_flight;
           self.most_in_flight = 0;
+          self.prev_window_limited = self.window_limited;
+          self.window_limited = false;
         }
         self.most_in_flight = self.most_in_flight.max(self.in_flight);
         let window = self.congestion.window();
+        if self.in_flight.saturating_add(self.datagram) > window {
+          self.window_limited = true;
+        }
         self
           .pace
           .on_sent(now, size, window, self.smoothed_rtt, self.datagram);
@@ -753,7 +770,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       base_window
     };
     if self.in_flight.saturating_add(self.datagram) > eff_window {
-      self.congestion.clear_idle(now);
+      self.congestion.clear_idle();
       return Room::Window;
     }
     let bucket = match self
@@ -766,7 +783,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
         {
           self.marks |= MARK_RECOVERY_PACER_THROTTLED;
         }
-        self.congestion.clear_idle(now);
+        self.congestion.clear_idle();
         return Room::Pace(until);
       }
     };
@@ -1107,7 +1124,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
             let underused = if window < self.congestion.ssthresh() {
               window >= used.saturating_mul(2)
             } else {
-              used.saturating_add(self.datagram) <= window
+              !(self.window_limited || self.prev_window_limited)
             };
             if underused {
               self.congestion.on_unused_ack(now);
@@ -1739,6 +1756,8 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     h.write_opt_time(self.round_start);
     h.write_u64(self.most_in_flight);
     h.write_u64(self.prev_most_in_flight);
+    h.write_bool(self.window_limited);
+    h.write_bool(self.prev_window_limited);
     h.write_bool(self.has_sent);
     h.write_bool(self.has_rtt_sample);
     h.write_opt_time(self.first_rtt_sample);

@@ -1,0 +1,12 @@
+diff --git a/stormpetrel-proto/src/connection/paths.rs b/stormpetrel-proto/src/connection/paths.rs
+--- a/stormpetrel-proto/src/connection/paths.rs
++++ b/stormpetrel-proto/src/connection/paths.rs
+@@ -668,7 +668,7 @@ impl Paths {
+     let gone = if save_old_in_use {
+       let left = self.last;
+       let mut new_last = old_in_use;
+-      new_last.start_round(now, span);
++      new_last.clear_round();
+       self.last = new_last;
+       self.leave_place(
+         left,

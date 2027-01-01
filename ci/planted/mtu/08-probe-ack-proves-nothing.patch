@@ -1,0 +1,13 @@
+diff --git a/stormpetrel-proto/src/connection/mtu.rs b/stormpetrel-proto/src/connection/mtu.rs
+--- a/stormpetrel-proto/src/connection/mtu.rs
++++ b/stormpetrel-proto/src/connection/mtu.rs
+@@ -333,9 +333,6 @@ impl Mtu {
+       self.probe_size = 0;
+       self.probe_asked_at = Time::from_nanos(0);
+       self.phase = Phase::Ready;
+-      if number >= self.first && confirmed > MTU_FLOOR {
+-        self.apply_proof(number, confirmed);
+-      }
+       return;
+     }
+ 

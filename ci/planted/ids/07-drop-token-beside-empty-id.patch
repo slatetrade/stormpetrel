@@ -1,0 +1,13 @@
+diff --git a/stormpetrel-proto/src/connection/ids.rs b/stormpetrel-proto/src/connection/ids.rs
+--- a/stormpetrel-proto/src/connection/ids.rs
++++ b/stormpetrel-proto/src/connection/ids.rs
+@@ -394,6 +394,9 @@ impl Ids {
+   /// parameters for the peer's sequence number `0` connection ID.
+   pub(crate) fn set_first_token(&mut self, token: ResetToken) {
+     debug_assert!(self.only_first_peer_in_use());
++    if self.peer_empty {
++      return;
++    }
+     for slot in &mut self.theirs {
+       if slot.state != PeerState::Empty && slot.number == 0 {
+         slot.token = token;

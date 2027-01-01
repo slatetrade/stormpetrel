@@ -1,0 +1,21 @@
+diff --git a/stormpetrel-proto/src/connection/mtu.rs b/stormpetrel-proto/src/connection/mtu.rs
+index d377605..318a650 100644
+--- a/stormpetrel-proto/src/connection/mtu.rs
++++ b/stormpetrel-proto/src/connection/mtu.rs
+@@ -159,12 +159,11 @@ impl Mtu {
+ 
+   #[inline]
+   fn top(&self) -> u16 {
+-    let lim = if self.our_most <= self.peer_most {
+-      self.our_most
++    if self.our_most < MTU_FLOOR {
++      MTU_FLOOR
+     } else {
+-      self.peer_most
+-    };
+-    if lim < MTU_FLOOR { MTU_FLOOR } else { lim }
++      self.our_most
++    }
+   }
+ 
+   /// Applies the peer's advertised `max_udp_payload_size` transport parameter.

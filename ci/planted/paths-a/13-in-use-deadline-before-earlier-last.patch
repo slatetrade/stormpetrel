@@ -1,0 +1,12 @@
+diff --git a/stormpetrel-proto/src/connection/paths.rs b/stormpetrel-proto/src/connection/paths.rs
+--- a/stormpetrel-proto/src/connection/paths.rs
++++ b/stormpetrel-proto/src/connection/paths.rs
+@@ -913,7 +913,7 @@ impl Paths {
+     let last_over =
+       self.last.is_occupied() && self.last.round_active() && now >= self.last.end_at();
+ 
+-    if last_over && !(in_use_over && self.in_use.end_at() <= self.last.end_at()) {
++    if last_over && !in_use_over {
+       let old_last_theirs = self.last.theirs();
+       self.remap_all_answers([Some(Spot::InUse), None, Some(Spot::Probed)]);
+       self.last = Place::empty();

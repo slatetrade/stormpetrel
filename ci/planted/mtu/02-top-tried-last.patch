@@ -1,0 +1,12 @@
+diff --git a/stormpetrel-proto/src/connection/mtu.rs b/stormpetrel-proto/src/connection/mtu.rs
+--- a/stormpetrel-proto/src/connection/mtu.rs
++++ b/stormpetrel-proto/src/connection/mtu.rs
+@@ -264,7 +264,7 @@ impl Mtu {
+     if self.size >= bounded_high {
+       return None;
+     }
+-    if !tried_top {
++    if false && !tried_top {
+       return Some(top);
+     }
+     if tries > 0 && self.probe_size > self.size && self.probe_size <= bounded_high {

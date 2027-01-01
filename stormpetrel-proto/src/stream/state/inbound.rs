@@ -7,12 +7,12 @@ use crate::{
   error::{NoMemory, TransportError},
   frame::{
     CryptoFrame, DataBlockedFrame, MAX_STREAMS_LIMIT, MaxDataFrame, MaxStreamDataFrame,
-    MaxStreamsFrame, ResetStreamFrame, StopSendingFrame, StreamDataBlockedFrame, StreamFrame,
-    StreamsBlockedFrame,
+    MaxStreamsFrame, ResetStreamFrame, StopSendingFrame, StreamDataBlockedFrame, StreamDir,
+    StreamFrame, StreamsBlockedFrame,
   },
   stream::{
     Needed,
-    types::{CryptoPiece, Level, Piece, StreamId, StreamKind, make_place},
+    types::{Consumed, CryptoPiece, Level, Piece, StreamId, StreamKind, make_place},
   },
   varint,
 };
@@ -30,12 +30,16 @@ use super::{EVT_OPENED, EVT_RESET, EVT_STOPPED, EVT_STREAM_ROOM, StreamEntry, St
 #[cfg(test)]
 use super::{NONE, StreamSnapshot};
 #[cfg(test)]
-use crate::{frame::StreamDir, stream::types::Item};
+use crate::stream::types::Item;
 
 impl<B, A: Allocator> Streams<B, A> {
   // ── Inbound Pre-Reservation & Stream Resolution ────────────────────────────
 
-  pub(crate) fn make_room_peer_stream(&mut self, stream: StreamId) -> Result<(), NoMemory> {
+  pub(crate) fn make_room_peer_stream(
+    &mut self,
+    needed: &mut Needed,
+    stream: StreamId,
+  ) -> Result<(), NoMemory> {
     let kind = StreamKind::of_id(stream, self.is_client);
     let (dir, seq) = (kind.dir(), stream.index());
     if kind.is_local()
@@ -53,10 +57,26 @@ impl<B, A: Allocator> Streams<B, A> {
     if let Some(st) = self.stores.by_kind.get_mut(kind.as_usize()) {
       st.ensure_places(count)?;
     }
-    let total_after = self.live_streams().saturating_add(count);
-    self.control.ensure_for_streams(total_after)
+    let (next_bidi, next_uni) = match dir {
+      StreamDir::Bidi => (needed.peer_bidi.max(count), needed.peer_uni),
+      StreamDir::Uni => (needed.peer_bidi, needed.peer_uni.max(count)),
+    };
+    let total_after = self
+      .live_streams()
+      .saturating_add(next_bidi)
+      .saturating_add(next_uni);
+    self.control.ensure_for_streams(total_after)?;
+    needed.peer_bidi = next_bidi;
+    needed.peer_uni = next_uni;
+    Ok(())
   }
 
+  /// Pre-reserves stream slots, control-ring room, and receive reassembly
+  /// blocks for one `STREAM` frame before pass 2 runs.
+  ///
+  /// A frame beyond the limit that the peer has been told gets no place; if a
+  /// frame in front of it in the same packet raises the limit, it may end as
+  /// `InternalError`.
   pub(crate) fn make_room(
     &mut self,
     needed: &mut Needed,
@@ -68,8 +88,13 @@ impl<B, A: Allocator> Streams<B, A> {
     if !kind.can_recv() {
       return Ok(());
     }
-    self.make_room_peer_stream(stream)?;
-    self.control.ensure_for_streams(self.live_streams())?;
+    self.make_room_peer_stream(needed, stream)?;
+    self.control.ensure_for_streams(
+      self
+        .live_streams()
+        .saturating_add(needed.peer_bidi)
+        .saturating_add(needed.peer_uni),
+    )?;
     let Some(end) = (len > 0).then(|| offset.checked_add(len as u64)).flatten() else {
       return Ok(());
     };
@@ -169,6 +194,7 @@ impl<B, A: Allocator> Streams<B, A> {
         k = k.saturating_add(1);
       }
       *self.next_peer_seq.get_mut(dir) = seq.saturating_add(1);
+      self.maybe_advertise_peer_streams(dir);
       #[cfg(feature = "simulation")]
       if implicit {
         self.marks |= MARK_STREAM_PEER_IMPLICIT_OPEN;
@@ -181,6 +207,12 @@ impl<B, A: Allocator> Streams<B, A> {
 
   // ── Inbound Frames (Non-Allocating) ────────────────────────────────────────
 
+  /// Delivers an inbound `STREAM` frame, invoking `on` for contiguous octets
+  /// starting at the read cursor.
+  ///
+  /// Whoever leaves octets untaken in `on` hears nothing of what follows,
+  /// neither through `on` nor through an event, and must come back by itself
+  /// via `read` and `consume`.
   pub(crate) fn receive(
     &mut self,
     frame: &StreamFrame<'_>,
@@ -241,10 +273,14 @@ impl<B, A: Allocator> Streams<B, A> {
       .get(usize::try_from(start.saturating_sub(offset)).unwrap_or(data.len())..)
       .unwrap_or(&[]);
     if start != s.recv.ready || s.recv.read != s.recv.ready {
-      if !slice.is_empty() {
-        self.recv_pool.store_slice(&mut s.recv, None, start, slice);
-      }
-      return Ok(());
+      let stored = slice.is_empty() || self.recv_pool.store_slice(&mut s.recv, None, start, slice);
+      self.maybe_update_conn_window();
+      self.maybe_update_stream_window(place, false);
+      return if stored {
+        Ok(())
+      } else {
+        Err(TransportError::InternalError)
+      };
     }
     let number = s.attached;
     if slice.is_empty() {
@@ -272,8 +308,9 @@ impl<B, A: Allocator> Streams<B, A> {
     s.recv.ready = s.recv.ready.saturating_add(taken_u64);
     self.recv_pool.free_before_read(&mut s.recv, None);
     let store_rem = taken < slice.len();
+    let mut stored = true;
     if store_rem {
-      self.recv_pool.store_slice(
+      stored = self.recv_pool.store_slice(
         &mut s.recv,
         None,
         start.saturating_add(taken_u64),
@@ -285,7 +322,11 @@ impl<B, A: Allocator> Streams<B, A> {
     self.credit_connection(taken_u64);
     self.maybe_update_stream_window(place, false);
     if store_rem {
-      return Ok(());
+      return if stored {
+        Ok(())
+      } else {
+        Err(TransportError::InternalError)
+      };
     }
     if piece_end {
       self.finish_stream_recv(place);
@@ -370,10 +411,14 @@ impl<B, A: Allocator> Streams<B, A> {
       return Ok(());
     }
     if start != c.recv.ready || c.recv.read != c.recv.ready {
-      self
+      return if self
         .recv_pool
-        .store_slice(&mut c.recv, Some(level), start, slice);
-      return Ok(());
+        .store_slice(&mut c.recv, Some(level), start, slice)
+      {
+        Ok(())
+      } else {
+        Err(TransportError::InternalError)
+      };
     }
     let taken = on(CryptoPiece {
       level,
@@ -385,13 +430,16 @@ impl<B, A: Allocator> Streams<B, A> {
     c.recv.ready = c.recv.ready.saturating_add(t_u64);
     self.recv_pool.free_before_read(&mut c.recv, Some(level));
     if taken < slice.len() {
-      self.recv_pool.store_slice(
+      return if self.recv_pool.store_slice(
         &mut c.recv,
         Some(level),
         start.saturating_add(t_u64),
         slice.get(taken..).unwrap_or(&[]),
-      );
-      return Ok(());
+      ) {
+        Ok(())
+      } else {
+        Err(TransportError::InternalError)
+      };
     }
     self.recv_pool.advance_ready(&mut c.recv, Some(level));
     while c.recv.read < c.recv.ready {
@@ -473,7 +521,7 @@ impl<B, A: Allocator> Streams<B, A> {
     let eligible = self
       .stores
       .get(place)
-      .is_some_and(|(_, s)| !s.send_ended && !s.end_acked && s.reset_code.is_none());
+      .is_some_and(|(_, s)| !s.send_ended && s.reset_code.is_none());
     if eligible && self.reset_place(place, frame.error_code()) {
       if let Some((_, s)) = self.stores.get_mut(place) {
         s.stopped_code = frame.error_code();
@@ -539,6 +587,11 @@ impl<B, A: Allocator> Streams<B, A> {
 
   // ── Reading Buffered Octets ────────────────────────────────────────────────
 
+  /// Returns the next contiguous buffered slice on `stream`, if any.
+  ///
+  /// Whoever leaves octets untaken hears nothing of what follows, neither
+  /// through `on` nor through an event, and must come back by itself via
+  /// `read` and `consume`.
   pub(crate) fn read(&self, stream: StreamId) -> Option<Piece<'_>> {
     let place = self.stores.find(stream, self.is_client)?;
     let (id, s) = self.stores.get(place)?;
@@ -562,15 +615,21 @@ impl<B, A: Allocator> Streams<B, A> {
     })
   }
 
-  pub(crate) fn consume(&mut self, stream: StreamId, n: usize) -> usize {
+  /// Advances `stream`'s read cursor by up to `n` ready octets, returning how
+  /// many octets were consumed and whether the receive half ended by it.
+  ///
+  /// [`Consumed::ended`] counts as the end of the receive half and is reported
+  /// once; calling `consume(stream, 0)` takes an end that carries no unread
+  /// octets.
+  pub(crate) fn consume(&mut self, stream: StreamId, n: usize) -> Consumed {
     let Some(place) = self.stores.find(stream, self.is_client) else {
-      return 0;
+      return Consumed::ZERO;
     };
     let Some((_, s)) = self.stores.get_mut(place) else {
-      return 0;
+      return Consumed::ZERO;
     };
     if s.recv_ended || s.stopped_locally || s.peer_reset {
-      return 0;
+      return Consumed::ZERO;
     }
     let avail = usize::try_from(s.recv.ready.saturating_sub(s.recv.read)).unwrap_or(usize::MAX);
     let take = n.min(avail);
@@ -582,7 +641,7 @@ impl<B, A: Allocator> Streams<B, A> {
     if at_end {
       self.finish_stream_recv(place);
     }
-    take
+    Consumed::new(take, at_end)
   }
 
   pub(crate) fn read_crypto(&self, level: Level) -> Option<CryptoPiece<'_>> {
@@ -618,11 +677,36 @@ impl<B, A: Allocator> Streams<B, A> {
         "streams: conn_recv_highest exceeds conn_recv_max_data",
       ));
     }
+    let conn_target = self
+      .conn_recv_consumed
+      .saturating_add(self.limits.connection_window())
+      .min(varint::MAX);
+    if self.conn_recv_highest == self.conn_recv_max_data && conn_target > self.conn_recv_max_data {
+      return Err(Broken::new(
+        "streams: conn_recv window exhausted while credit is owed",
+      ));
+    }
     if self.conn_send_used > self.peer_max_data {
       return Err(Broken::new("streams: conn_send_used exceeds peer_max_data"));
     }
     if self.live_data_items > self.limits.max_items() {
       return Err(Broken::new("streams: live_data_items exceeds max_items"));
+    }
+    if !self.recv_pool.check_free_rows_empty() {
+      return Err(Broken::new("streams: freed receive row is not empty"));
+    }
+    for dir in [StreamDir::Bidi, StreamDir::Uni] {
+      let advertised = *self.peer_advertised_streams.get(dir);
+      let target = self
+        .peer_gone
+        .get(dir)
+        .saturating_add(*self.peer_max_open.get(dir))
+        .min(MAX_STREAMS_LIMIT);
+      if *self.next_peer_seq.get(dir) == advertised && target > advertised {
+        return Err(Broken::new(
+          "streams: peer stream limit exhausted while credit is owed",
+        ));
+      }
     }
     let mut err: Option<Broken> = None;
     for st in &self.stores.by_kind {
@@ -645,6 +729,20 @@ impl<B, A: Allocator> Streams<B, A> {
         } else if s.recv.highest > s.recv_max_data {
           err = Some(Broken::new(
             "streams: stream recv.highest exceeds recv_max_data",
+          ));
+        } else if !s.recv_ended
+          && !s.stopped_locally
+          && s.recv.final_size.is_none()
+          && s.recv.highest == s.recv_max_data
+          && s
+            .recv
+            .read
+            .saturating_add(s.recv_window_cap)
+            .min(varint::MAX)
+            > s.recv_max_data
+        {
+          err = Some(Broken::new(
+            "streams: stream recv window exhausted while credit is owed",
           ));
         } else if s.recv.final_size.is_some_and(|fs| s.recv.highest > fs) {
           err = Some(Broken::new(
@@ -864,6 +962,10 @@ impl<B, A: Allocator> Streams<B, A> {
 
   pub(crate) fn recv_rows_capacity(&self) -> usize {
     self.recv_pool.rows_capacity()
+  }
+
+  pub(crate) fn control_ring_capacity(&self) -> usize {
+    self.control.capacity()
   }
 
   pub(crate) fn wait_len(&self, level: Level) -> usize {

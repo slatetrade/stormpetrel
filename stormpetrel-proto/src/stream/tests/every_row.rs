@@ -11,8 +11,11 @@ use crate::{
   received::Space,
   recovery::{Fate, Recovery, Sent},
   stream::{
-    Streams,
-    types::{CryptoError, DatagramError, Item, Level, OpenError, SendError, StreamEvent, StreamId},
+    Needed, Streams,
+    types::{
+      Consumed, CryptoError, DatagramError, Item, Level, OpenError, SendError, StreamEvent,
+      StreamId,
+    },
   },
   time::Time,
 };
@@ -40,9 +43,10 @@ fn sec2_row1_octets_acked_and_last_octet_finishes_after_end() {
   s.send(id, vec![0xab; 2_000]).unwrap();
   s.finish(id).unwrap();
 
-  // Packet 1 carries first 1,100 octets; packet 2 carries remaining 900 + End.
+  // Packet 1 carries first 1,100 octets (4-byte header + 1,100 payload);
+  // packet 2 carries remaining 900 + End.
   let mut items1 = Vec::new();
-  let mut out1 = [0u8; 1_120];
+  let mut out1 = [0u8; 1_104];
   let n1 = s.write_new(Level::Data, &mut out1, |it| {
     items1.push(it);
     true
@@ -50,7 +54,7 @@ fn sec2_row1_octets_acked_and_last_octet_finishes_after_end() {
   assert!(n1 > 0 && items1.len() == 1);
 
   let mut items2 = Vec::new();
-  let mut out2 = [0u8; 1_120];
+  let mut out2 = [0u8; 1_106];
   let n2 = s.write_new(Level::Data, &mut out2, |it| {
     items2.push(it);
     true
@@ -97,7 +101,7 @@ fn sec2_row1_octets_lost_requeues_or_acks_when_reset() {
   s.send(id, vec![1; 1_500]).unwrap();
 
   let mut items = Vec::new();
-  let mut out = [0u8; 1_120];
+  let mut out = [0u8; 1_104];
   assert!(
     s.write_new(Level::Data, &mut out, |it| {
       items.push(it);
@@ -665,7 +669,9 @@ fn mistake_06_no_credit_for_untaken_octets() {
   assert_eq!(s.conn_recv_max_data(), 4_096);
   assert!(!s.has_control());
   // Once caller consumes 500, credit advances by exactly 500.
-  assert_eq!(s.consume(sid, 500), 500);
+  let c = s.consume(sid, 500);
+  assert_eq!(c.octets(), 500);
+  assert!(!c.ended());
   assert_eq!(s.conn_recv_consumed(), 500);
   assert_eq!(s.conn_recv_max_data(), 4_596);
   assert!(s.has_control());
@@ -735,10 +741,10 @@ fn mistake_09_reset_final_size_is_sent_not_handed_over() {
   s.peer_limits(peer_limits_for(10_000, 10_000, 4, 4, None))
     .unwrap();
   let id = s.open(StreamDir::Uni).unwrap();
-  // Hand over 5,000 octets, send only 1,100, then reset!
+  // Hand over 5,000 octets, send only 1,100 (4-byte header + 1,100 payload), then reset!
   s.send(id, vec![3u8; 5_000]).unwrap();
   assert_eq!(s.conn_send_used(), 5_000);
-  let mut out = [0u8; 1_120];
+  let mut out = [0u8; 1_104];
   assert!(s.write_new(Level::Data, &mut out, |_| true) > 0);
   assert!(s.reset(id, 77));
   // Unsent 3,900 octets returned immediately to connection send window!
@@ -768,15 +774,16 @@ fn mistake_10_chunk_survives_last_octet_acked_before_first() {
   s.send(id, vec![0x42; 2_200]).unwrap();
 
   let mut items = Vec::new();
-  let mut out = [0u8; 1_120];
+  let mut out1 = [0u8; 1_104];
   assert!(
-    s.write_new(Level::Data, &mut out, |it| {
+    s.write_new(Level::Data, &mut out1, |it| {
       items.push(it);
       true
     }) > 0
   );
+  let mut out2 = [0u8; 1_106];
   assert!(
-    s.write_new(Level::Data, &mut out, |it| {
+    s.write_new(Level::Data, &mut out2, |it| {
       items.push(it);
       true
     }) > 0
@@ -1251,21 +1258,21 @@ fn max_streams_wakes_open_after_peer_limit() {
 
 #[test]
 fn crypto_buffer_exceeded_reassembly_and_discard() {
-  let limits = Limits::new().with_max_crypto_octets(256);
+  let limits = Limits::new().with_max_crypto_octets(4_096);
   let mut s: Streams<Vec<u8>, Global> = Streams::with_reserved(true, limits, Global).unwrap();
 
-  // Out-of-order up to exact 256-octet bound succeeds.
+  // Out-of-order up to exact 4,096-octet bound succeeds.
   s.receive_crypto(
     Level::Initial,
-    &CryptoFrame::new(200, &[0xaa; 56]).unwrap(),
+    &CryptoFrame::new(4_000, &[0xaa; 96]).unwrap(),
     |_| 0,
   )
   .unwrap();
-  // One octet past 256 -> CRYPTO_BUFFER_EXCEEDED.
+  // One octet past 4,096 -> CRYPTO_BUFFER_EXCEEDED.
   assert_eq!(
     s.receive_crypto(
       Level::Initial,
-      &CryptoFrame::new(256, &[0xbb]).unwrap(),
+      &CryptoFrame::new(4_096, &[0xbb]).unwrap(),
       |_| 0
     ),
     Err(TransportError::CryptoBufferExceeded)
@@ -1274,7 +1281,7 @@ fn crypto_buffer_exceeded_reassembly_and_discard() {
   let mut got = Vec::new();
   s.receive_crypto(
     Level::Initial,
-    &CryptoFrame::new(0, &[0x11; 200]).unwrap(),
+    &CryptoFrame::new(0, &[0x11; 4_000]).unwrap(),
     |p| {
       let take = p.octets.len().min(100);
       got.extend_from_slice(&p.octets[..take]);
@@ -1288,9 +1295,9 @@ fn crypto_buffer_exceeded_reassembly_and_discard() {
     got.extend_from_slice(piece.octets);
     assert_eq!(s.consume_crypto(Level::Initial, n), n);
   }
-  assert_eq!(got.len(), 256);
-  assert_eq!(&got[..200], &[0x11; 200][..]);
-  assert_eq!(&got[200..], &[0xaa; 56][..]);
+  assert_eq!(got.len(), 4_096);
+  assert_eq!(&got[..4_000], &[0x11; 4_000][..]);
+  assert_eq!(&got[4_000..], &[0xaa; 96][..]);
   assert_eq!(s.live_blocks(), 0);
 }
 
@@ -1504,14 +1511,17 @@ fn crypto_large_flight_257_items_all_lost_and_200kb_in_70_octet_packets() {
 
   let mut first_wave = Vec::new();
   let mut buf = [0u8; 530];
+  let mut sent_off = 0u64;
   loop {
-    let n = sender.write_new(Level::Handshake, &mut buf, |it| {
+    let room = 1 + crate::varint::len_of(sent_off) + 2 + 512;
+    let n = sender.write_new(Level::Handshake, &mut buf[..room], |it| {
       first_wave.push(it);
       true
     });
     if n == 0 {
       break;
     }
+    sent_off += 512;
   }
   assert_eq!(first_wave.len(), 256);
 
@@ -1690,4 +1700,948 @@ fn reset_stream_after_stopped_recv_ended_validates_final_size_and_emits_no_event
   assert!(s.poll_event().is_none());
   #[cfg(feature = "simulation")]
   s.check().unwrap();
+}
+
+#[test]
+fn consume_reports_receive_end_without_re_reading_and_takes_empty_end() {
+  // Case A: 100 octets shown and left -> FIN alone arrives -> consume(100) ends
+  // the receive half and reports ended() once.
+  let limits = Limits::new().with_max_peer_bidi_streams(4);
+  let mut s: Streams<Vec<u8>, Global> = Streams::with_reserved(false, limits, Global).unwrap();
+  let sid = StreamId::from_parts(0, true, StreamDir::Bidi).unwrap();
+  s.receive(
+    &StreamFrame::new(sid.get(), 0, &[0x11; 100], false).unwrap(),
+    |p| {
+      assert_eq!(p.octets.len(), 100);
+      assert!(!p.end);
+      0
+    },
+  )
+  .unwrap();
+  let p = s.read(sid).unwrap();
+  assert_eq!(p.octets.len(), 100);
+  assert!(!p.end);
+
+  let mut calls = 0usize;
+  s.receive(
+    &StreamFrame::new(sid.get(), 100, &[], true).unwrap(),
+    |_| {
+      calls += 1;
+      0
+    },
+  )
+  .unwrap();
+  assert_eq!(calls, 0);
+
+  let c = s.consume(sid, 100);
+  assert_eq!(c.octets(), 100);
+  assert!(c.ended());
+  assert!(s.read(sid).is_none());
+  assert_eq!(s.consume(sid, 0), Consumed::ZERO);
+
+  // Case B: 5,000 octets + FIN buffered across two 4 KiB blocks -> read() only
+  // shows the first 4,096 with end == false -> consume(5_000) takes all 5,000
+  // and reports ended() == true once.
+  let sid2 = StreamId::from_parts(1, true, StreamDir::Bidi).unwrap();
+  s.receive(
+    &StreamFrame::new(sid2.get(), 0, &[0x22; 5_000], true).unwrap(),
+    |_| 0,
+  )
+  .unwrap();
+  let p2 = s.read(sid2).unwrap();
+  assert_eq!(p2.octets.len(), 4_096);
+  assert!(!p2.end);
+  let c2 = s.consume(sid2, 5_000);
+  assert_eq!(c2.octets(), 5_000);
+  assert!(c2.ended());
+  assert!(s.read(sid2).is_none());
+  assert_eq!(s.consume(sid2, 0), Consumed::ZERO);
+
+  // Case C: out-of-order FIN behind a gap, then gap closed leaving octets
+  // unread; consuming the octets ends the receive half once.
+  let sid3 = StreamId::from_parts(2, true, StreamDir::Bidi).unwrap();
+  s.receive(
+    &StreamFrame::new(sid3.get(), 0, &[0x33; 10], false).unwrap(),
+    |_| 0,
+  )
+  .unwrap();
+  assert_eq!(s.consume(sid3, 10), Consumed::new(10, false));
+  let sid4 = StreamId::from_parts(3, true, StreamDir::Bidi).unwrap();
+  s.receive(&StreamFrame::new(sid4.get(), 10, &[], true).unwrap(), |_| 0)
+    .unwrap();
+  s.receive(
+    &StreamFrame::new(sid4.get(), 0, &[0x44; 10], false).unwrap(),
+    |p| {
+      assert_eq!(p.octets.len(), 10);
+      assert!(p.end);
+      0
+    },
+  )
+  .unwrap();
+  assert_eq!(s.consume(sid4, 10), Consumed::new(10, true));
+  assert_eq!(s.consume(sid4, 0), Consumed::ZERO);
+
+  // Empty FIN arriving while unread octets are buffered at offset 10..14.
+  s.receive(
+    &StreamFrame::new(sid3.get(), 10, &[0x55; 4], false).unwrap(),
+    |_| 0,
+  )
+  .unwrap();
+  s.receive(&StreamFrame::new(sid3.get(), 14, &[], true).unwrap(), |_| 0)
+    .unwrap();
+  assert_eq!(s.consume(sid3, 4), Consumed::new(4, true));
+  assert_eq!(s.consume(sid3, 0), Consumed::ZERO);
+
+  // Case D: partial consume reports ended() == false, final consume reports
+  // ended() == true once, and consume(0) before end returns Consumed::ZERO.
+  let mut s2: Streams<Vec<u8>, Global> = Streams::with_reserved(false, limits, Global).unwrap();
+  let sid5 = StreamId::from_parts(0, true, StreamDir::Uni).unwrap();
+  s2.receive(
+    &StreamFrame::new(sid5.get(), 0, &[0x66; 8], false).unwrap(),
+    |_| 0,
+  )
+  .unwrap();
+  assert_eq!(s2.consume(sid5, 0), Consumed::ZERO);
+  s2.receive(&StreamFrame::new(sid5.get(), 8, &[], true).unwrap(), |_| 0)
+    .unwrap();
+  assert_eq!(s2.consume(sid5, 4), Consumed::new(4, false));
+  assert_eq!(s2.consume(sid5, 4), Consumed::new(4, true));
+  assert_eq!(s2.consume(sid5, 0), Consumed::ZERO);
+}
+
+fn pump_pair_once(
+  src: &mut Streams<Vec<u8>, Global>,
+  dst: &mut Streams<Vec<u8>, Global>,
+  on: &mut impl FnMut(crate::stream::types::Piece<'_>) -> usize,
+) -> bool {
+  let mut buf = [0u8; 1_225];
+  let mut items = Vec::new();
+  let mut pos = src.write_control(&mut buf, |it| {
+    items.push(it);
+    true
+  });
+  pos += src.write_again(Level::Data, &mut buf[pos..], |it| {
+    items.push(it);
+    true
+  });
+  pos += src.write_new(Level::Data, &mut buf[pos..], |it| {
+    items.push(it);
+    true
+  });
+  if pos == 0 {
+    return false;
+  }
+  let frames: Vec<Frame<'_>> = decode_payload(&buf[..pos])
+    .expect("valid payload")
+    .map(|r| r.expect("valid frame"))
+    .collect();
+  let mut need = crate::stream::Needed::default();
+  for f in &frames {
+    if let Frame::Stream(sf) = f {
+      let sid = StreamId::new(sf.stream_id()).unwrap();
+      dst
+        .make_room(&mut need, sid, sf.offset(), sf.data().len())
+        .unwrap();
+    }
+  }
+  for f in frames {
+    match f {
+      Frame::Stream(sf) => dst.receive(&sf, &mut *on).unwrap(),
+      Frame::MaxData(md) => dst.handle_max_data(&md),
+      Frame::MaxStreamData(msd) => dst.handle_max_stream_data(&msd).unwrap(),
+      Frame::MaxStreams(ms) => dst.handle_max_streams(&ms),
+      _ => {}
+    }
+  }
+  for it in items {
+    src.settle(it, Fate::Acked);
+  }
+  #[cfg(feature = "simulation")]
+  {
+    src.check().unwrap();
+    dst.check().unwrap();
+  }
+  true
+}
+
+#[test]
+fn window_update_fires_when_highest_exhausts_stream_or_connection_window() {
+  // Case A: single stream with 64 KiB window; 30,000 octets consumed (below
+  // half-window threshold), then a 40,000-octet message buffered unread while
+  // waiting for the full unit. Exhausting the 64 KiB stream window must push
+  // MAX_STREAM_DATA for the owed 30,000 octets so the sender finishes.
+  let ls = Limits::new()
+    .with_stream_window(65_536)
+    .with_connection_window(1 << 20);
+  let lc = Limits::new()
+    .with_stream_window(4 << 20)
+    .with_connection_window(16 << 20);
+  let mut c: Streams<Vec<u8>, Global> = Streams::new_in(true, lc, Global);
+  let mut s: Streams<Vec<u8>, Global> = Streams::new_in(false, ls, Global);
+  c.peer_limits(peer_limits_for(
+    ls.connection_window(),
+    ls.stream_window(),
+    u64::from(ls.max_peer_bidi_streams()),
+    u64::from(ls.max_peer_uni_streams()),
+    None,
+  ))
+  .unwrap();
+  s.peer_limits(peer_limits_for(
+    lc.connection_window(),
+    lc.stream_window(),
+    u64::from(lc.max_peer_bidi_streams()),
+    u64::from(lc.max_peer_uni_streams()),
+    None,
+  ))
+  .unwrap();
+  let sid = c.open(StreamDir::Bidi).unwrap();
+  let first = 30_000usize;
+  let unit = 40_000usize;
+  let total = first + unit;
+  let mut queued = 0usize;
+  let mut want = first;
+  loop {
+    while queued < total {
+      let room = c.send_room(sid).octets();
+      if room == 0 {
+        break;
+      }
+      let take = (room as usize).min(total - queued).min(16_384);
+      c.send(sid, vec![0xaa; take]).unwrap();
+      queued += take;
+    }
+    let mut moved = false;
+    while pump_pair_once(&mut c, &mut s, &mut |p| {
+      let t = p.octets.len().min(want);
+      want -= t;
+      t
+    }) {
+      moved = true;
+    }
+    while pump_pair_once(&mut s, &mut c, &mut |_| 0) {
+      moved = true;
+    }
+    let snap = s.inspect_stream(sid).unwrap();
+    if snap.recv_ready.saturating_sub(snap.recv_read) >= unit as u64 {
+      let consumed = s.consume(sid, unit);
+      assert_eq!(consumed, Consumed::new(unit, false));
+      break;
+    }
+    assert!(
+      moved,
+      "single stream stalled with {} of {} octets queued",
+      queued, total
+    );
+  }
+  assert_eq!(queued, total);
+
+  // Case B: connection window exhausted by four unread request streams after
+  // an encoder stream consumed 30,000 octets (below threshold). A subsequent
+  // 100-octet encoder update must not stall behind the owed connection credit.
+  let ls2 = Limits::new();
+  let lc2 = Limits::new()
+    .with_stream_window(4 << 20)
+    .with_connection_window(16 << 20);
+  let mut c2: Streams<Vec<u8>, Global> = Streams::new_in(true, lc2, Global);
+  let mut s2: Streams<Vec<u8>, Global> = Streams::new_in(false, ls2, Global);
+  c2.peer_limits(peer_limits_for(
+    ls2.connection_window(),
+    ls2.stream_window(),
+    u64::from(ls2.max_peer_bidi_streams()),
+    u64::from(ls2.max_peer_uni_streams()),
+    None,
+  ))
+  .unwrap();
+  s2.peer_limits(peer_limits_for(
+    lc2.connection_window(),
+    lc2.stream_window(),
+    u64::from(lc2.max_peer_bidi_streams()),
+    u64::from(lc2.max_peer_uni_streams()),
+    None,
+  ))
+  .unwrap();
+  let enc = c2.open(StreamDir::Uni).unwrap();
+  let reqs = [
+    c2.open(StreamDir::Bidi).unwrap(),
+    c2.open(StreamDir::Bidi).unwrap(),
+    c2.open(StreamDir::Bidi).unwrap(),
+    c2.open(StreamDir::Bidi).unwrap(),
+  ];
+  let mut enc_taken = 0usize;
+  let feed = |c: &mut Streams<Vec<u8>, Global>,
+              s: &mut Streams<Vec<u8>, Global>,
+              targets: &mut [(StreamId, usize)],
+              taken: &mut usize| {
+    loop {
+      for (id, left) in targets.iter_mut() {
+        while *left > 0 {
+          let room = c.send_room(*id).octets();
+          if room == 0 {
+            break;
+          }
+          let take = (room as usize).min(*left).min(16_384);
+          c.send(*id, vec![0xbb; take]).unwrap();
+          *left -= take;
+        }
+      }
+      let mut moved = false;
+      while pump_pair_once(c, s, &mut |p| {
+        if p.stream == enc {
+          *taken += p.octets.len();
+          p.octets.len()
+        } else {
+          0
+        }
+      }) {
+        moved = true;
+      }
+      while pump_pair_once(s, c, &mut |_| 0) {
+        moved = true;
+      }
+      if !moved {
+        break;
+      }
+    }
+  };
+  let mut phase1 = [(enc, 30_000)];
+  feed(&mut c2, &mut s2, &mut phase1, &mut enc_taken);
+  assert_eq!(enc_taken, 30_000);
+  let mut phase2 = [
+    (reqs[0], 520_000),
+    (reqs[1], 520_000),
+    (reqs[2], 520_000),
+    (reqs[3], 520_000),
+  ];
+  feed(&mut c2, &mut s2, &mut phase2, &mut enc_taken);
+  let mut phase3 = [(enc, 100)];
+  feed(&mut c2, &mut s2, &mut phase3, &mut enc_taken);
+  assert_eq!(phase3[0].1, 0);
+  assert_eq!(enc_taken, 30_100);
+}
+
+#[test]
+fn frame_fills_packet_and_equal_rank_turns_share_fairly() {
+  // Single STREAM and single CRYPTO frame fill a 1,400-byte packet with zero
+  // trailing room while splitting internal tracking items at 1,100 / 512.
+  let lim_single = Limits::new()
+    .with_max_send_octets(1 << 20)
+    .with_max_crypto_octets(64 * 1024);
+  let mut single: Streams<Vec<u8>, Global> = Streams::new_in(true, lim_single, Global);
+  single
+    .peer_limits(peer_limits_for(1 << 20, 1 << 20, 8, 8, None))
+    .unwrap();
+  let sid = single.open(StreamDir::Bidi).unwrap();
+  single.send(sid, vec![0x5a; 10_000]).unwrap();
+  let mut pkt = [0u8; 1_400];
+  let mut s_items = Vec::new();
+  let n_stream = single.write_new(Level::Data, &mut pkt, |it| {
+    s_items.push(it);
+    true
+  });
+  assert_eq!(n_stream, 1_400, "single STREAM frame must fill the packet");
+  assert_eq!(
+    s_items.len(),
+    2,
+    "1,396 octets splits into 1,100 + 296 items"
+  );
+  let frames: Vec<Frame<'_>> = decode_payload(&pkt[..n_stream])
+    .unwrap()
+    .map(|r| r.unwrap())
+    .collect();
+  assert_eq!(frames.len(), 1);
+  match frames[0] {
+    Frame::Stream(sf) => assert_eq!(sf.data().len(), 1_396),
+    other => panic!("expected STREAM frame, got {other:?}"),
+  }
+
+  single
+    .write_crypto(Level::Handshake, vec![0x3c; 4_096])
+    .unwrap();
+  let mut c_items = Vec::new();
+  let n_crypto = single.write_new(Level::Handshake, &mut pkt, |it| {
+    c_items.push(it);
+    true
+  });
+  assert_eq!(n_crypto, 1_400, "single CRYPTO frame must fill the packet");
+  assert_eq!(
+    c_items.len(),
+    3,
+    "1,396 CRYPTO octets splits into 512 + 512 + 372 items"
+  );
+
+  // Two and four equal-rank streams taking turns get equal shares across
+  // 1-RTT datagram sizes from 1,200 to 1,472 and CID lengths 0, 8, 20.
+  let sizes: Vec<usize> = if cfg!(miri) {
+    vec![1_200, 1_252, 1_350, 1_452, 1_472]
+  } else {
+    (1_200usize..=1_472).collect()
+  };
+  let packets = if cfg!(miri) { 8usize } else { 16usize };
+  let lim_fair = Limits::new()
+    .with_max_send_octets(1 << 20)
+    .with_max_chunks(1_024)
+    .with_max_items(1_024);
+  for n_streams in [2usize, 4usize] {
+    for cid_len in [0usize, 8, 20] {
+      for &dgram in &sizes {
+        let room = dgram - 1 - cid_len - 2 - 16;
+        let mut s: Streams<Vec<u8>, Global> = Streams::new_in(true, lim_fair, Global);
+        s.peer_limits(peer_limits_for(
+          crate::varint::MAX,
+          crate::varint::MAX,
+          16,
+          16,
+          None,
+        ))
+        .unwrap();
+        let mut ids = Vec::with_capacity(n_streams);
+        for _ in 0..n_streams {
+          let id = s.open(StreamDir::Bidi).unwrap();
+          s.send(id, vec![0x11; 32 * 1024]).unwrap();
+          ids.push(id);
+        }
+        let mut got = vec![0usize; n_streams];
+        let mut buf = vec![0u8; room];
+        for _ in 0..packets {
+          let mut items = Vec::new();
+          let n = s.write_new(Level::Data, &mut buf, |it| {
+            items.push(it);
+            true
+          });
+          assert_eq!(n, room, "packet of room {room} left unused trailing space");
+          for res in decode_payload(&buf[..n]).unwrap() {
+            match res.unwrap() {
+              Frame::Stream(sf) => {
+                let idx = ids
+                  .iter()
+                  .position(|id| id.get() == sf.stream_id())
+                  .unwrap();
+                got[idx] += sf.data().len();
+              }
+              other => panic!("unexpected frame {other:?}"),
+            }
+          }
+          for it in items {
+            s.settle(it, Fate::Acked);
+          }
+        }
+        let total: usize = got.iter().sum();
+        let expected = total / n_streams;
+        for (idx, &bytes) in got.iter().enumerate() {
+          let diff = bytes.abs_diff(expected);
+          assert!(
+            diff <= expected / 50,
+            "unfair share for n={n_streams} dgram={dgram} cid={cid_len} stream {idx}: got {bytes}, expected ~{expected}"
+          );
+        }
+      }
+    }
+  }
+}
+
+#[test]
+fn receive_without_room_for_octets_returns_internal_error() {
+  let limits = Limits::new();
+  let mut s: Streams<Vec<u8>, Global> = Streams::new_in(false, limits, Global);
+  s.peer_limits(peer_limits_for(1 << 30, 1 << 30, 100, 8, None))
+    .unwrap();
+  let sid = StreamId::from_parts(0, true, StreamDir::Bidi).unwrap();
+
+  // Room made for the stream slot alone, not for buffered octets.
+  let mut needed = Needed::default();
+  s.make_room_peer_stream(&mut needed, sid).unwrap();
+  let err = s
+    .receive(
+      &StreamFrame::new(sid.get(), 0, &[0xaa; 1_000], false).unwrap(),
+      |_| 0,
+    )
+    .unwrap_err();
+  assert_eq!(err, TransportError::InternalError);
+
+  // Out-of-order stream frame without make_room also returns InternalError.
+  let err_ooo = s
+    .receive(
+      &StreamFrame::new(sid.get(), 2_000, &[0xbb; 100], false).unwrap(),
+      |_| 0,
+    )
+    .unwrap_err();
+  assert_eq!(err_ooo, TransportError::InternalError);
+
+  // CRYPTO frame left untaken without make_room_crypto also returns InternalError.
+  let err_crypto = s
+    .receive_crypto(
+      Level::Initial,
+      &CryptoFrame::new(0, &[0xcc; 200]).unwrap(),
+      |_| 0,
+    )
+    .unwrap_err();
+  assert_eq!(err_crypto, TransportError::InternalError);
+}
+
+#[test]
+fn send_room_closed_for_unknown_finished_reset_and_stopped_streams() {
+  let limits = Limits::new()
+    .with_max_local_bidi_streams(8)
+    .with_max_peer_uni_streams(4);
+  let mut s: Streams<Vec<u8>, Global> = Streams::with_reserved(true, limits, Global).unwrap();
+  s.peer_limits(peer_limits_for(65_536, 16_384, 8, 4, None))
+    .unwrap();
+
+  // 1. Unknown stream: closed, zero octets, held == None, no event armed.
+  let unknown = StreamId::from_parts(7, true, StreamDir::Bidi).unwrap();
+  let r_unknown = s.send_room(unknown);
+  assert_eq!(r_unknown.octets(), 0);
+  assert_eq!(r_unknown.held(), None);
+  assert!(r_unknown.is_closed());
+  assert!(r_unknown.is_empty());
+
+  // 2. Finished stream: closed after finish().
+  let finished = s.open(StreamDir::Bidi).unwrap();
+  assert!(!s.send_room(finished).is_closed());
+  s.finish(finished).unwrap();
+  let r_finished = s.send_room(finished);
+  assert_eq!(r_finished.octets(), 0);
+  assert_eq!(r_finished.held(), None);
+  assert!(r_finished.is_closed());
+  assert!(r_finished.is_empty());
+
+  // 3. Reset stream: closed after local reset().
+  let reset = s.open(StreamDir::Bidi).unwrap();
+  assert!(s.reset(reset, 0x10));
+  let r_reset = s.send_room(reset);
+  assert_eq!(r_reset.octets(), 0);
+  assert_eq!(r_reset.held(), None);
+  assert!(r_reset.is_closed());
+  assert!(r_reset.is_empty());
+
+  // 4. Stopped stream: closed after peer STOP_SENDING.
+  let stopped = s.open(StreamDir::Bidi).unwrap();
+  s.handle_stop_sending(&StopSendingFrame::new(stopped.get(), 0x20).unwrap())
+    .unwrap();
+  let r_stopped = s.send_room(stopped);
+  assert_eq!(r_stopped.octets(), 0);
+  assert_eq!(r_stopped.held(), None);
+  assert!(r_stopped.is_closed());
+  assert!(r_stopped.is_empty());
+
+  // Also verify receive-only peer uni stream reports closed.
+  let peer_uni = StreamId::from_parts(0, false, StreamDir::Uni).unwrap();
+  s.receive(
+    &StreamFrame::new(peer_uni.get(), 0, b"hi", false).unwrap(),
+    |p| p.octets.len(),
+  )
+  .unwrap();
+  let r_peer_uni = s.send_room(peer_uni);
+  assert_eq!(r_peer_uni.octets(), 0);
+  assert_eq!(r_peer_uni.held(), None);
+  assert!(r_peer_uni.is_closed());
+
+  // Raising peer limits later must not fire StreamRoom for any closed stream.
+  let _ = drain_events(&mut s);
+  s.peer_limits(peer_limits_for(131_072, 32_768, 16, 8, None))
+    .unwrap();
+  assert!(drain_events(&mut s).is_empty());
+}
+
+#[test]
+fn peer_limits_walks_live_streams_not_configured_cap() {
+  // With u32::MAX configured stream limits, calling peer_limits twice
+  // (remembered early-data parameters then handshake parameters) must finish
+  // immediately in O(live) and still wake every blocked live stream.
+  let limits = Limits::new()
+    .with_max_local_bidi_streams(u32::MAX)
+    .with_max_local_uni_streams(u32::MAX)
+    .with_max_peer_bidi_streams(u32::MAX);
+  let mut s: Streams<Vec<u8>, Global> = Streams::new_in(true, limits, Global);
+  s.peer_limits(peer_limits_for(65_536, 0, 8, 8, None))
+    .unwrap();
+  let b0 = s.open(StreamDir::Bidi).unwrap();
+  let b1 = s.open(StreamDir::Bidi).unwrap();
+  let u0 = s.open(StreamDir::Uni).unwrap();
+  assert_eq!(s.send_room(b0).held(), Some(Held::Stream));
+  assert_eq!(s.send_room(b1).held(), Some(Held::Stream));
+  assert_eq!(s.send_room(u0).held(), Some(Held::Stream));
+
+  s.peer_limits(peer_limits_for(65_536, 4_096, 8, 8, None))
+    .unwrap();
+  let events = drain_events(&mut s);
+  assert_eq!(
+    events,
+    vec![
+      StreamEvent::StreamRoom {
+        stream: b0,
+        number: None,
+      },
+      StreamEvent::StreamRoom {
+        stream: b1,
+        number: None,
+      },
+      StreamEvent::StreamRoom {
+        stream: u0,
+        number: None,
+      },
+    ]
+  );
+  #[cfg(feature = "simulation")]
+  s.check().unwrap();
+}
+
+#[test]
+fn stop_sending_after_fin_acked_while_earlier_octets_unacked_resets_stream() {
+  let limits = Limits::new().with_max_local_bidi_streams(4);
+  let mut s: Streams<Vec<u8>, Global> = Streams::with_reserved(true, limits, Global).unwrap();
+  s.peer_limits(peer_limits_for(65_536, 16_384, 4, 4, None))
+    .unwrap();
+  let id = s.open(StreamDir::Bidi).unwrap();
+  s.attach(id, 42);
+  s.send(id, vec![0xab; 2_000]).unwrap();
+  s.finish(id).unwrap();
+
+  // Packet 1 carries [0..1_100); packet 2 carries [1_100..2_000) + FIN.
+  let mut items1 = Vec::new();
+  let mut out1 = [0u8; 1_104];
+  assert!(
+    s.write_new(Level::Data, &mut out1, |it| {
+      items1.push(it);
+      true
+    }) > 0
+  );
+  let mut items2 = Vec::new();
+  let mut out2 = [0u8; 1_106];
+  assert!(
+    s.write_new(Level::Data, &mut out2, |it| {
+      items2.push(it);
+      true
+    }) > 0
+  );
+  assert!(matches!(items2.last(), Some(Item::End(_))));
+
+  // Acknowledge packet 2 (including FIN) while packet 1's octets remain open.
+  for &it in &items2 {
+    s.settle(it, Fate::Acked);
+  }
+  assert!(drain_events(&mut s).is_empty());
+
+  // STOP_SENDING arrives: send_ended is still false, so RESET_STREAM must go
+  // out and Stopped must fire for the application.
+  s.handle_stop_sending(&StopSendingFrame::new(id.get(), 0x77).unwrap())
+    .unwrap();
+  assert_eq!(
+    drain_events(&mut s),
+    vec![StreamEvent::Stopped {
+      stream: id,
+      number: Some(42),
+      code: 0x77,
+    }]
+  );
+  let mut ctrl = [0u8; 64];
+  let mut ctrl_items = Vec::new();
+  let n = s.write_control(&mut ctrl, |it| {
+    ctrl_items.push(it);
+    true
+  });
+  let frames: Vec<Frame<'_>> = decode_payload(&ctrl[..n])
+    .unwrap()
+    .map(|r| r.unwrap())
+    .collect();
+  assert_eq!(
+    frames,
+    vec![Frame::ResetStream(
+      ResetStreamFrame::new(id.get(), 0x77, 2_000).unwrap()
+    )]
+  );
+
+  // Losing packet 1's octets after STOP_SENDING must not retransmit them.
+  for &it in &items1 {
+    s.settle(it, Fate::Lost);
+  }
+  assert!(!s.has_waiting(Level::Data));
+  for &it in &ctrl_items {
+    s.settle(it, Fate::Acked);
+  }
+  assert_eq!(s.live_chunks(), 0);
+  #[cfg(feature = "simulation")]
+  s.check().unwrap();
+}
+
+#[test]
+fn ensure_places_grows_when_more_than_half_live_and_squeezes_when_half_empty() {
+  use crate::stream::store::StreamStore;
+
+  // Case A: list length 8 with 7 live streams and 1 interior tombstone
+  // (live * 2 = 14 > 8): ensure_places(1) must grow rather than squeeze.
+  let mut store: StreamStore<u32, Global> = StreamStore::new_in(32, Global);
+  for i in 0u64..8 {
+    let id = StreamId::from_parts(i, true, StreamDir::Bidi).unwrap();
+    assert!(store.has_place());
+    assert!(store.insert(id, i as u32).is_some());
+  }
+  assert_eq!(store.list_len(), 8);
+  assert_eq!(store.list_back(), 8);
+  assert!(
+    store
+      .remove(StreamId::from_parts(4, true, StreamDir::Bidi).unwrap())
+      .is_some()
+  );
+  assert_eq!(store.live(), 7);
+  store.ensure_places(1).unwrap();
+  assert!(
+    store.list_len() > 8,
+    "ensure_places must grow when list is more than half live"
+  );
+  assert_eq!(
+    store.list_back(),
+    8,
+    "ensure_places must not squeeze when list is more than half live"
+  );
+
+  // Case B: list length 8 with 4 live streams and 4 interior tombstones
+  // (live * 2 = 8 <= 8, live + 1 <= 8): ensure_places(1) must squeeze in place.
+  let mut half: StreamStore<u32, Global> = StreamStore::new_in(32, Global);
+  for i in 0u64..8 {
+    let id = StreamId::from_parts(i, true, StreamDir::Bidi).unwrap();
+    assert!(half.has_place());
+    assert!(half.insert(id, i as u32).is_some());
+  }
+  for i in [1u64, 3, 5, 6] {
+    assert!(
+      half
+        .remove(StreamId::from_parts(i, true, StreamDir::Bidi).unwrap())
+        .is_some()
+    );
+  }
+  assert_eq!(half.live(), 4);
+  assert_eq!(half.list_len(), 8);
+  assert_eq!(half.list_back(), 8);
+  half.ensure_places(1).unwrap();
+  assert_eq!(
+    half.list_len(),
+    8,
+    "ensure_places must squeeze in place when half-empty"
+  );
+  assert_eq!(half.list_back(), 4);
+}
+
+#[test]
+fn recv_pool_reuses_empty_rows_and_free_all_wraps_from_row_head() {
+  // Small 16 KiB window -> row_len = 6 slots, easy to wrap row_head across
+  // multiple blocks before freeing via stop() and reusing the same row.
+  let limits = Limits::new()
+    .with_max_peer_bidi_streams(4)
+    .with_stream_window(16_384)
+    .with_connection_window(65_536);
+  let mut s: Streams<Vec<u8>, Global> = Streams::new_in(false, limits, Global);
+  let s0 = StreamId::from_parts(0, true, StreamDir::Bidi).unwrap();
+  let s1 = StreamId::from_parts(1, true, StreamDir::Bidi).unwrap();
+
+  // Seed an out-of-order block at block 1 (+10 gap) so the row stays live,
+  // then advance read across 5 blocks (20 KiB) so row_head wraps to slot 5
+  // with blocks stored at slots 5 and 0 before free_all runs via stop().
+  let mut seed_need = crate::stream::Needed::default();
+  s.make_room(&mut seed_need, s0, 4_096 + 10, 10).unwrap();
+  s.receive(
+    &StreamFrame::new(s0.get(), 4_096 + 10, &[0xdd; 10], false).unwrap(),
+    |_| 0,
+  )
+  .unwrap();
+  for i in 0u64..5 {
+    let off = i * 4_096;
+    let mut need = crate::stream::Needed::default();
+    s.make_room(&mut need, s0, off + 8_192 + 10, 10).unwrap();
+    s.make_room(&mut need, s0, off, 4_096).unwrap();
+    s.receive(
+      &StreamFrame::new(s0.get(), off + 8_192 + 10, &[i as u8; 10], false).unwrap(),
+      |_| 0,
+    )
+    .unwrap();
+    s.receive(
+      &StreamFrame::new(s0.get(), off, &[0xaa; 4_096], false).unwrap(),
+      |p| p.octets.len(),
+    )
+    .unwrap();
+  }
+  assert_eq!(s.live_rows(), 1);
+  assert_eq!(s.live_stream_blocks(), 2);
+  assert_eq!(s.recv_rows_capacity(), 1);
+  assert!(s.stop(s0, 0x33));
+  assert_eq!(s.live_rows(), 0);
+  assert_eq!(s.live_stream_blocks(), 0);
+  #[cfg(feature = "simulation")]
+  s.check().unwrap();
+
+  // Reuse the freed row on stream s1 without growing row capacity; verify exact
+  // out-of-order reassembly across the reused row.
+  let mut need2 = crate::stream::Needed::default();
+  s.make_room(&mut need2, s1, 4_096, 300).unwrap();
+  s.receive(
+    &StreamFrame::new(s1.get(), 4_096, &[0x77; 300], true).unwrap(),
+    |_| 0,
+  )
+  .unwrap();
+  assert_eq!(s.live_rows(), 1);
+  assert_eq!(s.recv_rows_capacity(), 1);
+  let mut need3 = crate::stream::Needed::default();
+  s.make_room(&mut need3, s1, 0, 4_096).unwrap();
+  let mut got = Vec::new();
+  let mut ended = false;
+  s.receive(
+    &StreamFrame::new(s1.get(), 0, &[0x55; 4_096], false).unwrap(),
+    |p| {
+      got.extend_from_slice(p.octets);
+      ended |= p.end;
+      p.octets.len()
+    },
+  )
+  .unwrap();
+  assert_eq!(got.len(), 4_396);
+  assert!(ended);
+  assert_eq!(&got[..4_096], &[0x55; 4_096][..]);
+  assert_eq!(&got[4_096..], &[0x77; 300][..]);
+  assert_eq!(s.live_rows(), 0);
+  assert_eq!(s.live_stream_blocks(), 0);
+  #[cfg(feature = "simulation")]
+  s.check().unwrap();
+}
+
+#[test]
+fn has_new_reflects_item_budget_and_allows_front_end_only_stream() {
+  // 1. Data stream item budget (64): once all 64 live items are in use,
+  //    has_new(Data) becomes false even with unsent octets remaining, EXCEPT
+  //    when the front stream in rank order has only its End left.
+  let limits = Limits::new()
+    .with_max_items(64)
+    .with_max_send_octets(256 * 1024)
+    .with_max_crypto_octets(256 * 1024);
+  let mut s: Streams<Vec<u8>, Global> = Streams::new_in(true, limits, Global);
+  s.peer_limits(peer_limits_for(256 * 1024, 256 * 1024, 8, 8, None))
+    .unwrap();
+  let data_stream = s.open(StreamDir::Bidi).unwrap();
+  s.send(data_stream, vec![0xaa; 65 * 1_100]).unwrap();
+  assert!(s.has_new(Level::Data));
+
+  let mut items = Vec::new();
+  let mut pkt = [0u8; 1_200];
+  while s.has_new(Level::Data) {
+    let n = s.write_new(Level::Data, &mut pkt, |it| {
+      items.push(it);
+      true
+    });
+    assert!(n > 0, "has_new was true yet write_new wrote 0");
+  }
+  assert_eq!(items.len(), 64);
+  assert_eq!(s.live_data_items(), 64);
+  assert!(!s.has_new(Level::Data));
+  assert_eq!(s.write_new(Level::Data, &mut pkt, |_| true), 0);
+
+  // An End-only stream placed ahead of the blocked stream needs no item budget.
+  let fin_only = s.open(StreamDir::Bidi).unwrap();
+  s.set_rank(fin_only, crate::Rank::HIGHEST, false);
+  s.finish(fin_only).unwrap();
+  assert!(s.has_new(Level::Data));
+  let mut end_items = Vec::new();
+  let n_end = s.write_new(Level::Data, &mut pkt, |it| {
+    end_items.push(it);
+    true
+  });
+  assert!(n_end > 0);
+  assert_eq!(end_items.len(), 1);
+  assert!(matches!(end_items[0], Item::End(_)));
+  assert!(!s.has_new(Level::Data));
+
+  // Acknowledging one data item re-opens the budget and restores has_new.
+  s.settle(items[0], Fate::Acked);
+  assert!(s.has_new(Level::Data));
+
+  // 2. CRYPTO item budget (HANDSHAKE_MAX_ITEMS = 256): has_new(Handshake)
+  //    turns false once all 256 items are in use and returns true on ack.
+  s.write_crypto(Level::Handshake, vec![0xbb; 257 * 512])
+    .unwrap();
+  let mut crypto_items = Vec::new();
+  let mut cbuf = [0u8; 530];
+  let mut off = 0u64;
+  while s.has_new(Level::Handshake) {
+    let room = 1 + crate::varint::len_of(off) + 2 + 512;
+    let n = s.write_new(Level::Handshake, &mut cbuf[..room], |it| {
+      crypto_items.push(it);
+      true
+    });
+    assert!(n > 0, "has_new(Handshake) was true yet write_new wrote 0");
+    off += 512;
+  }
+  assert_eq!(crypto_items.len(), 256);
+  assert!(!s.has_new(Level::Handshake));
+  assert_eq!(s.write_new(Level::Handshake, &mut cbuf, |_| true), 0);
+  s.settle(crypto_items[0], Fate::Acked);
+  assert!(s.has_new(Level::Handshake));
+}
+
+#[test]
+fn max_streams_fires_below_quarter_when_peer_exhausts_advertised_limit() {
+  // Ordering A: peer exhausts all 8 uni streams first (quarter threshold = 2),
+  // then 1 stream finishes and is released -> MAX_STREAMS(9) must go out at once.
+  let limits = Limits::new().with_max_peer_uni_streams(8);
+  let mut s1: Streams<Vec<u8>, Global> = Streams::with_reserved(false, limits, Global).unwrap();
+  for i in 0u64..8 {
+    let sid = StreamId::from_parts(i, true, StreamDir::Uni).unwrap();
+    s1.receive(
+      &StreamFrame::new(sid.get(), 0, b"x", i == 0).unwrap(),
+      |p| p.octets.len(),
+    )
+    .unwrap();
+  }
+  assert_eq!(s1.peer_advertised_streams(StreamDir::Uni), 8);
+  assert!(!s1.has_control());
+  let first = StreamId::from_parts(0, true, StreamDir::Uni).unwrap();
+  assert!(s1.release(first));
+  assert_eq!(s1.peer_advertised_streams(StreamDir::Uni), 9);
+  assert!(s1.has_control());
+  let mut ctrl = [0u8; 32];
+  let n = s1.write_control(&mut ctrl, |_| true);
+  let frames: Vec<Frame<'_>> = decode_payload(&ctrl[..n])
+    .unwrap()
+    .map(|r| r.unwrap())
+    .collect();
+  assert_eq!(
+    frames,
+    vec![Frame::MaxStreams(
+      MaxStreamsFrame::new(StreamDir::Uni, 9).unwrap()
+    )]
+  );
+  #[cfg(feature = "simulation")]
+  s1.check().unwrap();
+
+  // Ordering B: 1 stream finishes and is released while 7 stream numbers remain
+  // (below quarter = 2, so MAX_STREAMS waits), then peer opens streams 1..=7
+  // exhausting the advertised limit -> MAX_STREAMS(9) fires immediately on open.
+  let mut s2: Streams<Vec<u8>, Global> = Streams::with_reserved(false, limits, Global).unwrap();
+  s2.receive(
+    &StreamFrame::new(first.get(), 0, b"x", true).unwrap(),
+    |p| p.octets.len(),
+  )
+  .unwrap();
+  assert!(s2.release(first));
+  assert_eq!(s2.peer_advertised_streams(StreamDir::Uni), 8);
+  assert!(!s2.has_control());
+  for i in 1u64..8 {
+    let sid = StreamId::from_parts(i, true, StreamDir::Uni).unwrap();
+    s2.receive(&StreamFrame::new(sid.get(), 0, b"x", false).unwrap(), |p| {
+      p.octets.len()
+    })
+    .unwrap();
+  }
+  assert_eq!(s2.peer_advertised_streams(StreamDir::Uni), 9);
+  assert!(s2.has_control());
+  let n2 = s2.write_control(&mut ctrl, |_| true);
+  let frames2: Vec<Frame<'_>> = decode_payload(&ctrl[..n2])
+    .unwrap()
+    .map(|r| r.unwrap())
+    .collect();
+  assert_eq!(
+    frames2,
+    vec![Frame::MaxStreams(
+      MaxStreamsFrame::new(StreamDir::Uni, 9).unwrap()
+    )]
+  );
+  #[cfg(feature = "simulation")]
+  s2.check().unwrap();
 }

@@ -6,7 +6,24 @@ use std::alloc::Global;
 
 use crate::{
   cid::ConnectionId,
-connection::{config::Config, end::{End, Reason}, ids::{IdFrame, Ids}, parameters::{Eight, Seen, peers, remembered}, paths::{Origin, Outcome, Paths, Spot}, mtu::{Change, Mtu}, Path}, frame::{Frame, NewConnectionIdFrame, StreamDir, decode_frame}, endpoint::{table::{Added, TOKENS_EACH, Table}, attempts::{AttemptLimits, Attempts, First, Judged, judge, write_refusal}, used::{NoTokens, TwoPeriods, UsedTokens}, nobody::{Nobody, destination}, Handle}, error::TransportError,
+  connection::{
+    Path,
+    config::Config,
+    end::{End, Reason},
+    ids::{IdFrame, Ids},
+    mtu::{Change, Mtu},
+    parameters::{Eight, Seen, peers, remembered},
+    paths::{Origin, Outcome, Paths, Spot},
+  },
+  endpoint::{
+    Handle,
+    attempts::{AttemptLimits, Attempts, First, Judged, judge, write_refusal},
+    nobody::{Nobody, destination},
+    table::{Added, TOKENS_EACH, Table},
+    used::{NoTokens, TwoPeriods, UsedTokens},
+  },
+  error::TransportError,
+  frame::{Frame, NewConnectionIdFrame, StreamDir, decode_frame},
   keys::{
     MAX_TOKEN_LEN, ResetToken, Token, TokenAges, TokenFor,
     hollow::{Hollow, HollowKeys},
@@ -313,7 +330,10 @@ pub fn streams_receive(
         if let Some(piece) = s.0.read(id) {
           acc = acc.wrapping_add(piece.octets.len() as u64);
         }
-        acc = acc.wrapping_add(s.0.consume(id, take_cap) as u64);
+        let consumed = s.0.consume(id, take_cap);
+        acc = acc
+          .wrapping_add(consumed.octets() as u64)
+          .wrapping_add(u64::from(consumed.ended()));
       }
     }
     Frame::Crypto(cf) => {

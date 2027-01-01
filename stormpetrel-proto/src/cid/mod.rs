@@ -61,6 +61,27 @@ impl ConnectionId {
     Ok(Self { len: len_u8, bytes })
   }
 
+  /// Copies a pre-validated slice (`slice.len() <= MAX_CID_LEN`) into an inline
+  /// [`ConnectionId`].
+  #[inline]
+  pub(crate) const fn from_valid_slice(slice: &[u8]) -> Self {
+    let mut bytes = [0u8; MAX_CID_LEN];
+    let len = if slice.len() <= MAX_CID_LEN {
+      slice.len()
+    } else {
+      MAX_CID_LEN
+    };
+    if let (Some((src, _)), Some((dst, _))) =
+      (slice.split_at_checked(len), bytes.split_at_mut_checked(len))
+    {
+      dst.copy_from_slice(src);
+    }
+    Self {
+      len: len as u8,
+      bytes,
+    }
+  }
+
   /// Returns the active connection ID octets.
   #[inline]
   pub fn as_bytes(&self) -> &[u8] {

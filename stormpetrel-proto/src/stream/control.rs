@@ -89,6 +89,13 @@ impl<A: Allocator> ControlRing<A> {
     self.ring.len()
   }
 
+  /// Allocated capacity of the underlying control ring.
+  #[cfg(test)]
+  #[inline]
+  pub(crate) fn capacity(&self) -> usize {
+    self.ring.capacity()
+  }
+
   /// Peeks at the oldest queued control item.
   #[inline]
   pub(crate) fn front(&self) -> Option<Item> {

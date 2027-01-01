@@ -658,12 +658,16 @@ no_panic_shim! {
     let limits = Limits::new()
       .with_max_packets_in_flight(max_pkts)
       .with_max_items(max_items)
+      .with_max_send_octets(ns0)
+      .with_max_chunks(max_pkts)
+      .with_max_crypto_octets(ns1)
+      .with_stream_window(ns0)
       .with_congestion(if (ns0 & 1) == 0 {
         CongestionAlgorithm::Cubic
       } else {
         CongestionAlgorithm::NewReno
       });
-    let mem = limits.max_memory();
+    let mem = limits.max_memory::<[usize; 4]>();
     shifted
       .as_nanos()
       .wrapping_add(elapsed.as_nanos() as u64)

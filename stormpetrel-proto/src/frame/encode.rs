@@ -3,9 +3,14 @@
 
 use crate::{
   error::BufferTooSmallDetail,
-  frame::{AckFrame, AckRange, EcnCounts, Frame, FrameError, StreamDir},
+  frame::{AckFrame, AckRange, EcnCounts, Frame, FrameError, StreamDir, StreamFrame},
   varint::{self, VarintError},
 };
+
+/// Upper bound of ACK ranges staged in one validation-and-encode pass on the
+/// stack (`1 + 8 + 8 + 1 + 8 + 3*16 + 24 = 98 <= 128` worst-case bytes).
+const SMALL_ACK_RANGE_CAP: usize = 4;
+const SMALL_ACK_STACK_CAP: usize = 128;
 
 /// Computes the exact shortest wire length of an `ACK` frame constructed from
 /// `ack_delay`, descending non-overlapping `ranges`, and optional `ecn` counts.
@@ -72,30 +77,102 @@ pub fn ack_encoded_len(
 /// [`AckRange`] values into `out`, returning bytes written.
 ///
 /// Writes nothing on error (including [`FrameError::Buffer`]).
+#[inline]
 pub fn encode_ack(
   ack_delay: u64,
   ranges: &[AckRange],
   ecn: Option<EcnCounts>,
   out: &mut [u8],
 ) -> Result<usize, FrameError> {
-  let needed = ack_encoded_len(ack_delay, ranges, ecn)?;
-  if out.len() < needed {
-    return Err(FrameError::Buffer(BufferTooSmallDetail::new(
-      needed,
-      out.len(),
-    )));
+  if ranges.len() <= SMALL_ACK_RANGE_CAP {
+    return encode_ack_small(ack_delay, ranges, ecn, out);
   }
+  encode_ack_large(ack_delay, ranges, ecn, out)
+}
+
+#[inline]
+fn encode_ack_small(
+  ack_delay: u64,
+  ranges: &[AckRange],
+  ecn: Option<EcnCounts>,
+  out: &mut [u8],
+) -> Result<usize, FrameError> {
+  if ack_delay > varint::MAX {
+    return Err(FrameError::Varint(VarintError::TooLarge));
+  }
+  let first = ranges.first().ok_or(FrameError::InvalidAckRange)?;
+  if first.smallest() > first.largest() || first.largest() > varint::MAX {
+    return Err(FrameError::InvalidAckRange);
+  }
+  let additional = ranges.len().saturating_sub(1);
+  let first_range = first.largest().saturating_sub(first.smallest());
+
+  let mut tmp = [0u8; SMALL_ACK_STACK_CAP];
+  let mut cursor = tmp.as_mut_slice();
+  put_u8(&mut cursor, if ecn.is_some() { 0x03 } else { 0x02 });
+  put_varint(&mut cursor, first.largest());
+  put_varint(&mut cursor, ack_delay);
+  put_u8(&mut cursor, additional as u8);
+  put_varint(&mut cursor, first_range);
+
+  let mut prev_smallest = first.smallest();
+  for range in ranges.get(1..).unwrap_or(&[]) {
+    if range.smallest() > range.largest() || range.largest() > varint::MAX {
+      return Err(FrameError::InvalidAckRange);
+    }
+    let gap = prev_smallest
+      .checked_sub(range.largest())
+      .and_then(|v| v.checked_sub(2))
+      .ok_or(FrameError::InvalidAckRange)?;
+    let range_len = range.largest().saturating_sub(range.smallest());
+    put_varint(&mut cursor, gap);
+    put_varint(&mut cursor, range_len);
+    prev_smallest = range.smallest();
+  }
+
+  if let Some(counts) = ecn {
+    if counts.ect0() > varint::MAX || counts.ect1() > varint::MAX || counts.ecn_ce() > varint::MAX {
+      return Err(FrameError::Varint(VarintError::TooLarge));
+    }
+    put_varint(&mut cursor, counts.ect0());
+    put_varint(&mut cursor, counts.ect1());
+    put_varint(&mut cursor, counts.ecn_ce());
+  }
+
+  let written = SMALL_ACK_STACK_CAP.saturating_sub(cursor.len());
+  let have = out.len();
+  let Some(src) = tmp.get(..written) else {
+    return Err(FrameError::InvalidAckRange);
+  };
+  let Some(dst) = out.get_mut(..src.len()) else {
+    return Err(FrameError::Buffer(BufferTooSmallDetail::new(written, have)));
+  };
+  dst.copy_from_slice(src);
+  Ok(written)
+}
+
+#[cold]
+fn encode_ack_large(
+  ack_delay: u64,
+  ranges: &[AckRange],
+  ecn: Option<EcnCounts>,
+  out: &mut [u8],
+) -> Result<usize, FrameError> {
+  let needed = ack_encoded_len(ack_delay, ranges, ecn)?;
+  let have = out.len();
+  let Some(mut cursor) = out.get_mut(..needed) else {
+    return Err(FrameError::Buffer(BufferTooSmallDetail::new(needed, have)));
+  };
   let first = ranges.first().ok_or(FrameError::InvalidAckRange)?;
   let additional_u64 =
     u64::try_from(ranges.len().saturating_sub(1)).map_err(|_| FrameError::InvalidAckRange)?;
   let first_range = first.largest().saturating_sub(first.smallest());
 
-  let mut pos = 0usize;
-  pos = write_u8(out, pos, if ecn.is_some() { 0x03 } else { 0x02 })?;
-  pos = write_varint(out, pos, first.largest())?;
-  pos = write_varint(out, pos, ack_delay)?;
-  pos = write_varint(out, pos, additional_u64)?;
-  pos = write_varint(out, pos, first_range)?;
+  put_u8(&mut cursor, if ecn.is_some() { 0x03 } else { 0x02 });
+  put_varint(&mut cursor, first.largest());
+  put_varint(&mut cursor, ack_delay);
+  put_varint(&mut cursor, additional_u64);
+  put_varint(&mut cursor, first_range);
 
   let mut prev_smallest = first.smallest();
   for range in ranges.get(1..).unwrap_or(&[]) {
@@ -104,17 +181,17 @@ pub fn encode_ack(
       .and_then(|v| v.checked_sub(2))
       .ok_or(FrameError::InvalidAckRange)?;
     let range_len = range.largest().saturating_sub(range.smallest());
-    pos = write_varint(out, pos, gap)?;
-    pos = write_varint(out, pos, range_len)?;
+    put_varint(&mut cursor, gap);
+    put_varint(&mut cursor, range_len);
     prev_smallest = range.smallest();
   }
 
   if let Some(counts) = ecn {
-    pos = write_varint(out, pos, counts.ect0())?;
-    pos = write_varint(out, pos, counts.ect1())?;
-    pos = write_varint(out, pos, counts.ecn_ce())?;
+    put_varint(&mut cursor, counts.ect0());
+    put_varint(&mut cursor, counts.ect1());
+    put_varint(&mut cursor, counts.ecn_ce());
   }
-  Ok(pos)
+  Ok(needed)
 }
 
 fn ack_frame_encoded_len(ack: &AckFrame<'_>) -> Result<usize, FrameError> {
@@ -263,34 +340,76 @@ pub(crate) fn frame_encoded_len(frame: &Frame<'_>) -> Result<usize, FrameError> 
   }
 }
 
-pub(crate) fn encode_frame(frame: &Frame<'_>, out: &mut [u8]) -> Result<usize, FrameError> {
-  let needed = frame_encoded_len(frame)?;
-  if out.len() < needed {
-    return Err(FrameError::Buffer(BufferTooSmallDetail::new(
-      needed,
-      out.len(),
-    )));
-  }
+#[inline]
+pub(crate) fn encode_stream(f: &StreamFrame<'_>, out: &mut [u8]) -> Result<usize, FrameError> {
+  let has_offset = f.offset() != 0;
+  let has_length = f.has_length();
+  let data = f.data();
+  let data_len_u64 = u64::try_from(data.len()).map_err(|_| FrameError::OffsetOverflow)?;
+  let off_len = if has_offset {
+    varint::len_of(f.offset())
+  } else {
+    0
+  };
+  let len_field = if has_length {
+    varint::len_of(data_len_u64)
+  } else {
+    0
+  };
+  let needed = 1usize
+    .checked_add(varint::len_of(f.stream_id()))
+    .and_then(|v| v.checked_add(off_len))
+    .and_then(|v| v.checked_add(len_field))
+    .and_then(|v| v.checked_add(data.len()))
+    .ok_or(FrameError::OffsetOverflow)?;
+  let have = out.len();
+  let Some(mut cursor) = out.get_mut(..needed) else {
+    return Err(FrameError::Buffer(BufferTooSmallDetail::new(needed, have)));
+  };
 
-  let mut pos = 0usize;
+  let ty = 0x08u8
+    | if has_offset { 0x04 } else { 0 }
+    | if has_length { 0x02 } else { 0 }
+    | if f.fin() { 0x01 } else { 0 };
+  put_u8(&mut cursor, ty);
+  put_varint(&mut cursor, f.stream_id());
+  if has_offset {
+    put_varint(&mut cursor, f.offset());
+  }
+  if has_length {
+    put_varint(&mut cursor, data_len_u64);
+  }
+  put_slice(&mut cursor, data);
+  Ok(needed)
+}
+
+pub(crate) fn encode_frame(frame: &Frame<'_>, out: &mut [u8]) -> Result<usize, FrameError> {
+  if let Frame::Stream(f) = frame {
+    return encode_stream(f, out);
+  }
+  let needed = frame_encoded_len(frame)?;
+  let have = out.len();
+  let Some(mut cursor) = out.get_mut(..needed) else {
+    return Err(FrameError::Buffer(BufferTooSmallDetail::new(needed, have)));
+  };
+
   match frame {
-    Frame::Padding(n) => {
-      let have = out.len();
-      let dst = out
-        .get_mut(..*n)
-        .ok_or_else(|| FrameError::Buffer(BufferTooSmallDetail::new(*n, have)))?;
-      dst.fill(0);
-      Ok(*n)
+    Frame::Padding(_) => {
+      cursor.fill(0);
+      Ok(needed)
     }
-    Frame::Ping => write_u8(out, 0, 0x01),
+    Frame::Ping => {
+      put_u8(&mut cursor, 0x01);
+      Ok(needed)
+    }
     Frame::Ack(ack) => {
       let additional_u64 =
         u64::try_from(ack.additional_ranges).map_err(|_| FrameError::InvalidAckRange)?;
-      pos = write_u8(out, pos, if ack.ecn.is_some() { 0x03 } else { 0x02 })?;
-      pos = write_varint(out, pos, ack.largest_acked)?;
-      pos = write_varint(out, pos, ack.ack_delay)?;
-      pos = write_varint(out, pos, additional_u64)?;
-      pos = write_varint(out, pos, ack.first_ack_range)?;
+      put_u8(&mut cursor, if ack.ecn.is_some() { 0x03 } else { 0x02 });
+      put_varint(&mut cursor, ack.largest_acked);
+      put_varint(&mut cursor, ack.ack_delay);
+      put_varint(&mut cursor, additional_u64);
+      put_varint(&mut cursor, ack.first_ack_range);
       let mut iter = ack.ranges();
       let first = iter.next().ok_or(FrameError::InvalidAckRange)?;
       let mut prev_smallest = first.smallest();
@@ -300,174 +419,179 @@ pub(crate) fn encode_frame(frame: &Frame<'_>, out: &mut [u8]) -> Result<usize, F
           .and_then(|v| v.checked_sub(2))
           .ok_or(FrameError::InvalidAckRange)?;
         let range_len = range.largest().saturating_sub(range.smallest());
-        pos = write_varint(out, pos, gap)?;
-        pos = write_varint(out, pos, range_len)?;
+        put_varint(&mut cursor, gap);
+        put_varint(&mut cursor, range_len);
         prev_smallest = range.smallest();
       }
       if let Some(counts) = ack.ecn {
-        pos = write_varint(out, pos, counts.ect0())?;
-        pos = write_varint(out, pos, counts.ect1())?;
-        pos = write_varint(out, pos, counts.ecn_ce())?;
+        put_varint(&mut cursor, counts.ect0());
+        put_varint(&mut cursor, counts.ect1());
+        put_varint(&mut cursor, counts.ecn_ce());
       }
-      Ok(pos)
+      Ok(needed)
     }
     Frame::ResetStream(f) => {
-      pos = write_u8(out, pos, 0x04)?;
-      pos = write_varint(out, pos, f.stream_id())?;
-      pos = write_varint(out, pos, f.error_code())?;
-      write_varint(out, pos, f.final_size())
+      put_u8(&mut cursor, 0x04);
+      put_varint(&mut cursor, f.stream_id());
+      put_varint(&mut cursor, f.error_code());
+      put_varint(&mut cursor, f.final_size());
+      Ok(needed)
     }
     Frame::StopSending(f) => {
-      pos = write_u8(out, pos, 0x05)?;
-      pos = write_varint(out, pos, f.stream_id())?;
-      write_varint(out, pos, f.error_code())
+      put_u8(&mut cursor, 0x05);
+      put_varint(&mut cursor, f.stream_id());
+      put_varint(&mut cursor, f.error_code());
+      Ok(needed)
     }
     Frame::Crypto(f) => {
       let data_len = u64::try_from(f.data().len()).map_err(|_| FrameError::OffsetOverflow)?;
-      pos = write_u8(out, pos, 0x06)?;
-      pos = write_varint(out, pos, f.offset())?;
-      pos = write_varint(out, pos, data_len)?;
-      write_slice(out, pos, f.data())
+      put_u8(&mut cursor, 0x06);
+      put_varint(&mut cursor, f.offset());
+      put_varint(&mut cursor, data_len);
+      put_slice(&mut cursor, f.data());
+      Ok(needed)
     }
     Frame::NewToken(f) => {
       let tok_len =
         u64::try_from(f.token().len()).map_err(|_| FrameError::Varint(VarintError::TooLarge))?;
-      pos = write_u8(out, pos, 0x07)?;
-      pos = write_varint(out, pos, tok_len)?;
-      write_slice(out, pos, f.token())
+      put_u8(&mut cursor, 0x07);
+      put_varint(&mut cursor, tok_len);
+      put_slice(&mut cursor, f.token());
+      Ok(needed)
     }
-    Frame::Stream(f) => {
-      let has_offset = f.offset() != 0;
-      let ty = 0x08u8
-        | if has_offset { 0x04 } else { 0 }
-        | if f.has_length() { 0x02 } else { 0 }
-        | if f.fin() { 0x01 } else { 0 };
-      pos = write_u8(out, pos, ty)?;
-      pos = write_varint(out, pos, f.stream_id())?;
-      if has_offset {
-        pos = write_varint(out, pos, f.offset())?;
-      }
-      if f.has_length() {
-        let data_len = u64::try_from(f.data().len()).map_err(|_| FrameError::OffsetOverflow)?;
-        pos = write_varint(out, pos, data_len)?;
-      }
-      write_slice(out, pos, f.data())
-    }
+    Frame::Stream(_) => Ok(needed),
     Frame::MaxData(f) => {
-      pos = write_u8(out, pos, 0x10)?;
-      write_varint(out, pos, f.max_data())
+      put_u8(&mut cursor, 0x10);
+      put_varint(&mut cursor, f.max_data());
+      Ok(needed)
     }
     Frame::MaxStreamData(f) => {
-      pos = write_u8(out, pos, 0x11)?;
-      pos = write_varint(out, pos, f.stream_id())?;
-      write_varint(out, pos, f.max_stream_data())
+      put_u8(&mut cursor, 0x11);
+      put_varint(&mut cursor, f.stream_id());
+      put_varint(&mut cursor, f.max_stream_data());
+      Ok(needed)
     }
     Frame::MaxStreams(f) => {
       let ty = match f.dir() {
         StreamDir::Bidi => 0x12,
         StreamDir::Uni => 0x13,
       };
-      pos = write_u8(out, pos, ty)?;
-      write_varint(out, pos, f.max_streams())
+      put_u8(&mut cursor, ty);
+      put_varint(&mut cursor, f.max_streams());
+      Ok(needed)
     }
     Frame::DataBlocked(f) => {
-      pos = write_u8(out, pos, 0x14)?;
-      write_varint(out, pos, f.max_data())
+      put_u8(&mut cursor, 0x14);
+      put_varint(&mut cursor, f.max_data());
+      Ok(needed)
     }
     Frame::StreamDataBlocked(f) => {
-      pos = write_u8(out, pos, 0x15)?;
-      pos = write_varint(out, pos, f.stream_id())?;
-      write_varint(out, pos, f.max_stream_data())
+      put_u8(&mut cursor, 0x15);
+      put_varint(&mut cursor, f.stream_id());
+      put_varint(&mut cursor, f.max_stream_data());
+      Ok(needed)
     }
     Frame::StreamsBlocked(f) => {
       let ty = match f.dir() {
         StreamDir::Bidi => 0x16,
         StreamDir::Uni => 0x17,
       };
-      pos = write_u8(out, pos, ty)?;
-      write_varint(out, pos, f.max_streams())
+      put_u8(&mut cursor, ty);
+      put_varint(&mut cursor, f.max_streams());
+      Ok(needed)
     }
     Frame::NewConnectionId(f) => {
       let cid_len = u8::try_from(f.cid().len())
         .map_err(|_| FrameError::InvalidConnectionIdLen(f.cid().len()))?;
-      pos = write_u8(out, pos, 0x18)?;
-      pos = write_varint(out, pos, f.sequence_number())?;
-      pos = write_varint(out, pos, f.retire_prior_to())?;
-      pos = write_u8(out, pos, cid_len)?;
-      pos = write_slice(out, pos, f.cid().as_bytes())?;
-      write_slice(out, pos, f.stateless_reset_token())
+      put_u8(&mut cursor, 0x18);
+      put_varint(&mut cursor, f.sequence_number());
+      put_varint(&mut cursor, f.retire_prior_to());
+      put_u8(&mut cursor, cid_len);
+      put_slice(&mut cursor, f.cid().as_bytes());
+      put_slice(&mut cursor, f.stateless_reset_token());
+      Ok(needed)
     }
     Frame::RetireConnectionId(f) => {
-      pos = write_u8(out, pos, 0x19)?;
-      write_varint(out, pos, f.sequence_number())
+      put_u8(&mut cursor, 0x19);
+      put_varint(&mut cursor, f.sequence_number());
+      Ok(needed)
     }
     Frame::PathChallenge(f) => {
-      pos = write_u8(out, pos, 0x1a)?;
-      write_slice(out, pos, f.data())
+      put_u8(&mut cursor, 0x1a);
+      put_slice(&mut cursor, f.data());
+      Ok(needed)
     }
     Frame::PathResponse(f) => {
-      pos = write_u8(out, pos, 0x1b)?;
-      write_slice(out, pos, f.data())
+      put_u8(&mut cursor, 0x1b);
+      put_slice(&mut cursor, f.data());
+      Ok(needed)
     }
     Frame::ConnectionClose(f) => {
       let ty = if f.is_application() { 0x1d } else { 0x1c };
       let reason_len =
         u64::try_from(f.reason().len()).map_err(|_| FrameError::Varint(VarintError::TooLarge))?;
-      pos = write_u8(out, pos, ty)?;
-      pos = write_varint(out, pos, f.error_code())?;
+      put_u8(&mut cursor, ty);
+      put_varint(&mut cursor, f.error_code());
       if let Some(ft) = f.frame_type() {
-        pos = write_varint(out, pos, ft)?;
+        put_varint(&mut cursor, ft);
       }
-      pos = write_varint(out, pos, reason_len)?;
-      write_slice(out, pos, f.reason())
+      put_varint(&mut cursor, reason_len);
+      put_slice(&mut cursor, f.reason());
+      Ok(needed)
     }
-    Frame::HandshakeDone => write_u8(out, 0, 0x1e),
+    Frame::HandshakeDone => {
+      put_u8(&mut cursor, 0x1e);
+      Ok(needed)
+    }
     Frame::Datagram(f) => {
       let ty = if f.has_length() { 0x31 } else { 0x30 };
-      pos = write_u8(out, pos, ty)?;
+      put_u8(&mut cursor, ty);
       if f.has_length() {
         let data_len =
           u64::try_from(f.data().len()).map_err(|_| FrameError::Varint(VarintError::TooLarge))?;
-        pos = write_varint(out, pos, data_len)?;
+        put_varint(&mut cursor, data_len);
       }
-      write_slice(out, pos, f.data())
+      put_slice(&mut cursor, f.data());
+      Ok(needed)
     }
   }
 }
 
 #[inline]
-fn write_u8(out: &mut [u8], pos: usize, byte: u8) -> Result<usize, FrameError> {
-  let have = out.len();
-  let slot = out
-    .get_mut(pos)
-    .ok_or_else(|| FrameError::Buffer(BufferTooSmallDetail::new(pos.saturating_add(1), have)))?;
-  *slot = byte;
-  Ok(pos.saturating_add(1))
+fn put_u8(cursor: &mut &mut [u8], byte: u8) {
+  if let Some((slot, rest)) = core::mem::take(cursor).split_first_mut() {
+    *slot = byte;
+    *cursor = rest;
+  }
 }
 
 #[inline]
-fn write_slice(out: &mut [u8], pos: usize, src: &[u8]) -> Result<usize, FrameError> {
-  let end = pos
-    .checked_add(src.len())
-    .ok_or(FrameError::OffsetOverflow)?;
-  let have = out.len();
-  let dst = out
-    .get_mut(pos..)
-    .and_then(|rest| rest.get_mut(..src.len()))
-    .ok_or_else(|| FrameError::Buffer(BufferTooSmallDetail::new(end, have)))?;
-  dst.copy_from_slice(src);
-  Ok(end)
+fn put_slice(cursor: &mut &mut [u8], src: &[u8]) {
+  if let Some((dst, rest)) = core::mem::take(cursor).split_at_mut_checked(src.len()) {
+    dst.copy_from_slice(src);
+    *cursor = rest;
+  }
 }
 
 #[inline]
-fn write_varint(out: &mut [u8], pos: usize, value: u64) -> Result<usize, FrameError> {
-  let have = out.len();
-  let dst = out.get_mut(pos..).ok_or_else(|| {
-    FrameError::Buffer(BufferTooSmallDetail::new(
-      pos.saturating_add(varint::len_of(value)),
-      have,
-    ))
-  })?;
-  let n = varint::encode(value, dst)?;
-  Ok(pos.saturating_add(n))
+fn put_varint(cursor: &mut &mut [u8], value: u64) {
+  if value <= 0x3f {
+    if let Some((slot, rest)) = core::mem::take(cursor).split_first_mut() {
+      *slot = value as u8;
+      *cursor = rest;
+    }
+  } else if value <= 0x3fff {
+    if let Some((dst, rest)) = core::mem::take(cursor).split_first_chunk_mut::<2>() {
+      *dst = ((value as u16) | 0x4000).to_be_bytes();
+      *cursor = rest;
+    }
+  } else if value <= 0x3fff_ffff {
+    if let Some((dst, rest)) = core::mem::take(cursor).split_first_chunk_mut::<4>() {
+      *dst = ((value as u32) | 0x8000_0000).to_be_bytes();
+      *cursor = rest;
+    }
+  } else if let Some((dst, rest)) = core::mem::take(cursor).split_first_chunk_mut::<8>() {
+    *dst = (value | 0xc000_0000_0000_0000).to_be_bytes();
+    *cursor = rest;
+  }
 }

@@ -149,35 +149,41 @@ impl<'a> InitialHeader<'a> {
   ///
   /// Writes nothing on error.
   pub fn encode(&self, out: &mut [u8]) -> Result<WrittenHeader, PacketError> {
-    let needed = self.encoded_len()?;
-    if out.len() < needed {
-      return Err(PacketError::Buffer(BufferTooSmallDetail::new(
-        needed,
-        out.len(),
-      )));
+    let tok_len = u64::try_from(self.token.len()).map_err(|_| PacketError::InvalidLength)?;
+    if tok_len > varint::MAX {
+      return Err(PacketError::InvalidLength);
     }
     let wire_len = self.wire_length()?;
-    let tok_len = u64::try_from(self.token.len()).map_err(|_| PacketError::InvalidLength)?;
+    let pn_offset = 7usize
+      .checked_add(self.dcid.len())
+      .and_then(|v| v.checked_add(self.scid.len()))
+      .and_then(|v| v.checked_add(varint::len_of(tok_len)))
+      .and_then(|v| v.checked_add(self.token.len()))
+      .and_then(|v| v.checked_add(varint::len_of(wire_len)))
+      .ok_or(PacketError::InvalidLength)?;
+    let needed = pn_offset
+      .checked_add(self.pn.byte_len())
+      .ok_or(PacketError::InvalidLength)?;
+    let have = out.len();
+    let Some(mut cursor) = out.get_mut(..needed) else {
+      return Err(PacketError::Buffer(BufferTooSmallDetail::new(needed, have)));
+    };
+
     let first_byte = 0x80u8
       | if self.fixed_bit { 0x40 } else { 0 }
       | ((self.reserved_bits & 0x03) << 2)
       | self.pn.len().wire_bits();
 
-    let mut pos = 0usize;
-    pos = write_u8(out, pos, first_byte)?;
-    pos = write_slice(out, pos, &self.version.to_be_bytes())?;
-    pos = write_cid(out, pos, self.dcid)?;
-    pos = write_cid(out, pos, self.scid)?;
-    pos = write_varint(out, pos, tok_len)?;
-    pos = write_slice(out, pos, self.token)?;
-    pos = write_varint(out, pos, wire_len)?;
-    let pn_offset = pos;
-    let pn_written = self
-      .pn
-      .encode_bytes(out.get_mut(pos..).unwrap_or(&mut []))?;
-    pos = pos.saturating_add(pn_written);
+    put_u8(&mut cursor, first_byte);
+    put_slice(&mut cursor, &self.version.to_be_bytes());
+    put_cid(&mut cursor, self.dcid);
+    put_cid(&mut cursor, self.scid);
+    put_varint(&mut cursor, tok_len);
+    put_slice(&mut cursor, self.token);
+    put_varint(&mut cursor, wire_len);
+    let _ = self.pn.encode_bytes(cursor);
     Ok(WrittenHeader {
-      len: pos,
+      len: needed,
       pn_offset,
     })
   }
@@ -268,33 +274,34 @@ impl LongHeader {
   ///
   /// Writes nothing on error.
   pub fn encode(&self, out: &mut [u8]) -> Result<WrittenHeader, PacketError> {
-    let needed = self.encoded_len()?;
-    if out.len() < needed {
-      return Err(PacketError::Buffer(BufferTooSmallDetail::new(
-        needed,
-        out.len(),
-      )));
-    }
     let wire_len = self.wire_length()?;
+    let pn_offset = 7usize
+      .checked_add(self.dcid.len())
+      .and_then(|v| v.checked_add(self.scid.len()))
+      .and_then(|v| v.checked_add(varint::len_of(wire_len)))
+      .ok_or(PacketError::InvalidLength)?;
+    let needed = pn_offset
+      .checked_add(self.pn.byte_len())
+      .ok_or(PacketError::InvalidLength)?;
+    let have = out.len();
+    let Some(mut cursor) = out.get_mut(..needed) else {
+      return Err(PacketError::Buffer(BufferTooSmallDetail::new(needed, have)));
+    };
+
     let first_byte = 0x80u8
       | if self.fixed_bit { 0x40 } else { 0 }
       | self.kind.type_bits()
       | ((self.reserved_bits & 0x03) << 2)
       | self.pn.len().wire_bits();
 
-    let mut pos = 0usize;
-    pos = write_u8(out, pos, first_byte)?;
-    pos = write_slice(out, pos, &self.version.to_be_bytes())?;
-    pos = write_cid(out, pos, self.dcid)?;
-    pos = write_cid(out, pos, self.scid)?;
-    pos = write_varint(out, pos, wire_len)?;
-    let pn_offset = pos;
-    let pn_written = self
-      .pn
-      .encode_bytes(out.get_mut(pos..).unwrap_or(&mut []))?;
-    pos = pos.saturating_add(pn_written);
+    put_u8(&mut cursor, first_byte);
+    put_slice(&mut cursor, &self.version.to_be_bytes());
+    put_cid(&mut cursor, self.dcid);
+    put_cid(&mut cursor, self.scid);
+    put_varint(&mut cursor, wire_len);
+    let _ = self.pn.encode_bytes(cursor);
     Ok(WrittenHeader {
-      len: pos,
+      len: needed,
       pn_offset,
     })
   }
@@ -378,29 +385,28 @@ impl ShortHeader {
   /// Writes nothing on error.
   #[inline]
   pub fn encode(&self, out: &mut [u8]) -> Result<WrittenHeader, PacketError> {
-    let needed = self.encoded_len();
-    if out.len() < needed {
-      return Err(PacketError::Buffer(BufferTooSmallDetail::new(
-        needed,
-        out.len(),
-      )));
-    }
+    let dcid = self.dcid.as_bytes();
+    let pn_offset = 1usize.wrapping_add(dcid.len());
+    let needed = pn_offset.wrapping_add(self.pn.byte_len());
+    let have = out.len();
+    let Some(cursor) = out.get_mut(..needed) else {
+      return Err(PacketError::Buffer(BufferTooSmallDetail::new(needed, have)));
+    };
     let first_byte = if self.fixed_bit { 0x40u8 } else { 0 }
       | if self.spin_bit { 0x20 } else { 0 }
       | ((self.reserved_bits & 0x03) << 3)
       | if self.key_phase { 0x04 } else { 0 }
       | self.pn.len().wire_bits();
 
-    let mut pos = 0usize;
-    pos = write_u8(out, pos, first_byte)?;
-    pos = write_slice(out, pos, self.dcid.as_bytes())?;
-    let pn_offset = pos;
-    let pn_written = self
-      .pn
-      .encode_bytes(out.get_mut(pos..).unwrap_or(&mut []))?;
-    pos = pos.saturating_add(pn_written);
+    if let Some((first, rest)) = cursor.split_first_mut() {
+      *first = first_byte;
+      if let Some((dst_cid, pn_buf)) = rest.split_at_mut_checked(dcid.len()) {
+        dst_cid.copy_from_slice(dcid);
+        let _ = self.pn.encode_bytes(pn_buf);
+      }
+    }
     Ok(WrittenHeader {
-      len: pos,
+      len: needed,
       pn_offset,
     })
   }
@@ -473,22 +479,19 @@ impl<'a> RetryHeader<'a> {
   /// Writes nothing on error.
   pub fn encode(&self, out: &mut [u8]) -> Result<usize, PacketError> {
     let needed = self.encoded_len()?;
-    if out.len() < needed {
-      return Err(PacketError::Buffer(BufferTooSmallDetail::new(
-        needed,
-        out.len(),
-      )));
-    }
+    let have = out.len();
+    let Some(mut cursor) = out.get_mut(..needed) else {
+      return Err(PacketError::Buffer(BufferTooSmallDetail::new(needed, have)));
+    };
     let first_byte = 0xb0u8 | if self.fixed_bit { 0x40 } else { 0 } | (self.unused_bits & 0x0f);
 
-    let mut pos = 0usize;
-    pos = write_u8(out, pos, first_byte)?;
-    pos = write_slice(out, pos, &self.version.to_be_bytes())?;
-    pos = write_cid(out, pos, self.dcid)?;
-    pos = write_cid(out, pos, self.scid)?;
-    pos = write_slice(out, pos, self.token)?;
-    pos = write_slice(out, pos, &self.integrity_tag)?;
-    Ok(pos)
+    put_u8(&mut cursor, first_byte);
+    put_slice(&mut cursor, &self.version.to_be_bytes());
+    put_cid(&mut cursor, self.dcid);
+    put_cid(&mut cursor, self.scid);
+    put_slice(&mut cursor, self.token);
+    put_slice(&mut cursor, &self.integrity_tag);
+    Ok(needed)
   }
 }
 
@@ -551,73 +554,67 @@ impl<'a> VersionNegotiationHeader<'a> {
   /// Writes nothing on error.
   pub fn encode(&self, out: &mut [u8]) -> Result<usize, PacketError> {
     let needed = self.encoded_len()?;
-    if out.len() < needed {
-      return Err(PacketError::Buffer(BufferTooSmallDetail::new(
-        needed,
-        out.len(),
-      )));
-    }
+    let have = out.len();
+    let Some(mut cursor) = out.get_mut(..needed) else {
+      return Err(PacketError::Buffer(BufferTooSmallDetail::new(needed, have)));
+    };
     let first_byte = 0x80u8 | (self.unused_bits & 0x7f);
-    let dcid_len = u8::try_from(self.dcid.len())
-      .map_err(|_| PacketError::CidTooLong(CidTooLong::new(self.dcid.len())))?;
-    let scid_len = u8::try_from(self.scid.len())
-      .map_err(|_| PacketError::CidTooLong(CidTooLong::new(self.scid.len())))?;
 
-    let mut pos = 0usize;
-    pos = write_u8(out, pos, first_byte)?;
-    pos = write_slice(out, pos, &VERSION_NEGOTIATION.to_be_bytes())?;
-    pos = write_u8(out, pos, dcid_len)?;
-    pos = write_slice(out, pos, self.dcid)?;
-    pos = write_u8(out, pos, scid_len)?;
-    pos = write_slice(out, pos, self.scid)?;
+    put_u8(&mut cursor, first_byte);
+    put_slice(&mut cursor, &VERSION_NEGOTIATION.to_be_bytes());
+    put_u8(&mut cursor, self.dcid.len() as u8);
+    put_slice(&mut cursor, self.dcid);
+    put_u8(&mut cursor, self.scid.len() as u8);
+    put_slice(&mut cursor, self.scid);
     for &ver in self.versions {
-      pos = write_slice(out, pos, &ver.to_be_bytes())?;
+      put_slice(&mut cursor, &ver.to_be_bytes());
     }
-    Ok(pos)
+    Ok(needed)
   }
 }
 
 #[inline]
-fn write_u8(out: &mut [u8], pos: usize, byte: u8) -> Result<usize, PacketError> {
-  let have = out.len();
-  let slot = out
-    .get_mut(pos)
-    .ok_or_else(|| PacketError::Buffer(BufferTooSmallDetail::new(pos.saturating_add(1), have)))?;
-  *slot = byte;
-  Ok(pos.saturating_add(1))
+fn put_u8(cursor: &mut &mut [u8], byte: u8) {
+  if let Some((slot, rest)) = core::mem::take(cursor).split_first_mut() {
+    *slot = byte;
+    *cursor = rest;
+  }
 }
 
 #[inline]
-fn write_slice(out: &mut [u8], pos: usize, src: &[u8]) -> Result<usize, PacketError> {
-  let end = pos
-    .checked_add(src.len())
-    .ok_or(PacketError::InvalidLength)?;
-  let have = out.len();
-  let dst = out
-    .get_mut(pos..)
-    .and_then(|rest| rest.get_mut(..src.len()))
-    .ok_or_else(|| PacketError::Buffer(BufferTooSmallDetail::new(end, have)))?;
-  dst.copy_from_slice(src);
-  Ok(end)
+fn put_slice(cursor: &mut &mut [u8], src: &[u8]) {
+  if let Some((dst, rest)) = core::mem::take(cursor).split_at_mut_checked(src.len()) {
+    dst.copy_from_slice(src);
+    *cursor = rest;
+  }
 }
 
 #[inline]
-fn write_cid(out: &mut [u8], pos: usize, cid: ConnectionId) -> Result<usize, PacketError> {
-  let len_u8 =
-    u8::try_from(cid.len()).map_err(|_| PacketError::CidTooLong(CidTooLong::new(cid.len())))?;
-  let pos = write_u8(out, pos, len_u8)?;
-  write_slice(out, pos, cid.as_bytes())
+fn put_cid(cursor: &mut &mut [u8], cid: ConnectionId) {
+  let bytes = cid.as_bytes();
+  put_u8(cursor, bytes.len() as u8);
+  put_slice(cursor, bytes);
 }
 
 #[inline]
-fn write_varint(out: &mut [u8], pos: usize, value: u64) -> Result<usize, PacketError> {
-  let have = out.len();
-  let dst = out.get_mut(pos..).ok_or_else(|| {
-    PacketError::Buffer(BufferTooSmallDetail::new(
-      pos.saturating_add(varint::len_of(value)),
-      have,
-    ))
-  })?;
-  let n = varint::encode(value, dst)?;
-  Ok(pos.saturating_add(n))
+fn put_varint(cursor: &mut &mut [u8], value: u64) {
+  if value <= 0x3f {
+    if let Some((slot, rest)) = core::mem::take(cursor).split_first_mut() {
+      *slot = value as u8;
+      *cursor = rest;
+    }
+  } else if value <= 0x3fff {
+    if let Some((dst, rest)) = core::mem::take(cursor).split_first_chunk_mut::<2>() {
+      *dst = ((value as u16) | 0x4000).to_be_bytes();
+      *cursor = rest;
+    }
+  } else if value <= 0x3fff_ffff {
+    if let Some((dst, rest)) = core::mem::take(cursor).split_first_chunk_mut::<4>() {
+      *dst = ((value as u32) | 0x8000_0000).to_be_bytes();
+      *cursor = rest;
+    }
+  } else if let Some((dst, rest)) = core::mem::take(cursor).split_first_chunk_mut::<8>() {
+    *dst = (value | 0xc000_0000_0000_0000).to_be_bytes();
+    *cursor = rest;
+  }
 }

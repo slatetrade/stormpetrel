@@ -24,6 +24,13 @@ pub const DEFAULT_MAX_CHUNKS: usize = 4_096;
 /// Default cap on out-of-order and unread CRYPTO octets per encryption level (`64 KiB`).
 pub const DEFAULT_MAX_CRYPTO_OCTETS: u64 = 65_536;
 
+/// Minimum cap on out-of-order and unread CRYPTO octets per encryption level
+/// (`4_096`, RFC 9000 Section 7.5).
+pub const MIN_MAX_CRYPTO_OCTETS: u64 = 4_096;
+
+/// Maximum per-stream receive flow-control window (`1 GiB`).
+pub const MAX_STREAM_WINDOW: u64 = 1 << 30;
+
 /// Default cap on queued outbound `DATAGRAM` frames (`64`).
 pub const DEFAULT_MAX_DATAGRAMS: usize = 64;
 
@@ -201,26 +208,39 @@ impl Limits {
   }
 
   /// Sets the cap on held outbound stream octets (counted across whole live chunks).
+  ///
+  /// Values of `0` are raised to `1`; values above `2^62 - 1` are clamped.
   #[must_use]
   #[inline]
   pub const fn with_max_send_octets(mut self, max: u64) -> Self {
-    self.max_send_octets = clamp_varint(max);
+    let clamped = clamp_varint(max);
+    self.max_send_octets = if clamped == 0 { 1 } else { clamped };
     self
   }
 
   /// Sets the cap on simultaneously live outbound stream chunks.
+  ///
+  /// Values of `0` are raised to `1`.
   #[must_use]
   #[inline]
   pub const fn with_max_chunks(mut self, max: usize) -> Self {
-    self.max_chunks = max;
+    self.max_chunks = if max == 0 { 1 } else { max };
     self
   }
 
   /// Sets the maximum buffered CRYPTO octets ahead of the read cursor per level.
+  ///
+  /// Values smaller than [`MIN_MAX_CRYPTO_OCTETS`] (`4_096`, RFC 9000 Section
+  /// 7.5) are raised to `4_096`; values above `2^62 - 1` are clamped.
   #[must_use]
   #[inline]
   pub const fn with_max_crypto_octets(mut self, max: u64) -> Self {
-    self.max_crypto_octets = clamp_varint(max);
+    let clamped = clamp_varint(max);
+    self.max_crypto_octets = if clamped < MIN_MAX_CRYPTO_OCTETS {
+      MIN_MAX_CRYPTO_OCTETS
+    } else {
+      clamped
+    };
     self
   }
 
@@ -240,11 +260,19 @@ impl Limits {
     self
   }
 
-  /// Sets the per-stream receive flow-control window in octets (clamped to 62 bits).
+  /// Sets the per-stream receive flow-control window in octets, clamped to
+  /// [`MAX_STREAM_WINDOW`] (`1 GiB`).
+  ///
+  /// Each stream currently holding buffered octets allocates a reassembly row
+  /// of roughly `window / 1_024` octets (`4` octets per `4 KiB` block).
   #[must_use]
   #[inline]
   pub const fn with_stream_window(mut self, octets: u64) -> Self {
-    self.stream_window = clamp_varint(octets);
+    self.stream_window = if octets > MAX_STREAM_WINDOW {
+      MAX_STREAM_WINDOW
+    } else {
+      octets
+    };
     self
   }
 
@@ -444,15 +472,16 @@ impl Limits {
       .and::<T>(data_items)
   }
 
-  /// Returns the upper bound on heap memory required under these limits
-  /// (recovery packet and item rings across all three packet number spaces plus
-  /// stream stores, chunks, queues, receive blocks, and datagram ring).
+  /// Returns the upper bound on heap memory required under these limits for
+  /// outbound buffer type `B` (recovery packet and item rings across all three
+  /// packet number spaces plus stream stores, chunks, queues, receive blocks,
+  /// and datagram ring).
   #[cfg(any(feature = "alloc", feature = "std"))]
   #[cfg_attr(docsrs, doc(cfg(any(feature = "alloc", feature = "std"))))]
   #[inline]
-  pub const fn max_memory(&self) -> Reserved {
+  pub const fn max_memory<B>(&self) -> Reserved {
     let rec = self.recovery_memory::<crate::stream::types::Item>();
-    crate::stream::streams_memory::<[usize; 4]>(self, rec)
+    crate::stream::streams_memory::<B>(self, rec)
   }
 }
 

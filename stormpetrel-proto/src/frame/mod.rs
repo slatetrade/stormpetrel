@@ -1216,7 +1216,11 @@ impl Frame<'_> {
   /// written.
   ///
   /// Writes nothing on error (including [`FrameError::Buffer`]).
+  #[inline]
   pub fn encode(&self, out: &mut [u8]) -> Result<usize, FrameError> {
+    if let Self::Stream(f) = self {
+      return encode::encode_stream(f, out);
+    }
     encode::encode_frame(self, out)
   }
 }

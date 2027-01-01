@@ -12,7 +12,14 @@ use std::{
 };
 
 use crate::{
-cid::{ConnectionId, MAX_CID_LEN}, connection::{end::{End, Reason, State as EndState}, ids::{IdFrame, Ids}, config::Config, parameters::{Eight, Seen, ours, peers, remembered}}, endpoint::{nobody::{MIN_VN_DATAGRAM_LEN, Nobody, destination}},
+  cid::{ConnectionId, MAX_CID_LEN},
+  connection::{
+    config::Config,
+    end::{End, Reason, State as EndState},
+    ids::{IdFrame, Ids},
+    parameters::{Eight, Seen, ours, peers, remembered},
+  },
+  endpoint::nobody::{MIN_VN_DATAGRAM_LEN, Nobody, destination},
   error::TransportError,
   frame::{AckRange, EcnCounts, Frame, StreamDir, decode_frame, decode_payload, encode_ack},
   keys::{
@@ -460,7 +467,11 @@ pub fn fuzz_stream_frames(data: &[u8]) -> Result<(), &'static str> {
             .make_room(&mut needed, id, sf.offset(), sf.data().len())
             .is_ok()
           {
-            let _ = st.receive(&sf, |p| p.octets.len().min(take_cap));
+            if st.receive(&sf, |p| p.octets.len().min(take_cap))
+              == Err(TransportError::InternalError)
+            {
+              return Err("receive returned InternalError after make_room succeeded");
+            }
             check_streams(&st)?;
           }
           if let Some(piece) = st.read(id) {
@@ -476,7 +487,11 @@ pub fn fuzz_stream_frames(data: &[u8]) -> Result<(), &'static str> {
           .make_room_crypto(&mut needed, level, cf.offset(), cf.data().len())
           .is_ok()
         {
-          let _ = st.receive_crypto(level, &cf, |p| p.octets.len().min(take_cap));
+          if st.receive_crypto(level, &cf, |p| p.octets.len().min(take_cap))
+            == Err(TransportError::InternalError)
+          {
+            return Err("receive_crypto returned InternalError after make_room_crypto succeeded");
+          }
           check_streams(&st)?;
         }
         if let Some(piece) = st.read_crypto(level) {
@@ -486,18 +501,24 @@ pub fn fuzz_stream_frames(data: &[u8]) -> Result<(), &'static str> {
         }
       }
       Frame::ResetStream(rf) => {
+        let mut needed = Needed::default();
         if let Some(id) = StreamId::new(rf.stream_id())
-          && st.make_room_peer_stream(id).is_ok()
+          && st.make_room_peer_stream(&mut needed, id).is_ok()
         {
-          let _ = st.handle_reset_stream(&rf);
+          if st.handle_reset_stream(&rf) == Err(TransportError::InternalError) {
+            return Err("handle_reset_stream returned InternalError after make_room_peer_stream");
+          }
           check_streams(&st)?;
         }
       }
       Frame::StopSending(ssf) => {
+        let mut needed = Needed::default();
         if let Some(id) = StreamId::new(ssf.stream_id())
-          && st.make_room_peer_stream(id).is_ok()
+          && st.make_room_peer_stream(&mut needed, id).is_ok()
         {
-          let _ = st.handle_stop_sending(&ssf);
+          if st.handle_stop_sending(&ssf) == Err(TransportError::InternalError) {
+            return Err("handle_stop_sending returned InternalError after make_room_peer_stream");
+          }
           check_streams(&st)?;
         }
       }
@@ -506,10 +527,15 @@ pub fn fuzz_stream_frames(data: &[u8]) -> Result<(), &'static str> {
         check_streams(&st)?;
       }
       Frame::MaxStreamData(msd) => {
+        let mut needed = Needed::default();
         if let Some(id) = StreamId::new(msd.stream_id())
-          && st.make_room_peer_stream(id).is_ok()
+          && st.make_room_peer_stream(&mut needed, id).is_ok()
         {
-          let _ = st.handle_max_stream_data(&msd);
+          if st.handle_max_stream_data(&msd) == Err(TransportError::InternalError) {
+            return Err(
+              "handle_max_stream_data returned InternalError after make_room_peer_stream",
+            );
+          }
           check_streams(&st)?;
         }
       }
@@ -522,8 +548,17 @@ pub fn fuzz_stream_frames(data: &[u8]) -> Result<(), &'static str> {
         check_streams(&st)?;
       }
       Frame::StreamDataBlocked(sdb) => {
-        let _ = st.handle_stream_data_blocked(&sdb);
-        check_streams(&st)?;
+        let mut needed = Needed::default();
+        if let Some(id) = StreamId::new(sdb.stream_id())
+          && st.make_room_peer_stream(&mut needed, id).is_ok()
+        {
+          if st.handle_stream_data_blocked(&sdb) == Err(TransportError::InternalError) {
+            return Err(
+              "handle_stream_data_blocked returned InternalError after make_room_peer_stream",
+            );
+          }
+          check_streams(&st)?;
+        }
       }
       Frame::StreamsBlocked(sb) => {
         st.handle_streams_blocked(&sb);

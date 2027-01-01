@@ -150,6 +150,16 @@ pub enum Held {
 }
 
 /// Remaining outbound send room on a stream and, when zero, what holds it.
+///
+/// A [`SendRoom`] is in one of three states:
+/// - open: [`octets`](Self::octets) is non-zero, [`held`](Self::held) is `None`,
+///   and [`is_closed`](Self::is_closed) is `false`;
+/// - held: [`octets`](Self::octets) is `0`, [`held`](Self::held) is `Some(_)`
+///   (and the matching room event has been armed), and [`is_closed`](Self::is_closed)
+///   is `false`;
+/// - closed: [`octets`](Self::octets) is `0`, [`held`](Self::held) is `None`
+///   (no event is armed), and [`is_closed`](Self::is_closed) is `true` — the
+///   stream is unknown, finished, reset, stopped, or cannot send.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub struct SendRoom {
   octets: u64,
@@ -174,17 +184,37 @@ impl SendRoom {
     }
   }
 
+  /// Creates a closed [`SendRoom`] for a stream that cannot accept further
+  /// octets and arms no event.
+  #[cfg(any(feature = "alloc", feature = "std"))]
+  #[inline]
+  pub(crate) const fn closed() -> Self {
+    Self {
+      octets: 0,
+      held: None,
+    }
+  }
+
   /// Returns how many octets can currently be handed to the stream without blocking.
   #[inline]
   pub const fn octets(self) -> u64 {
     self.octets
   }
 
-  /// Returns which limit holds the stream when [`octets`](Self::octets) is `0`,
-  /// or `None` when room is available.
+  /// Returns which limit holds the stream when [`octets`](Self::octets) is `0`
+  /// and an event was armed, or `None` when room is available or the stream is
+  /// closed.
   #[inline]
   pub const fn held(self) -> Option<Held> {
     self.held
+  }
+
+  /// Returns `true` when the stream cannot accept further outbound octets
+  /// (unknown, finished, reset, stopped, or receive-only) and no room event
+  /// was armed.
+  #[inline]
+  pub const fn is_closed(self) -> bool {
+    self.octets == 0 && self.held.is_none()
   }
 
   /// Returns `true` when zero octets can currently be accepted.
@@ -441,6 +471,44 @@ impl PeerLimits {
       initial_max_streams_uni: tp.initial_max_streams_uni(),
       max_datagram_frame_size: tp.max_datagram_frame_size(),
     }
+  }
+}
+
+/// Outcome of `Streams::consume`.
+///
+/// [`ended`](Self::ended) counts as the end of the receive half and is
+/// reported at most once; `consume(stream, 0)` takes an end that carries no
+/// unread octets.
+#[cfg(any(feature = "alloc", feature = "std"))]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Default)]
+pub(crate) struct Consumed {
+  octets: usize,
+  ended: bool,
+}
+
+#[cfg(any(feature = "alloc", feature = "std"))]
+impl Consumed {
+  pub(crate) const ZERO: Self = Self {
+    octets: 0,
+    ended: false,
+  };
+
+  #[inline]
+  pub(crate) const fn new(octets: usize, ended: bool) -> Self {
+    Self { octets, ended }
+  }
+
+  /// Number of octets actually consumed from the receive buffer.
+  #[inline]
+  pub(crate) const fn octets(self) -> usize {
+    self.octets
+  }
+
+  /// Returns `true` if consuming these octets ended the receive half
+  /// (reported once; subsequent calls return `false`).
+  #[inline]
+  pub(crate) const fn ended(self) -> bool {
+    self.ended
   }
 }
 

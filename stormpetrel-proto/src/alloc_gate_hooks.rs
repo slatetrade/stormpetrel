@@ -10,6 +10,7 @@ use std::alloc::Allocator;
 
 use crate::{
   cid::ConnectionId,
+  error::TransportError,
   frame::{
     AckRange, EcnCounts, Frame, ResetStreamFrame, StreamDir, StreamFrame, decode_frame, encode_ack,
   },
@@ -112,7 +113,7 @@ pub fn exercise_q3_in<A: Allocator + Clone>(alloc: A) -> Result<usize, &'static 
     .with_stream_window(4_096)
     .with_stream_update_threshold(64)
     .with_connection_update_threshold(64);
-  let bound = limits.max_memory().octets();
+  let bound = limits.max_memory::<&'static [u8]>().octets();
 
   let mut reserved = Streams::<&'static [u8], A>::with_reserved(true, limits, alloc.clone())
     .map_err(|_| "Streams::with_reserved failed on static arena")?;
@@ -194,7 +195,7 @@ fn drive_streams<A: Allocator>(
 
   let peer_uni =
     StreamId::from_parts(0, !is_client, StreamDir::Uni).ok_or("peer uni stream id invalid")?;
-  st.make_room_peer_stream(peer_uni)
+  st.make_room_peer_stream(&mut needed, peer_uni)
     .map_err(|_| "make_room_peer_stream failed")?;
   let rst = ResetStreamFrame::new(peer_uni.get(), 1, 64).map_err(|_| "reset frame")?;
   st.handle_reset_stream(&rst)
@@ -409,4 +410,98 @@ pub fn exercise_keys() -> Result<u64, &'static str> {
     return Err("is_reset failed");
   }
   Ok(generation)
+}
+
+/// Exercises receive-pool paired-block growth (`rows`/`row_next` and
+/// `blocks`/`block_next`) under single-allocation refusals.
+///
+/// Whenever `make_room` returns `Ok(())`, `receive` must never return
+/// `TransportError::InternalError`, and once every stream ends and is released,
+/// no stream, row, or receive block may remain live.
+pub fn exercise_recv_refusal_in<A: Allocator + Clone>(alloc: A) -> Result<(), &'static str> {
+  run_recv_refusal_scenario(alloc.clone(), 4, 1)?;
+  run_recv_refusal_scenario(alloc, 4, 2)?;
+  Ok(())
+}
+
+fn run_recv_refusal_scenario<A: Allocator + Clone>(
+  alloc: A,
+  stream_count: u64,
+  blocks_per_stream: u64,
+) -> Result<(), &'static str> {
+  let limits = Limits::new()
+    .with_max_local_bidi_streams(0)
+    .with_max_local_uni_streams(0)
+    .with_max_peer_bidi_streams(0)
+    .with_max_peer_uni_streams(8)
+    .with_max_chunks(4)
+    .with_max_items(16)
+    .with_max_crypto_octets(4_096)
+    .with_max_datagrams(0)
+    .with_connection_window(131_072)
+    .with_stream_window(32_768);
+  let mut st = Streams::<&'static [u8], A>::new_in(false, limits, alloc);
+  let payload = [0x5au8; 16];
+
+  let mut s = 0u64;
+  while s < stream_count {
+    let sid = StreamId::from_parts(s, true, StreamDir::Uni).ok_or("bad stream id")?;
+    let mut b = 0u64;
+    while b < blocks_per_stream {
+      let off = b.saturating_add(1).saturating_mul(4_096);
+      let sf = StreamFrame::new(sid.get(), off, &payload, false).map_err(|_| "bad frame")?;
+      let mut made = false;
+      let mut tries = 0u8;
+      while tries < 4 {
+        let mut needed = Needed::default();
+        if st.make_room(&mut needed, sid, off, payload.len()).is_ok() {
+          made = true;
+          break;
+        }
+        tries = tries.saturating_add(1);
+      }
+      if !made {
+        return Err("make_room failed after retry");
+      }
+      match st.receive(&sf, |_| 0) {
+        Ok(()) => {}
+        Err(TransportError::InternalError) => {
+          return Err("receive returned InternalError after make_room succeeded");
+        }
+        Err(_) => return Err("unexpected transport error from receive"),
+      }
+      #[cfg(feature = "simulation")]
+      if st.check().is_err() {
+        return Err("Streams::check failed after receive");
+      }
+      b = b.saturating_add(1);
+    }
+    s = s.saturating_add(1);
+  }
+
+  let final_size = blocks_per_stream.saturating_add(1).saturating_mul(4_096);
+  let mut s = 0u64;
+  while s < stream_count {
+    let sid = StreamId::from_parts(s, true, StreamDir::Uni).ok_or("bad stream id")?;
+    let rst = ResetStreamFrame::new(sid.get(), 1, final_size).map_err(|_| "bad reset")?;
+    st.handle_reset_stream(&rst)
+      .map_err(|_| "handle_reset_stream failed")?;
+    let _ = st.release(sid);
+    s = s.saturating_add(1);
+  }
+
+  if st.live_streams() != 0 {
+    return Err("live_streams remained non-zero after all streams ended");
+  }
+  if st.live_stream_blocks() != 0 {
+    return Err("live_stream_blocks remained non-zero when no stream lives");
+  }
+  if st.live_rows() != 0 {
+    return Err("live_rows remained non-zero when no stream lives");
+  }
+  #[cfg(feature = "simulation")]
+  if st.check().is_err() {
+    return Err("Streams::check failed after cleanup");
+  }
+  Ok(())
 }

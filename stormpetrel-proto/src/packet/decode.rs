@@ -328,6 +328,11 @@ fn decode_other_version<'a>(
     if tail.is_empty() || (tail.len() & 3) != 0 {
       return Err(PacketError::InvalidVersionNegotiation);
     }
+    for &chunk in tail.as_chunks::<4>().0 {
+      if chunk == [0, 0, 0, 0] {
+        return Err(PacketError::InvalidVersionNegotiation);
+      }
+    }
     return Ok((
       ProtectedPacket::VersionNegotiation(VersionNegotiationPacket {
         dcid_len: dcid_len_u8,
@@ -384,9 +389,6 @@ fn split_length_packet<'a>(
   len_slice: &'a [u8],
 ) -> Result<(usize, &'a [u8], &'a [u8]), PacketError> {
   let (payload_len_u64, after_len) = decode_varint_cursor(len_slice)?;
-  if payload_len_u64 == 0 {
-    return Err(PacketError::InvalidLength);
-  }
   let payload_len = usize::try_from(payload_len_u64).map_err(|_| PacketError::InvalidLength)?;
   let protected_offset = input.len().saturating_sub(after_len.len());
   let packet_end = protected_offset

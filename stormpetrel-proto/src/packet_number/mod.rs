@@ -155,13 +155,17 @@ impl EncodedPacketNumber {
   }
 }
 
-/// Error returned when encoding a packet number outside `0..=MAX_PACKET_NUMBER`.
+/// Error returned when encoding a packet number.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum PacketNumberError {
   /// The packet number exceeds [`MAX_PACKET_NUMBER`] (`2^62 - 1`).
   #[error("packet number {0} exceeds maximum 2^62 - 1")]
   TooLarge(u64),
+  /// The span of unacknowledged packet numbers is `2^31` or larger, so even
+  /// a 4-byte wire packet number cannot disambiguate it (RFC 9000 §17.1).
+  #[error("unacknowledged packet span {0} reaches or exceeds 2^31")]
+  WindowTooWide(u64),
 }
 
 /// Selects the minimum wire width (1 to 4 bytes) and truncated value for
@@ -173,7 +177,8 @@ pub enum PacketNumberError {
 /// `num_unacked < 2^(nbits - 1)`). When `largest_acked` is `None`,
 /// `num_unacked = full_pn + 1`.
 ///
-/// Returns [`PacketNumberError::TooLarge`] if `full_pn > MAX_PACKET_NUMBER`.
+/// Returns [`PacketNumberError::TooLarge`] if `full_pn > MAX_PACKET_NUMBER`,
+/// or [`PacketNumberError::WindowTooWide`] if `num_unacked >= 2^31`.
 #[inline]
 pub const fn encode(
   full_pn: u64,
@@ -198,8 +203,10 @@ pub const fn encode(
     PacketNumberLen::Two
   } else if num_unacked < (1u64 << 23) {
     PacketNumberLen::Three
-  } else {
+  } else if num_unacked < (1u64 << 31) {
     PacketNumberLen::Four
+  } else {
+    return Err(PacketNumberError::WindowTooWide(num_unacked));
   };
   Ok(EncodedPacketNumber::new(
     len,

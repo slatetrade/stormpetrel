@@ -13,9 +13,11 @@
 //!    the caller has removed header protection.
 //!
 //! The fixed bit (`0x40`) and reserved bits (`0x0c` in long headers, `0x18` in
-//! short headers) are preserved verbatim rather than rejected during parsing;
-//! callers validate them only after packet authentication (RFC 9000 §17.2 and
-//! §17.3.1, RFC 9001 §9.5).
+//! short headers) are preserved verbatim rather than rejected during parsing.
+//! The fixed bit is not protected, so a packet without it must be discarded at
+//! once unless fixed-bit greasing (RFC 9287) was negotiated (RFC 9000 §17.2
+//! and §17.3.1); reserved bits are protected and validated only after packet
+//! authentication (RFC 9001 §9.5).
 
 mod decode;
 mod encode;
@@ -88,11 +90,13 @@ pub enum PacketError {
   /// A Retry packet carried a zero-length Retry Token (RFC 9000 §17.2.5.2).
   #[error("retry packet carries an empty retry token")]
   EmptyRetryToken,
-  /// A Version Negotiation packet contained zero supported versions or a
-  /// truncated 32-bit version entry (RFC 8999 §6).
+  /// A Version Negotiation packet contained zero supported versions, a
+  /// truncated 32-bit version entry, or the reserved version 0
+  /// (RFC 8999 §6, RFC 9000 §17.2.1).
   #[error("invalid version negotiation supported-version list")]
   InvalidVersionNegotiation,
-  /// A long-header Length field was zero or exceeded addressable bounds.
+  /// A long-header Length field fell below the header-protection minimum or
+  /// exceeded addressable bounds.
   #[error("invalid packet payload length")]
   InvalidLength,
   /// Step 2 unprotection was called on a packet type that carries no packet
@@ -106,6 +110,7 @@ pub enum PacketError {
 
 /// Step-1 decoded QUIC packet (fields visible before header protection removal).
 #[derive(Debug, Copy, Clone, Eq, PartialEq, IsVariant)]
+#[non_exhaustive]
 pub enum ProtectedPacket<'a> {
   /// QUIC version 1 Initial packet (RFC 9000 §17.2.2).
   Initial(ProtectedInitial<'a>),

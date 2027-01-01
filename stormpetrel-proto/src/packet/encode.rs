@@ -110,6 +110,14 @@ impl<'a> InitialHeader<'a> {
     }
   }
 
+  /// Overrides the 32-bit QUIC version field (RFC 9000 §17.2).
+  #[inline]
+  #[must_use]
+  pub const fn with_version(mut self, version: u32) -> Self {
+    self.version = version;
+    self
+  }
+
   /// Overrides the Fixed Bit (`0x40`) for diagnostic or round-trip tests.
   #[inline]
   #[must_use]
@@ -235,6 +243,14 @@ impl LongHeader {
       fixed_bit: true,
       reserved_bits: 0,
     }
+  }
+
+  /// Overrides the 32-bit QUIC version field (RFC 9000 §17.2).
+  #[inline]
+  #[must_use]
+  pub const fn with_version(mut self, version: u32) -> Self {
+    self.version = version;
+    self
   }
 
   /// Overrides the Fixed Bit (`0x40`).

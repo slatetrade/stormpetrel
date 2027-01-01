@@ -620,15 +620,23 @@ impl Mtu {
       if at <= self.open_begun.saturating_add(rtt) {
         self.open_last = self.open_last.max(number);
         self.open_least = self.open_least.min(size);
-        return;
+      } else {
+        self.close_open_burst();
+        self.open_begun = at;
+        self.open_last = number;
+        self.open_least = size;
+        self.set_flag(FLAG_HAS_OPEN);
       }
-      self.close_open_burst();
+    } else {
+      self.open_begun = at;
+      self.open_last = number;
+      self.open_least = size;
+      self.set_flag(FLAG_HAS_OPEN);
     }
 
-    self.open_begun = at;
-    self.open_last = number;
-    self.open_least = size;
-    self.set_flag(FLAG_HAS_OPEN);
+    if !self.is_values_suspicious(self.open_last, self.open_least) {
+      self.open_least = self.open_least.min(MTU_FLOOR);
+    }
   }
 
   fn close_open_burst(&mut self) {

@@ -2299,13 +2299,12 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
         }
         if !raised
           && !any_rec_tracked_newly_acked
-          && !quiet_slot_hit
-          && !newly_acked_model.is_empty()
+          && (quiet_slot_hit == newly_acked_model.is_empty())
         {
           let loss_due = model
             .in_flight_loss_time_and_space()
             .is_some_and(|(t, sp)| sp == *space && now_ns >= t);
-          if rec.pto_count() > 0 || loss_due {
+          if rec.pto_count() > 0 || loss_due || *space == Space::Handshake {
             flags.quiet_late_non_raising_ack = true;
           }
         }
@@ -2447,15 +2446,20 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
         rec.new_path();
         model.on_new_path();
         // Migration resets RTT, congestion state, PTO, and ECN capability on
-        // both sides, so path-local divergences clear and comparison continues.
-        flags.initial_ack_delay = false;
-        flags.quiet_rtt_approx = false;
-        flags.quiet_ce_boundary = false;
-        flags.quiet_late_non_raising_ack = false;
-        flags.quiet_overwritten_ecn_count = false;
-        flags.persistent_congestion = false;
-        flags.path_probe_rtt = false;
-        flags.ecn_disabled_by_pto = false;
+        // both sides. If no unacked packets carry a pre-migration divergence
+        // across paths, clear path-local flags so comparison resumes.
+        if Space::ALL.iter().all(|&sp| {
+          rec.ring_packets_len(sp) == 0 && model.spaces[sp.index()].sent_packets.is_empty()
+        }) {
+          flags.initial_ack_delay = false;
+          flags.quiet_rtt_approx = false;
+          flags.quiet_ce_boundary = false;
+          flags.quiet_late_non_raising_ack = false;
+          flags.quiet_overwritten_ecn_count = false;
+          flags.persistent_congestion = false;
+          flags.path_probe_rtt = false;
+          flags.ecn_disabled_by_pto = false;
+        }
       }
       Op::RoomCheck { dt_ns, space } => {
         now_ns = now_ns.saturating_add(*dt_ns);

@@ -537,6 +537,83 @@ fn a_burst_is_never_longer_than_one_round_trip() {
   check_ok(&m2);
 }
 
+#[test]
+fn old_large_proofs_give_way_to_new_ones() {
+  let rtt = ms(50);
+  let mut m = Mtu::new(0, MTU_MOST);
+  m.begin(true);
+  m.asked(t_s(0), 1, 1_452);
+  m.acked(1, 1_452, true);
+  assert_eq!(m.look(t_s(1)), Change::Grown);
+  assert_eq!(m.size(), 1_452);
+
+  // Fill all four proof slots with descending sizes in rising packet-number order.
+  m.acked(10, 1_452, false);
+  m.acked(11, 1_451, false);
+  m.acked(12, 1_450, false);
+  m.acked(13, 1_449, false);
+  assert_eq!(m.look(t_s(2)), Change::None);
+
+  // Genuine fallback to 1,200 behind four 1,452 loss bursts.
+  for k in 0u64..4 {
+    m.lost(20 + k, t_s(10 + k), 1_452, false, rtt);
+  }
+  assert_eq!(m.look(t_s(15)), Change::Fallen);
+  assert_eq!(m.size(), 1_200);
+
+  // Wait MTU_REST and rediscover 1,325 (1,452 fails 3x, 1,325 succeeds).
+  let mut t = t_s(15).saturating_add(MTU_REST);
+  let mut pn = 40u64;
+  for _ in 0..MTU_TRIES {
+    assert_eq!(m.owed(t), Some(1_452));
+    m.asked(t, pn, 1_452);
+    m.lost(pn, t, 1_452, true, rtt);
+    let _ = m.look(t);
+    pn += 1;
+    t = t.saturating_add(ms(100));
+  }
+  assert_eq!(m.owed(t), Some(1_325));
+  m.asked(t, pn, 1_325);
+  m.acked(pn, 1_325, true);
+  assert_eq!(m.look(t), Change::Grown);
+  assert_eq!(m.size(), 1_325);
+
+  // Four isolated 1,325 losses each followed by a newer 1,325 ACK: new proofs
+  // must displace the four old large proofs rather than being dropped as smaller.
+  for k in 0u64..4 {
+    let loss_pn = 100 + k * 10;
+    let ack_pn = loss_pn + 1;
+    let lt = t_s(100 + k * 2);
+    let at = t_s(101 + k * 2);
+    m.lost(loss_pn, lt, 1_325, false, rtt);
+    m.acked(ack_pn, 1_325, false);
+    assert_eq!(m.look(at), Change::None, "false fallback at burst {k}");
+    assert_eq!(m.size(), 1_325);
+  }
+
+  // Also verify that if a fifth proof is OLDER than all four stored proofs,
+  // the oldest (the newcomer itself) is dropped so newer proofs stay intact.
+  let mut m2 = Mtu::new(0, MTU_MOST);
+  m2.begin(true);
+  m2.asked(t_s(0), 1, 1_452);
+  m2.acked(1, 1_452, true);
+  assert_eq!(m2.look(t_s(1)), Change::Grown);
+  m2.acked(50, 1_304, false);
+  m2.acked(51, 1_303, false);
+  m2.acked(52, 1_302, false);
+  m2.acked(53, 1_301, false);
+  // An older but larger proof (pn 20, size 1_452) must be dropped as the oldest.
+  m2.acked(20, 1_452, false);
+  // Burst at pn 49 (size 1,301) is still disproved by pn 53 (1,301).
+  m2.lost(40, t_s(10), 1_301, false, rtt);
+  m2.lost(42, t_s(11), 1_301, false, rtt);
+  m2.lost(44, t_s(12), 1_301, false, rtt);
+  m2.lost(49, t_s(13), 1_301, false, rtt);
+  assert_eq!(m2.look(t_s(14)), Change::None);
+  check_ok(&m);
+  check_ok(&m2);
+}
+
 // ── Simulation marks & canonical digest ──────────────────────────────────────
 
 #[cfg(feature = "simulation")]
@@ -829,17 +906,15 @@ impl ReferenceMtu {
     if self.proofs.len() < 4 {
       self.proofs.push((number, size));
     } else {
-      let mut min_idx = None;
-      let mut min_s = size;
+      let mut oldest_idx = None;
       let mut min_n = number;
-      for (idx, &(pn, ps)) in self.proofs.iter().enumerate() {
-        if ps < min_s || (ps == min_s && pn < min_n) {
-          min_s = ps;
+      for (idx, &(pn, _)) in self.proofs.iter().enumerate() {
+        if pn < min_n {
           min_n = pn;
-          min_idx = Some(idx);
+          oldest_idx = Some(idx);
         }
       }
-      if let Some(idx) = min_idx {
+      if let Some(idx) = oldest_idx {
         self.proofs[idx] = (number, size);
       }
     }

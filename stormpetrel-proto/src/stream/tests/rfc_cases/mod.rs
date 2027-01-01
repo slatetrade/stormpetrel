@@ -4,7 +4,7 @@ mod receive;
 mod reset;
 mod send;
 
-use std::{alloc::Global, vec::Vec};
+use std::{alloc::Global, vec, vec::Vec};
 
 use crate::{
   frame::{Frame, decode_payload},

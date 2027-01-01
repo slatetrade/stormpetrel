@@ -354,7 +354,6 @@ impl Ids {
 
   // ── Peer's connection IDs ──────────────────────────────────────────────────
 
-  #[cfg(debug_assertions)]
   fn only_first_peer_in_use(&self) -> bool {
     if self.seen_base != 1
       || self.seen_bits != 0

@@ -167,17 +167,6 @@ impl<A: Allocator> TwoPeriods<A> {
       return;
     };
 
-    if self.period.is_zero() {
-      if at > start {
-        self.current.as_mut().fill(0);
-        self.previous.as_mut().fill(0);
-        self.current_len = 0;
-        self.previous_len = 0;
-        self.period_start = Some(at);
-      }
-      return;
-    }
-
     let next1 = start.saturating_add(self.period);
     if at < next1 {
       return;

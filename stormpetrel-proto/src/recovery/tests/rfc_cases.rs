@@ -478,6 +478,39 @@ fn ack_for_untracked_ranges_settles_nothing() {
   )
   .unwrap();
   assert!(log2.is_empty());
+
+  // A lower-numbered ACK (!raised_largest) still settles earlier unacknowledged packets.
+  let mut rec2 = rec_with(true, CongestionAlgorithm::Cubic);
+  let _ = establish_rtt(&mut rec2, Space::Data, ms(0), Duration::from_millis(100));
+  assert!(rec2.item(Space::Data, 20));
+  let pa = rec2.sent(ms(100), Space::Data, pkt(1_200, true));
+  assert!(rec2.item(Space::Data, 21));
+  let pb = rec2.sent(ms(101), Space::Data, pkt(1_200, true));
+  assert!(rec2.item(Space::Data, 22));
+  let pc = rec2.sent(ms(102), Space::Data, pkt(1_200, true));
+  let hi_ack = ack_ranges_at(
+    &mut rec2,
+    ms(110),
+    Space::Data,
+    &[(pc, pc)],
+    None,
+    Duration::ZERO,
+    true,
+  )
+  .unwrap();
+  assert_eq!(hi_ack, [(22, Fate::Acked)]);
+  let lo_ack = ack_ranges_at(
+    &mut rec2,
+    ms(115),
+    Space::Data,
+    &[(pa, pb)],
+    None,
+    Duration::ZERO,
+    true,
+  )
+  .unwrap();
+  assert_eq!(lo_ack, [(20, Fate::Acked), (21, Fate::Acked)]);
+  assert_eq!(rec2.in_flight(), 0);
 }
 
 #[test]
@@ -799,6 +832,23 @@ fn received_ecn_tracking_distinguishes_not_ect_from_all_ecn_marks() {
     panic!("expected ACK");
   };
   assert_eq!(ack2.ecn(), Some(EcnCounts::new(1, 1, 1).unwrap()));
+
+  // Each individual ECN codepoint on a fresh Received independently enables ACK_ECN (0x03).
+  for (cp, expected) in [
+    (EcnCodepoint::Ect0, EcnCounts::new(1, 0, 0).unwrap()),
+    (EcnCodepoint::Ect1, EcnCounts::new(0, 1, 0).unwrap()),
+    (EcnCodepoint::Ce, EcnCounts::new(0, 0, 1).unwrap()),
+  ] {
+    let mut single = Received::new(Space::Data);
+    assert!(single.insert(ms(0), 0, true, cp));
+    assert_eq!(single.ecn_counts(), Some(expected));
+    let (n, _) = single.write(ms(0), 64, &mut buf).unwrap();
+    assert_eq!(buf[0], 0x03);
+    let (_, Frame::Ack(a)) = decode_frame(&buf[..n]).unwrap() else {
+      panic!("expected ACK");
+    };
+    assert_eq!(a.ecn(), Some(expected));
+  }
 }
 
 #[test]
@@ -2925,6 +2975,12 @@ fn loss_timer_precedes_pto_early_fire_keeps_armed_then_transitions_to_pto() {
   )
   .unwrap();
   assert_eq!(rec.deadline(&view), Some(ms(195)));
+  // Loss timer stays armed even when anti-amplification blocks PTO (may_send = false).
+  let blocked = View {
+    may_send: false,
+    ..view
+  };
+  assert_eq!(rec.deadline(&blocked), Some(ms(195)));
 
   // Early fire at 194 ms leaves loss timer armed and PTO disarmed.
   let mut log = Vec::new();

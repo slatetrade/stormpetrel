@@ -520,20 +520,82 @@ fn frame_table_all_packet_types_and_close_kinds() {
     }
   }
 
-  // 3. Open, Over, and invalid varint codes return None.
+  // 3. Open returns None; varint::MAX fits when room is sufficient and returns
+  //    None only when room is too small.
   let e_open = End::new(t_s(0), s(30), None, s(10));
   assert_eq!(e_open.frame(PacketType::OneRtt, 128, b"x"), None);
 
-  let mut e_bad = End::new(t_s(0), s(30), None, s(10));
-  e_bad.sent(t_s(0), true);
-  e_bad.close(
+  let mut e_max_app = End::new(t_s(0), s(30), None, s(10));
+  e_max_app.sent(t_s(0), true);
+  e_max_app.close(
     t_s(0),
     ms(100),
-    Reason::OursApplication {
-      code: varint::MAX + 1,
+    Reason::OursApplication { code: varint::MAX },
+  );
+  let f_app = e_max_app
+    .frame(PacketType::OneRtt, 128, b"max")
+    .expect("varint::MAX application code fits");
+  assert!(f_app.is_application());
+  assert_eq!(f_app.error_code(), varint::MAX);
+  assert_eq!(f_app.reason(), b"max");
+  let min_app_len = 1 + 8 + 1;
+  assert!(
+    e_max_app
+      .frame(PacketType::OneRtt, min_app_len, b"max")
+      .is_some()
+  );
+  assert!(
+    e_max_app
+      .frame(PacketType::OneRtt, min_app_len - 1, b"max")
+      .is_none()
+  );
+
+  let mut e_max_tr = End::new(t_s(0), s(30), None, s(10));
+  e_max_tr.sent(t_s(0), true);
+  e_max_tr.close(
+    t_s(0),
+    ms(100),
+    Reason::OursTransport {
+      error: TransportError::ProtocolViolation,
+      frame: varint::MAX,
     },
   );
-  assert_eq!(e_bad.frame(PacketType::OneRtt, 128, b"x"), None);
+  let f_tr = e_max_tr
+    .frame(PacketType::OneRtt, 128, b"unused")
+    .expect("varint::MAX transport frame fits");
+  assert!(!f_tr.is_application());
+  assert_eq!(f_tr.frame_type(), Some(varint::MAX));
+  let enc_tr = Frame::ConnectionClose(f_tr).encoded_len().unwrap();
+  assert!(
+    e_max_tr
+      .frame(PacketType::OneRtt, enc_tr, b"unused")
+      .is_some()
+  );
+  assert!(
+    e_max_tr
+      .frame(PacketType::OneRtt, enc_tr - 1, b"unused")
+      .is_none()
+  );
+}
+
+#[test]
+fn came_reset_in_draining_clears_owed_close_keeping_reason_and_deadline() {
+  let mut end = End::new(t_s(0), s(30), None, s(10));
+  end.sent(t_s(0), true);
+  let first = Reason::PeerApplication { code: 9 };
+  end.came(t_s(1), ms(200), first);
+  assert_eq!(end.state(), State::Draining);
+  assert!(end.owes_close());
+  assert_eq!(end.deadline(ms(200)), Some(t_ms(1_600)));
+
+  // Stateless reset while draining suppresses the pending close reply while
+  // keeping the first reason and the original draining deadline.
+  end.came(t_s(2), ms(500), Reason::Reset);
+  assert_eq!(end.state(), State::Draining);
+  assert!(!end.owes_close());
+  assert_eq!(end.deadline(ms(500)), Some(t_ms(1_600)));
+  assert_eq!(end.take_closed(), Some(first));
+  check_ok(&end);
 }
 
 #[test]
@@ -1026,7 +1088,12 @@ impl ReferenceEnd {
           }
         }
       }
-      ModelState::Draining | ModelState::Over => {}
+      ModelState::Draining => {
+        if matches!(reason, Reason::Reset) {
+          self.close_owed = false;
+        }
+      }
+      ModelState::Over => {}
     }
   }
 
@@ -1073,7 +1140,12 @@ impl ReferenceEnd {
         self.state = ModelState::Draining;
         self.close_owed = false;
       }
-      ModelState::Draining | ModelState::Over => {}
+      ModelState::Draining => {
+        if matches!(reason, Reason::Reset) {
+          self.close_owed = false;
+        }
+      }
+      ModelState::Over => {}
     }
   }
 

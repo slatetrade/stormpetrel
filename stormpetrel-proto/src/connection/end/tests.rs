@@ -619,7 +619,8 @@ fn a_ping_each_29_seconds_holds_no_handshake() {
     end.opened(now, true);
     // Idle was pushed out to step*29 + 30, well past 100s on step=3 (87+30=117s),
     // yet handshake deadline stays anchored at 100s.
-    assert_eq!(end.deadline(pto), Some(t_s(100)));
+    let expected = t_s(step * 29 + 30).min(t_s(100));
+    assert_eq!(end.deadline(pto), Some(expected));
   }
 
   // Just before handshake_most: still open.

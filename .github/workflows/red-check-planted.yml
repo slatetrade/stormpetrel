@@ -1,0 +1,134 @@
+name: Red check planted suite
+
+on:
+  push:
+    branches:
+      - try/red-check-planted
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-all-64:
+    name: verify all 64 planted patches across the 8 unit branches
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: ci/planted
+          persist-credentials: false
+      - name: Stage planted-mistake kit
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/planted-kit"
+          cp -R ci/planted "$RUNNER_TEMP/planted-kit"
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Checkout feat/ids
+        uses: actions/checkout@v7
+        with:
+          ref: feat/ids
+          path: unit-repo
+          persist-credentials: false
+      - name: Verify ids (6 patches)
+        working-directory: unit-repo
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+        shell: bash
+        run: bash "$RUNNER_TEMP/planted-kit/run.sh" --patches-dir "$RUNNER_TEMP/planted-kit" ids
+
+      - name: Checkout feat/params
+        uses: actions/checkout@v7
+        with:
+          ref: feat/params
+          path: unit-repo
+          persist-credentials: false
+      - name: Verify params (6 patches)
+        working-directory: unit-repo
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+        shell: bash
+        run: bash "$RUNNER_TEMP/planted-kit/run.sh" --patches-dir "$RUNNER_TEMP/planted-kit" params
+
+      - name: Checkout feat/end-a
+        uses: actions/checkout@v7
+        with:
+          ref: feat/end-a
+          path: unit-repo
+          persist-credentials: false
+      - name: Verify end-a (11 patches)
+        working-directory: unit-repo
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+        shell: bash
+        run: bash "$RUNNER_TEMP/planted-kit/run.sh" --patches-dir "$RUNNER_TEMP/planted-kit" end-a
+
+      - name: Checkout feat/paths-a
+        uses: actions/checkout@v7
+        with:
+          ref: feat/paths-a
+          path: unit-repo
+          persist-credentials: false
+      - name: Verify paths-a (14 patches)
+        working-directory: unit-repo
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+        shell: bash
+        run: bash "$RUNNER_TEMP/planted-kit/run.sh" --patches-dir "$RUNNER_TEMP/planted-kit" paths-a
+
+      - name: Checkout feat/mtu
+        uses: actions/checkout@v7
+        with:
+          ref: feat/mtu
+          path: unit-repo
+          persist-credentials: false
+      - name: Verify mtu (11 patches)
+        working-directory: unit-repo
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+        shell: bash
+        run: bash "$RUNNER_TEMP/planted-kit/run.sh" --patches-dir "$RUNNER_TEMP/planted-kit" mtu
+
+      - name: Checkout feat/tables
+        uses: actions/checkout@v7
+        with:
+          ref: feat/tables
+          path: unit-repo
+          persist-credentials: false
+      - name: Verify tables (6 patches)
+        working-directory: unit-repo
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+        shell: bash
+        run: bash "$RUNNER_TEMP/planted-kit/run.sh" --patches-dir "$RUNNER_TEMP/planted-kit" tables
+
+      - name: Checkout feat/nobody
+        uses: actions/checkout@v7
+        with:
+          ref: feat/nobody
+          path: unit-repo
+          persist-credentials: false
+      - name: Verify nobody (3 patches)
+        working-directory: unit-repo
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+        shell: bash
+        run: bash "$RUNNER_TEMP/planted-kit/run.sh" --patches-dir "$RUNNER_TEMP/planted-kit" nobody
+
+      - name: Checkout feat/attempts-a
+        uses: actions/checkout@v7
+        with:
+          ref: feat/attempts-a
+          path: unit-repo
+          persist-credentials: false
+      - name: Verify attempts-a (7 patches)
+        working-directory: unit-repo
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/cargo-target
+        shell: bash
+        run: bash "$RUNNER_TEMP/planted-kit/run.sh" --patches-dir "$RUNNER_TEMP/planted-kit" attempts-a

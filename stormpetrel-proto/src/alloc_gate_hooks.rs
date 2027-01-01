@@ -31,7 +31,7 @@ use crate::{
   recovery::{Fate, Recovery, Sent, View},
   stream::{
     Needed, Streams,
-    types::{Item, Level, PeerLimits, StreamId},
+    types::{Item, Level, PeerLimits, StreamId, WhenFull},
   },
   time::Time,
 };
@@ -204,9 +204,18 @@ fn drive_streams<A: Allocator>(
   let _ = st.write_control(&mut wire, |_| true);
   let _ = st.release(peer_uni);
   let _ = st.release(local);
-  st.send_datagram(b"dgram".as_slice(), 1_200)
+  if st.largest_datagram(1_200).is_none() {
+    return Err("largest_datagram returned None after peer_limits");
+  }
+  st.send_datagram(b"dgram".as_slice(), 1_200, WhenFull::Refuse)
     .map_err(|_| "send_datagram failed")?;
   let _ = st.write_datagram(&mut wire, 1_200);
+  if st.sent_datagrams() == 0 {
+    return Err("sent_datagrams remained 0 after write_datagram");
+  }
+  let _ = st.open_sends();
+  let _ = st.end_crypto(Level::Initial);
+  st.rest();
   while st.poll_event().is_some() {}
 
   #[cfg(feature = "simulation")]

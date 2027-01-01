@@ -149,6 +149,15 @@ pub enum Held {
   Memory,
 }
 
+/// Policy when an outbound `DATAGRAM` is handed to a full queue.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, IsVariant)]
+pub enum WhenFull {
+  /// Refuse the new datagram and leave queued datagrams untouched.
+  Refuse,
+  /// Discard the oldest queued datagram and enqueue the new one.
+  DropOldest,
+}
+
 /// Remaining outbound send room on a stream and, when zero, what holds it.
 ///
 /// A [`SendRoom`] is in one of three states:
@@ -430,6 +439,12 @@ pub(crate) enum Item {
   Window,
   /// A connection-level `MAX_STREAMS` frame for `StreamDir`.
   Streams(StreamDir),
+  /// A connection-level `DATA_BLOCKED` frame.
+  DataBlocked,
+  /// A per-stream `STREAM_DATA_BLOCKED` frame for the stream at `place`.
+  StreamDataBlocked(u32),
+  /// A connection-level `STREAMS_BLOCKED` frame for `StreamDir`.
+  StreamsBlocked(StreamDir),
 }
 
 #[cfg(any(feature = "alloc", feature = "std"))]
@@ -565,6 +580,8 @@ pub(crate) enum StreamEvent {
   Room,
   /// Local stream opening is possible again for `StreamDir` after `open` was refused.
   Streams(StreamDir),
+  /// At least one outbound datagram queue slot became free after a `Full` refusal.
+  DatagramRoom,
 }
 
 /// Reason why opening a new local stream was refused.

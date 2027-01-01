@@ -41,7 +41,7 @@ use crate::{
   recovery::{Fate, Recovery, Sent, View},
   stream::{
     Needed, Streams,
-    types::{Item, Level, PeerLimits, StreamId},
+    types::{Item, Level, PeerLimits, StreamId, WhenFull},
   },
   time::Time,
 };
@@ -283,7 +283,7 @@ impl NoPanicStreams {
       s.settle(it, Fate::Lost);
     }
     let _ = s.write_crypto(Level::Initial, b"no-panic crypto payload".as_slice());
-    let _ = s.send_datagram(b"no-panic dgram".as_slice(), 1_200);
+    let _ = s.send_datagram(b"no-panic dgram".as_slice(), 1_200, WhenFull::Refuse);
     let mut needed = Needed::default();
     if let Some(peer) = StreamId::from_parts(0, !is_client, StreamDir::Bidi) {
       let _ = s.make_room(&mut needed, peer, 0, 1_024);
@@ -366,9 +366,25 @@ pub fn streams_receive(
       }
     }
     Frame::MaxStreams(ms) => s.0.handle_max_streams(&ms),
+    Frame::DataBlocked(db) => s.0.handle_data_blocked(&db),
+    Frame::StreamDataBlocked(sdb) => {
+      if let Err(e) = s.0.handle_stream_data_blocked(&sdb) {
+        acc = acc.wrapping_add(e.code());
+      }
+    }
+    Frame::StreamsBlocked(sb) => s.0.handle_streams_blocked(&sb),
     _ => {}
   }
-  acc.wrapping_add(s.0.live_streams() as u64)
+  if let Err(e) = s.0.end_crypto(level_of(level)) {
+    acc = acc.wrapping_add(e.code());
+  }
+  if let Some(max_dg) = s.0.largest_datagram(take_cap) {
+    acc = acc.wrapping_add(max_dg as u64);
+  }
+  acc
+    .wrapping_add(s.0.live_streams() as u64)
+    .wrapping_add(s.0.open_sends() as u64)
+    .wrapping_add(s.0.sent_datagrams())
 }
 
 /// Forwards to non-allocating `Streams::write_again`.
@@ -422,7 +438,7 @@ pub fn streams_settle(
   lost: bool,
 ) -> u64 {
   let fate = if lost { Fate::Lost } else { Fate::Acked };
-  let item = match kind & 7 {
+  let item = match kind & 15 {
     0 => Item::Octets {
       chunk: a,
       at: b,
@@ -434,7 +450,11 @@ pub fn streams_settle(
     4 => Item::StreamWindow(a),
     5 => Item::Window,
     6 => Item::Streams(StreamDir::Bidi),
-    _ => Item::Streams(StreamDir::Uni),
+    7 => Item::Streams(StreamDir::Uni),
+    8 => Item::DataBlocked,
+    9 => Item::StreamDataBlocked(a),
+    10 => Item::StreamsBlocked(StreamDir::Bidi),
+    _ => Item::StreamsBlocked(StreamDir::Uni),
   };
   s.0.settle(item, fate);
   (s.0.live_streams() as u64).wrapping_add(u64::from(s.0.has_control()))

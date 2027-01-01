@@ -68,7 +68,7 @@ pub use limits::{
 
 #[allow(dead_code)]
 pub(crate) mod stream;
-pub use stream::{Held, Rank, SendRoom, StreamId};
+pub use stream::{Held, Rank, SendRoom, StreamId, WhenFull};
 
 #[allow(dead_code)]
 pub(crate) mod fate;

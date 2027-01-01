@@ -92,11 +92,11 @@ pub const MARKS: &[&str] = &[
   "",
   "",
   // 44..49: streams+
-  "",
-  "",
-  "",
-  "",
-  "",
+  "streams_plus.blocked_queued",
+  "streams_plus.blocked_dropped_stale",
+  "streams_plus.blocked_forced_window",
+  "streams_plus.datagram_drop_oldest",
+  "streams_plus.rest_released",
   // 49..54: ids
   "ids.retired_in_use_asked_back",
   "ids.from_peer_below_retire",
@@ -248,6 +248,16 @@ pub(crate) const MARK_KEYS_NEXT_MISSING: u128 = 1 << 31;
 pub(crate) const MARK_KEYS_USED_UP: u128 = 1 << 32;
 #[allow(dead_code)]
 pub(crate) const MARK_KEYS_TOO_MANY_FAILED: u128 = 1 << 33;
+#[allow(dead_code)]
+pub(crate) const MARK_STREAMS_PLUS_BLOCKED_QUEUED: u128 = 1 << 44;
+#[allow(dead_code)]
+pub(crate) const MARK_STREAMS_PLUS_BLOCKED_DROPPED_STALE: u128 = 1 << 45;
+#[allow(dead_code)]
+pub(crate) const MARK_STREAMS_PLUS_BLOCKED_FORCED_WINDOW: u128 = 1 << 46;
+#[allow(dead_code)]
+pub(crate) const MARK_STREAMS_PLUS_DATAGRAM_DROP_OLDEST: u128 = 1 << 47;
+#[allow(dead_code)]
+pub(crate) const MARK_STREAMS_PLUS_REST_RELEASED: u128 = 1 << 48;
 #[allow(dead_code)]
 pub(crate) const MARK_IDS_RETIRED_IN_USE_ASKED_BACK: u128 = 1 << 49;
 #[allow(dead_code)]

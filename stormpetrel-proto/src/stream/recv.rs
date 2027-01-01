@@ -753,6 +753,42 @@ impl<A: Allocator> RecvPool<A> {
     state.row_head = 0;
   }
 
+  /// Releases backing blocks and rows for each sub-pool that currently holds
+  /// nothing, resetting its free list and fresh counter. Pre-reserved pools
+  /// remain allocated. Returns `true` if any backing memory was freed.
+  pub(crate) fn rest(&mut self) -> bool {
+    let mut released = false;
+    if self.total_live_blocks() == 0 {
+      let before = self.blocks.len().saturating_add(self.block_next.len());
+      self.blocks.release();
+      self.block_next.release();
+      self.free_block = NONE;
+      self.fresh_blocks = 0;
+      if self.blocks.len().saturating_add(self.block_next.len()) < before {
+        released = true;
+      }
+    }
+    if self.live_rows == 0 {
+      let before = self.rows.len().saturating_add(self.row_next.len());
+      self.rows.release();
+      self.row_next.release();
+      self.free_row = NONE;
+      self.fresh_rows = 0;
+      if self.rows.len().saturating_add(self.row_next.len()) < before {
+        released = true;
+      }
+    }
+    if self.live_crypto_blocks == 0 && !self.all_reserved {
+      let before = self.crypto_rows.len();
+      self.crypto_rows.release();
+      self.crypto_rows_ready = false;
+      if self.crypto_rows.len() < before {
+        released = true;
+      }
+    }
+    released
+  }
+
   /// Verifies that every row currently on the free list is completely empty (`NONE`).
   #[cfg(feature = "simulation")]
   pub(crate) fn check_free_rows_empty(&self) -> bool {

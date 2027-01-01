@@ -142,6 +142,18 @@ impl<B, A: Allocator> BufPool<B, A> {
   pub(crate) fn take(&mut self, idx: usize) -> Option<B> {
     self.slots.get_mut(idx)?.take()
   }
+
+  /// Releases backing storage unless pre-reserved via [`take_all`](Self::take_all).
+  /// Returns `true` if backing memory was freed.
+  pub(crate) fn release(&mut self) -> bool {
+    if self.is_kept {
+      return false;
+    }
+    let released = self.slots.capacity() > 0;
+    self.slots.clear();
+    self.slots.shrink_to(0);
+    released
+  }
 }
 
 /// Fixed-bound pool of outbound stream and CRYPTO chunks.
@@ -371,6 +383,20 @@ impl<B, A: Allocator> ChunkPool<B, A> {
       }
     }
   }
+
+  /// Releases backing storage and resets free-list state when no chunk is live.
+  /// Pre-reserved storage stays allocated. Returns `true` if memory was freed.
+  pub(crate) fn rest(&mut self) -> bool {
+    if self.total_live() != 0 {
+      return false;
+    }
+    let meta_before = self.meta.len();
+    self.meta.release();
+    let bufs_released = self.bufs.release();
+    self.free_head = NONE;
+    self.fresh = 0;
+    self.meta.len() < meta_before || bufs_released
+  }
 }
 
 impl<B: AsRef<[u8]>, A: Allocator> ChunkPool<B, A> {
@@ -523,6 +549,20 @@ impl<A: Allocator> WaitQueues<A> {
         let _ = q.push_back(it);
       }
     }
+  }
+
+  /// Releases `level`'s backing ring when empty (unless pre-reserved).
+  /// Caller must ensure no item for `level` is in flight.
+  pub(crate) fn release_level(&mut self, level: Level) -> bool {
+    let Some(q) = self.queues.get_mut(level.index()) else {
+      return false;
+    };
+    if !q.is_empty() {
+      return false;
+    }
+    let before = q.cap();
+    q.release();
+    q.cap() < before
   }
 }
 

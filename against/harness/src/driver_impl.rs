@@ -998,7 +998,10 @@ fn run_idle_1000(engine: &'static str) -> Metrics {
 
   let c_snap = counting::snapshot(Bucket::Client);
   let s_snap = counting::snapshot(Bucket::Server);
-  let per_conn = (c_snap.live + s_snap.live) / (2 * N);
+  let conn_size = std::mem::size_of::<qp::Connection>();
+  let c_live = c_snap.live.saturating_add(N.saturating_mul(conn_size));
+  let s_live = s_snap.live.saturating_add(N.saturating_mul(conn_size));
+  let per_conn = (c_live + s_live) / (2 * N);
   let rep = line.report();
   let sim_time_ns = line.now().as_nanos() as u64;
   let wall_time_ns = wall_start.elapsed().as_nanos() as u64;
@@ -1021,10 +1024,10 @@ fn run_idle_1000(engine: &'static str) -> Metrics {
     line_delivered: rep.delivered(),
     client_allocs_post_hs: 0,
     client_bytes_post_hs: 0,
-    client_peak_bytes: c_snap.live / N,
+    client_peak_bytes: c_live / N,
     server_allocs_post_hs: 0,
     server_bytes_post_hs: 0,
-    server_peak_bytes: s_snap.live / N,
+    server_peak_bytes: s_live / N,
     idle_per_conn_bytes: Some(per_conn),
     sim_time_ns,
     wall_time_ns,
@@ -1250,6 +1253,7 @@ pub fn run(engine: &'static str, row: Row) -> Metrics {
   counting::disarm_post_handshake();
   let c_snap = counting::snapshot(Bucket::Client);
   let s_snap = counting::snapshot(Bucket::Server);
+  let conn_size = std::mem::size_of::<qp::Connection>();
   let rep = line.report();
   let sim_time_ns = line.now().as_nanos() as u64;
   let wall_time_ns = wall_start.elapsed().as_nanos() as u64;
@@ -1267,10 +1271,10 @@ pub fn run(engine: &'static str, row: Row) -> Metrics {
     line_delivered: rep.delivered(),
     client_allocs_post_hs: c_snap.post_hs_allocs,
     client_bytes_post_hs: c_snap.post_hs_bytes,
-    client_peak_bytes: c_snap.peak,
+    client_peak_bytes: c_snap.peak.saturating_add(conn_size),
     server_allocs_post_hs: s_snap.post_hs_allocs,
     server_bytes_post_hs: s_snap.post_hs_bytes,
-    server_peak_bytes: s_snap.peak,
+    server_peak_bytes: s_snap.peak.saturating_add(conn_size),
     idle_per_conn_bytes: None,
     sim_time_ns,
     wall_time_ns,

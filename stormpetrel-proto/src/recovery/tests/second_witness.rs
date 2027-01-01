@@ -54,6 +54,24 @@ struct VerbatimPacket {
   path_probe: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct FlightSample {
+  time_sent: u64,
+  in_flight: u64,
+  cwnd: u64,
+  srtt: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UtilizationVerdict {
+  /// Window was definitely utilized within the latest RTT (RFC 9002 §7.8 / RFC 9438 §5.8).
+  Utilized,
+  /// Window was definitely underutilized across the recent two RTT-separated rounds.
+  Underutilized,
+  /// Straddles the 1-RTT..2-RTT phase boundary.
+  Boundary,
+}
+
 #[derive(Clone, Debug)]
 struct VerbatimSpace {
   sent_packets: BTreeMap<u64, VerbatimPacket>,
@@ -64,6 +82,7 @@ struct VerbatimSpace {
   in_flight_loss_time: Option<u64>,
   ecn_ect0_counter: u64,
   ecn_ce_counter: u64,
+  deferred_current_ce: bool,
   acked_packets: BTreeSet<u64>,
 }
 
@@ -78,6 +97,7 @@ impl VerbatimSpace {
       in_flight_loss_time: None,
       ecn_ect0_counter: 0,
       ecn_ce_counter: 0,
+      deferred_current_ce: false,
       acked_packets: BTreeSet::new(),
     }
   }
@@ -111,19 +131,13 @@ struct VerbatimRfc9002 {
   cwnd_bc: u64,
   ssthresh_bc: u64,
   acked_bytes_bc: u64,
-  // Byte-counting window gated on recent bytes in flight (D11 / RFC 9438 §4.6).
-  cwnd_capped: u64,
-  ssthresh_capped: u64,
-  acked_bytes_capped: u64,
-  round_start: Option<u64>,
-  most_in_flight: u64,
-  prev_most_in_flight: u64,
+  // Chronological flight log for independent RFC 9002 §7.8 / RFC 9438 §5.8
+  // utilization checks (does not copy `Recovery`'s rolling-round state).
+  flight_log: Vec<FlightSample>,
   congestion_recovery_start_time: Option<u64>,
   app_limited: bool,
-  // Old-path ECN CE suppression deadline after migration (D12 / RFC 9000 §9.4).
-  old_path_until: Option<u64>,
-  // When true (Layer B), apply guarded ECN (RFC 9000 §13.4.2.1 / §9.4) and
-  // retain old-path in-flight packets for item settlement / immediate expiry.
+  // When true (Layer B), apply per-packet RFC 9000 §9.4 / §13.4.2.1 ECN
+  // rules and retain old-path packets for item settlement / immediate expiry.
   guarded_mode: bool,
   // Last event timestamp for verbatim Appendix A.8 anti-deadlock anchor.
   last_event_time: u64,
@@ -156,15 +170,9 @@ impl VerbatimRfc9002 {
       cwnd_bc: init_w,
       ssthresh_bc: u64::MAX,
       acked_bytes_bc: 0,
-      cwnd_capped: init_w,
-      ssthresh_capped: u64::MAX,
-      acked_bytes_capped: 0,
-      round_start: None,
-      most_in_flight: 0,
-      prev_most_in_flight: 0,
+      flight_log: Vec::new(),
       congestion_recovery_start_time: None,
       app_limited: false,
-      old_path_until: None,
       guarded_mode: false,
       last_event_time: 0,
     }
@@ -172,6 +180,11 @@ impl VerbatimRfc9002 {
 
   // RFC 9002 Appendix A.5 & B.4: OnPacketSent.
   fn on_packet_sent(&mut self, now: u64, space: Space, info: Sent) -> u64 {
+    let cwnd = self.cwnd_bc;
+    self.on_packet_sent_with_cwnd(now, space, info, cwnd)
+  }
+
+  fn on_packet_sent_with_cwnd(&mut self, now: u64, space: Space, info: Sent, cwnd: u64) -> u64 {
     self.last_event_time = self.last_event_time.max(now);
     let sp = &mut self.spaces[space.index()];
     let pn = sp.next_packet_number;
@@ -197,17 +210,67 @@ impl VerbatimRfc9002 {
         sp.time_of_last_ack_eliciting_packet = Some(now);
       }
       self.bytes_in_flight += sent_bytes;
-      if self
-        .round_start
-        .is_none_or(|start| now.saturating_sub(start) >= self.smoothed_rtt)
-      {
-        self.round_start = Some(now);
-        self.prev_most_in_flight = self.most_in_flight;
-        self.most_in_flight = 0;
-      }
-      self.most_in_flight = self.most_in_flight.max(self.bytes_in_flight);
+      self.flight_log.push(FlightSample {
+        time_sent: now,
+        in_flight: self.bytes_in_flight,
+        cwnd,
+        srtt: self.smoothed_rtt,
+      });
     }
     pn
+  }
+
+  /// Independent RFC 9002 §7.8 and RFC 9438 §5.8 utilization judgment over the
+  /// chronological flight log.
+  fn rfc78_utilization(&self, w: u64, ssthresh: u64) -> UtilizationVerdict {
+    let Some(last) = self.flight_log.last() else {
+      return UtilizationVerdict::Underutilized;
+    };
+    let d = self.max_datagram_size;
+    let saturated = |s: &FlightSample| {
+      if w < ssthresh {
+        s.in_flight.saturating_mul(2) > w
+      } else {
+        s.in_flight.saturating_add(d) > s.cwnd
+      }
+    };
+
+    // Definitely utilized: the latest send or any send within one minimum RTT
+    // of it saturated the window.
+    if saturated(last) {
+      return UtilizationVerdict::Utilized;
+    }
+    let mut min_srtt = last.srtt;
+    for s in self.flight_log.iter().rev().skip(1) {
+      min_srtt = min_srtt.min(s.srtt);
+      if last.time_sent.saturating_sub(s.time_sent) >= min_srtt {
+        break;
+      }
+      if saturated(s) {
+        return UtilizationVerdict::Utilized;
+      }
+    }
+
+    // Definitely underutilized: walking backward across two guaranteed RTT-wide
+    // gaps finds no send that saturated the window.
+    let mut rollovers = 0u8;
+    let mut anchor_t = last.time_sent;
+    let mut max_srtt = last.srtt;
+    for s in self.flight_log.iter().rev() {
+      max_srtt = max_srtt.max(s.srtt);
+      if max_srtt > 0 && anchor_t.saturating_sub(s.time_sent) >= max_srtt {
+        rollovers += 1;
+        if rollovers >= 2 {
+          break;
+        }
+        anchor_t = s.time_sent;
+        max_srtt = s.srtt;
+      }
+      if saturated(s) {
+        return UtilizationVerdict::Boundary;
+      }
+    }
+    UtilizationVerdict::Underutilized
   }
 
   // RFC 9002 Appendix A.7: UpdateRtt (verbatim — subtracts ack_delay in all
@@ -242,10 +305,11 @@ impl VerbatimRfc9002 {
       .is_some_and(|start| sent_time <= start)
   }
 
-  // RFC 9002 Appendix B.6: OnCongestionEvent.
-  fn on_congestion_event(&mut self, now: u64, sent_time: u64) {
+  // RFC 9002 Appendix B.6: OnCongestionEvent. Returns `true` when a new
+  // congestion event fired (not already in recovery).
+  fn on_congestion_event(&mut self, now: u64, sent_time: u64) -> bool {
     if self.in_congestion_recovery(sent_time) {
-      return;
+      return false;
     }
     self.congestion_recovery_start_time = Some(now);
     let min_w = 2 * self.max_datagram_size;
@@ -254,9 +318,7 @@ impl VerbatimRfc9002 {
     self.ssthresh_bc = (self.cwnd_bc / 2).max(min_w);
     self.cwnd_bc = self.ssthresh_bc;
     self.acked_bytes_bc = 0;
-    self.ssthresh_capped = (self.cwnd_capped / 2).max(min_w);
-    self.cwnd_capped = self.ssthresh_capped;
-    self.acked_bytes_capped = 0;
+    true
   }
 
   // RFC 9002 Appendix A.7: ProcessECN (verbatim).
@@ -266,51 +328,47 @@ impl VerbatimRfc9002 {
     space: Space,
     ecn: Option<EcnCounts>,
     largest_sent_time: u64,
-  ) {
+  ) -> bool {
     let Some(counts) = ecn else {
-      return;
+      return false;
     };
     let sp = &mut self.spaces[space.index()];
     sp.ecn_ect0_counter = counts.ect0();
     if counts.ecn_ce() > sp.ecn_ce_counter {
       sp.ecn_ce_counter = counts.ecn_ce();
-      self.on_congestion_event(now, largest_sent_time);
+      return self.on_congestion_event(now, largest_sent_time);
     }
+    false
   }
 
-  // ECN CE handling with RFC 9000 §9.4 old-path window and RFC 9002 §7.3.1
-  // CE-preservation when no current-path timestamp is available.
-  fn process_ecn_guarded(
+  // RFC 9000 §9.4 & RFC 9002 §7.3.1: per-packet path-aware ECN CE handling
+  // without copying `Recovery`'s 3-PTO window heuristic. Only CE marks on
+  // current-path packets trigger a congestion response on the current path; an
+  // undated current-path CE rise is deferred until a current-path packet
+  // timestamp is available.
+  fn process_ecn_rfc9000(
     &mut self,
     now: u64,
     space: Space,
     ecn: Option<EcnCounts>,
-    newly_acked_marked: u64,
-    newest_sent_time: Option<u64>,
-  ) {
-    let Some(counts) = ecn else {
-      return;
-    };
-    let (prev_ect0, prev_ce) = {
+    current_path_ce_inc: bool,
+    newest_current_sent: Option<u64>,
+  ) -> bool {
+    if let Some(counts) = ecn {
       let sp = &mut self.spaces[space.index()];
-      let prev = (sp.ecn_ect0_counter, sp.ecn_ce_counter);
       sp.ecn_ect0_counter = counts.ect0();
       sp.ecn_ce_counter = counts.ecn_ce();
-      prev
-    };
-    let d_ect0 = counts.ect0().saturating_sub(prev_ect0);
-    let d_ce = counts.ecn_ce().saturating_sub(prev_ce);
-    if d_ce > 0 {
-      let in_old_path_window = self.old_path_until.is_some_and(|u| now < u);
-      if in_old_path_window && d_ect0 >= newly_acked_marked {
-        return;
-      }
-      if let Some(sent_time) = newest_sent_time {
-        self.on_congestion_event(now, sent_time);
-      } else if !in_old_path_window {
-        self.spaces[space.index()].ecn_ce_counter = prev_ce;
-      }
     }
+    let pending = self.spaces[space.index()].deferred_current_ce || current_path_ce_inc;
+    if !pending {
+      return false;
+    }
+    if let Some(sent_time) = newest_current_sent {
+      self.spaces[space.index()].deferred_current_ce = false;
+      return self.on_congestion_event(now, sent_time);
+    }
+    self.spaces[space.index()].deferred_current_ce = true;
+    false
   }
 
   // RFC 9002 Appendix A.10: InPersistentCongestion.
@@ -347,9 +405,13 @@ impl VerbatimRfc9002 {
     false
   }
 
-  // RFC 9002 Appendix B.7: OnPacketsLost. Returns `true` if persistent
-  // congestion triggered.
-  fn on_packets_lost(&mut self, now: u64, space: Space, lost_packets: &[VerbatimPacket]) -> bool {
+  // RFC 9002 Appendix B.7: OnPacketsLost. Returns `(persistent, cc_event)`.
+  fn on_packets_lost(
+    &mut self,
+    now: u64,
+    space: Space,
+    lost_packets: &[VerbatimPacket],
+  ) -> (bool, bool) {
     let mut largest_cc_sent_time: Option<u64> = None;
     for p in lost_packets {
       if p.in_flight {
@@ -360,20 +422,20 @@ impl VerbatimRfc9002 {
         }
       }
     }
-    if let Some(sent_time) = largest_cc_sent_time {
-      self.on_congestion_event(now, sent_time);
-    }
+    let cc_event = if let Some(sent_time) = largest_cc_sent_time {
+      self.on_congestion_event(now, sent_time)
+    } else {
+      false
+    };
     if self.in_persistent_congestion(space, lost_packets) {
       let min_w = 2 * self.max_datagram_size;
       self.cwnd_verbatim = min_w;
       self.cwnd_bc = min_w;
       self.acked_bytes_bc = 0;
-      self.cwnd_capped = min_w;
-      self.acked_bytes_capped = 0;
       self.congestion_recovery_start_time = None;
-      return true;
+      return (true, cc_event);
     }
-    false
+    (false, cc_event)
   }
 
   // RFC 9002 Appendix B.5: OnPacketsAcked.
@@ -402,38 +464,21 @@ impl VerbatimRfc9002 {
           self.cwnd_bc += self.max_datagram_size;
         }
       }
-      // Utilization-gated byte-counting form (RFC 9438 §4.6, RFC 9002 §7.8).
-      let used = self.most_in_flight.max(self.prev_most_in_flight);
-      let underused = if self.cwnd_capped < self.ssthresh_capped {
-        self.cwnd_capped >= used.saturating_mul(2)
-      } else {
-        used.saturating_add(self.max_datagram_size) <= self.cwnd_capped
-      };
-      if !underused {
-        if self.cwnd_capped < self.ssthresh_capped {
-          self.cwnd_capped += p.sent_bytes;
-        } else {
-          self.acked_bytes_capped += p.sent_bytes;
-          while self.acked_bytes_capped >= self.cwnd_capped {
-            self.acked_bytes_capped -= self.cwnd_capped;
-            self.cwnd_capped += self.max_datagram_size;
-          }
-        }
-      }
     }
   }
 
   // RFC 9002 Appendix A.10: DetectAndRemoveLostPackets.
+  // Returns `(lost_packets, persistent, cc_event)`.
   fn detect_and_remove_lost_packets(
     &mut self,
     now: u64,
     space: Space,
-  ) -> (Vec<VerbatimPacket>, bool) {
+  ) -> (Vec<VerbatimPacket>, bool, bool) {
     let sp = &mut self.spaces[space.index()];
     sp.loss_time = None;
     sp.in_flight_loss_time = None;
     let Some(largest_acked) = sp.largest_acked_packet else {
-      return (Vec::new(), false);
+      return (Vec::new(), false, false);
     };
     let loss_delay = ((u128::from(self.latest_rtt.max(self.smoothed_rtt)) * 9) / 8)
       .max(u128::from(K_GRANULARITY_NS)) as u64;
@@ -460,15 +505,15 @@ impl VerbatimRfc9002 {
         }
       }
     }
-    let persistent = if !lost_packets.is_empty() {
+    let (persistent, cc_event) = if !lost_packets.is_empty() {
       self.on_packets_lost(now, space, &lost_packets)
     } else {
-      false
+      (false, false)
     };
-    (lost_packets, persistent)
+    (lost_packets, persistent, cc_event)
   }
 
-  // RFC 9002 Appendix A.7: OnAckReceived.
+  // RFC 9002 Appendix A.7: OnAckReceived (Layer A convenience wrapper).
   fn on_ack_received(
     &mut self,
     now: u64,
@@ -478,6 +523,24 @@ impl VerbatimRfc9002 {
     ecn: Option<EcnCounts>,
     confirmed: bool,
   ) -> (Vec<VerbatimPacket>, bool) {
+    let (lost, pc, _, _) =
+      self.on_ack_received_ex(now, space, ranges, ack_delay, ecn, confirmed, false);
+    (lost, pc)
+  }
+
+  // RFC 9002 Appendix A.7: OnAckReceived returning
+  // `(lost_packets, persistent_congestion, cc_event, newly_acked)`.
+  #[allow(clippy::too_many_arguments)]
+  fn on_ack_received_ex(
+    &mut self,
+    now: u64,
+    space: Space,
+    ranges: &[(u64, u64)],
+    ack_delay: u64,
+    ecn: Option<EcnCounts>,
+    confirmed: bool,
+    current_path_ce_inc: bool,
+  ) -> (Vec<VerbatimPacket>, bool, bool, Vec<VerbatimPacket>) {
     self.last_event_time = self.last_event_time.max(now);
     self.handshake_confirmed = confirmed;
     let ack_largest = ranges[0].1;
@@ -496,11 +559,13 @@ impl VerbatimRfc9002 {
       .collect();
 
     if keys.is_empty() {
+      let mut cc_event = false;
       if self.guarded_mode && raised {
-        self.process_ecn_guarded(now, space, ecn, 0, None);
+        cc_event |= self.process_ecn_rfc9000(now, space, ecn, current_path_ce_inc, None);
       }
       if raised {
-        let res = self.detect_and_remove_lost_packets(now, space);
+        let (lost, pc, loss_cc) = self.detect_and_remove_lost_packets(now, space);
+        cc_event |= loss_cc;
         if self.guarded_mode {
           if space == Space::Handshake {
             self.handshake_acked = true;
@@ -509,9 +574,9 @@ impl VerbatimRfc9002 {
             self.pto_count = 0;
           }
         }
-        return res;
+        return (lost, pc, cc_event, Vec::new());
       }
-      return (Vec::new(), false);
+      return (Vec::new(), false, cc_event, Vec::new());
     }
 
     let mut newly_acked = Vec::with_capacity(keys.len());
@@ -536,21 +601,21 @@ impl VerbatimRfc9002 {
       .filter(|p| p.current_path)
       .map(|p| p.time_sent)
       .max();
-    let newly_acked_marked = newly_acked
-      .iter()
-      .filter(|p| p.ecn && p.current_path)
-      .count() as u64;
-    if self.guarded_mode {
+    let ecn_cc = if self.guarded_mode {
       if raised {
-        self.process_ecn_guarded(now, space, ecn, newly_acked_marked, newest_current_sent);
+        self.process_ecn_rfc9000(now, space, ecn, current_path_ce_inc, newest_current_sent)
+      } else {
+        false
       }
     } else if let Some(largest_pkt) = largest_newly_acked {
-      self.process_ecn(now, space, ecn, largest_pkt.time_sent);
+      self.process_ecn(now, space, ecn, largest_pkt.time_sent)
     } else if let Some(newest) = newly_acked.last() {
-      self.process_ecn(now, space, ecn, newest.time_sent);
-    }
+      self.process_ecn(now, space, ecn, newest.time_sent)
+    } else {
+      false
+    };
 
-    let (lost_packets, persistent) = self.detect_and_remove_lost_packets(now, space);
+    let (lost_packets, persistent, loss_cc) = self.detect_and_remove_lost_packets(now, space);
     self.on_packets_acked(&newly_acked);
 
     if space == Space::Handshake {
@@ -559,7 +624,7 @@ impl VerbatimRfc9002 {
     if self.peer_completed_address_validation() {
       self.pto_count = 0;
     }
-    (lost_packets, persistent)
+    (lost_packets, persistent, ecn_cc || loss_cc, newly_acked)
   }
 
   // RFC 9002 Appendix A.8: PeerCompletedAddressValidation.
@@ -666,14 +731,14 @@ impl VerbatimRfc9002 {
     &mut self,
     now: u64,
     view: &View,
-  ) -> (Vec<VerbatimPacket>, bool) {
+  ) -> (Vec<VerbatimPacket>, bool, bool) {
     self.last_event_time = self.last_event_time.max(now);
     self.handshake_confirmed = view.confirmed;
     if let Some((due, space)) = self.in_flight_loss_time_and_space() {
       if now >= due {
         return self.detect_and_remove_lost_packets(now, space);
       }
-      return (Vec::new(), false);
+      return (Vec::new(), false, false);
     }
     // Expire any stale ACK-only loss_time before firing PTO so D2d never
     // suppresses a PTO that Recovery fires.
@@ -703,7 +768,7 @@ impl VerbatimRfc9002 {
     {
       self.pto_count = self.pto_count.saturating_add(1);
     }
-    (Vec::new(), false)
+    (Vec::new(), false, false)
   }
 
   // RFC 9002 Appendix A.11: OnPacketNumberSpaceDiscarded.
@@ -718,6 +783,7 @@ impl VerbatimRfc9002 {
     sp.time_of_last_ack_eliciting_packet = None;
     sp.loss_time = None;
     sp.in_flight_loss_time = None;
+    sp.deferred_current_ce = false;
     if space != Space::Data {
       sp.largest_acked_packet = None;
       self.pto_count = 0;
@@ -725,14 +791,8 @@ impl VerbatimRfc9002 {
   }
 
   // RFC 9000 §9.4: path migration resets RTT, congestion controller, PTO, and
-  // bytes_in_flight for the new path, and records the 3-PTO old-path ECN window.
+  // bytes_in_flight for the new path.
   fn on_new_path(&mut self) {
-    let old_pto = self.smoothed_rtt + (4 * self.rttvar).max(K_GRANULARITY_NS) + self.max_ack_delay;
-    let until = self
-      .last_event_time
-      .saturating_add(old_pto.saturating_mul(3));
-    self.old_path_until = Some(self.old_path_until.map_or(until, |prev| prev.max(until)));
-
     let d = self.max_datagram_size;
     let init_w = (10 * d).min((2 * d).max(14_720));
     self.bytes_in_flight = 0;
@@ -747,17 +807,13 @@ impl VerbatimRfc9002 {
     self.cwnd_bc = init_w;
     self.ssthresh_bc = u64::MAX;
     self.acked_bytes_bc = 0;
-    self.cwnd_capped = init_w;
-    self.ssthresh_capped = u64::MAX;
-    self.acked_bytes_capped = 0;
-    self.round_start = None;
-    self.most_in_flight = 0;
-    self.prev_most_in_flight = 0;
+    self.flight_log.clear();
     self.congestion_recovery_start_time = None;
     self.app_limited = false;
     if self.guarded_mode {
       let last_now = self.last_event_time;
       for sp in &mut self.spaces {
+        sp.deferred_current_ce = false;
         sp.sent_packets
           .retain(|_, p| p.in_flight || !p.current_path);
         for p in sp.sent_packets.values_mut() {
@@ -773,6 +829,7 @@ impl VerbatimRfc9002 {
       }
     } else {
       for sp in &mut self.spaces {
+        sp.deferred_current_ce = false;
         sp.sent_packets.clear();
         sp.time_of_last_ack_eliciting_packet = None;
         sp.loss_time = None;
@@ -1098,8 +1155,12 @@ fn witness_d2c_acked_ack_only_packet_in_persistent_congestion_gap() {
   // Both verbatim RFC 9002 and Recovery see pn 2 was acked between pn 1 and
   // pn 3, so neither triggers persistent congestion (both halve cwnd).
   assert!(!m_pc);
+  assert!(rec.recovery_start().is_some());
+  assert_eq!(
+    model.rfc78_utilization(6_000, 6_000),
+    UtilizationVerdict::Underutilized
+  );
   assert_eq!(rec.window(), 6_000);
-  assert_eq!(model.cwnd_capped, 6_000);
   assert_eq!(model.cwnd_bc, 6_600);
 }
 
@@ -1209,7 +1270,11 @@ fn witness_d3a_persistent_congestion_on_loss_timer() {
       false,
     );
   }
-  assert_eq!(rec.window(), model.cwnd_capped);
+  assert_eq!(
+    model.rfc78_utilization(12_000, u64::MAX),
+    UtilizationVerdict::Underutilized
+  );
+  assert_eq!(rec.window(), 12_000);
 
   // Send pn 6 at t = 100 ms, pn 7 at t = 230 ms (span = 130 ms > 3 * PTO), and
   // pn 8 at t = 231 ms.
@@ -1257,7 +1322,7 @@ fn witness_d3a_persistent_congestion_on_loss_timer() {
       r_lost.push(u64::from(pn));
     }
   });
-  let (m_lost_raw, m_pc) = model.on_in_flight_loss_detection_timeout(1_600 * MS, &view);
+  let (m_lost_raw, m_pc, _) = model.on_in_flight_loss_detection_timeout(1_600 * MS, &view);
   let m_lost = lost_in_flight_pns(&m_lost_raw);
   r_lost.sort_unstable();
   assert_eq!(r_lost, vec![6, 7]);
@@ -1267,7 +1332,7 @@ fn witness_d3a_persistent_congestion_on_loss_timer() {
     "verbatim Appendix A.9/A.10 triggers persistent congestion"
   );
   // Verbatim collapses to 2 * d (2400); Recovery only halves cwnd (12000 / 2 = 6000).
-  assert_eq!(model.cwnd_capped, 2_400);
+  assert_eq!(model.cwnd_bc, 2_400);
   assert_eq!(rec.window(), 6_000);
 }
 
@@ -1404,7 +1469,6 @@ fn witness_d4_byte_counting_vs_appendix_b5_integer_division() {
   // byte counting holds 40 bytes until a full cwnd accumulates (6000).
   assert_eq!(model.cwnd_verbatim, 6_008);
   assert_eq!(model.cwnd_bc, 6_000);
-  assert_eq!(model.cwnd_capped, 6_000);
   assert_eq!(rec.window(), 6_000);
 }
 
@@ -1644,7 +1708,7 @@ fn witness_d8_ecn_ce_when_largest_acked_unchanged() {
     )
     .unwrap();
   model.on_ack_received(20 * MS, Space::Data, &[(2, 2)], 0, ecn1, true);
-  assert_eq!(rec.window(), model.cwnd_capped);
+  assert_eq!(rec.window(), 12_000);
 
   // ACK #2 acknowledges pn 0 at t = 20.5 ms (pn 1 age = 19.5 ms < 20.25 ms, so
   // pn 1 is NOT lost!) with largest_acked STILL 2 (not raised!) and CE=1.
@@ -1665,7 +1729,7 @@ fn witness_d8_ecn_ce_when_largest_acked_unchanged() {
   // Verbatim Appendix A.7 triggers a congestion event (halving cwnd);
   // Recovery ignores ECN counts when largest_acked did not increase.
   assert!(model.cwnd_bc < rec.window());
-  assert_eq!(model.cwnd_capped, 6_000);
+  assert_eq!(model.cwnd_bc, 6_600);
   assert_eq!(rec.window(), 12_000);
 }
 
@@ -1861,8 +1925,9 @@ fn witness_ce_rise_on_ack_only_packets_agrees() {
       |_, _| {},
     )
     .unwrap();
-  model.on_ack_received(40 * MS, Space::Data, &[(0, 9)], 0, ecn0, true);
-  assert_eq!(rec.window(), model.cwnd_capped);
+  model.on_ack_received_ex(40 * MS, Space::Data, &[(0, 9)], 0, ecn0, true, false);
+  assert_eq!(rec.window(), 24_000);
+  assert_eq!(model.cwnd_bc, 24_000);
 
   for k in 0..10u64 {
     let t = 40 * MS + k * 100_000;
@@ -1885,9 +1950,9 @@ fn witness_ce_rise_on_ack_only_packets_agrees() {
       |_, _| {},
     )
     .unwrap();
-  model.on_ack_received(42 * MS, Space::Data, &[(0, 11)], 0, ecn1, true);
+  model.on_ack_received_ex(42 * MS, Space::Data, &[(0, 11)], 0, ecn1, true, true);
   assert_eq!(rec.window(), 12_000);
-  assert_eq!(model.cwnd_capped, 12_000);
+  assert_eq!(model.cwnd_bc, 12_000);
 
   let ecn2 = EcnCounts::new(21, 0, 2).ok();
   let ack2 = encode_ack_buf(&[(0, 22)], ecn2);
@@ -1901,9 +1966,9 @@ fn witness_ce_rise_on_ack_only_packets_agrees() {
       |_, _| {},
     )
     .unwrap();
-  model.on_ack_received(80 * MS, Space::Data, &[(0, 22)], 0, ecn2, true);
+  model.on_ack_received_ex(80 * MS, Space::Data, &[(0, 22)], 0, ecn2, true, false);
   assert_eq!(rec.window(), 12_000);
-  assert_eq!(model.cwnd_capped, 12_000);
+  assert_eq!(model.cwnd_bc, 12_000);
 }
 
 /// D11: Unused congestion window growth gate (RFC 9438 §4.6, RFC 9002 §7.8).
@@ -1940,14 +2005,17 @@ fn witness_d11_unused_window_growth_cap() {
   model.on_ack_received(20 * MS, Space::Data, &[(0, 0)], 0, None, true);
 
   assert_eq!(model.cwnd_bc, 13_200);
-  assert_eq!(model.cwnd_capped, 12_000);
+  assert_eq!(
+    model.rfc78_utilization(12_000, u64::MAX),
+    UtilizationVerdict::Underutilized
+  );
   assert_eq!(rec.window(), 12_000);
 }
 
 /// D12: Old-path ECN CE suppression for three old-path PTOs after migration
 /// (RFC 9000 §9.4). Verbatim Appendix A.7 cuts the new path's window when old
 /// packets raise CE alongside a newly acknowledged new-path packet; `Recovery`
-/// suppresses CE while `now < old_path_until && d_ect0 >= newly_acked_marked`.
+/// suppresses CE during the three-PTO window when `d_ect0 >= newly_acked_marked`.
 #[test]
 fn witness_d12_old_path_ce_suppressed_after_migration() {
   let limits = Limits::new().with_congestion(CongestionAlgorithm::NewReno);
@@ -2006,10 +2074,12 @@ fn witness_d12_old_path_ce_suppressed_after_migration() {
   let mut model_verbatim = model.clone();
   model_verbatim.on_ack_received(130 * MS, Space::Data, &[(3, 3)], 0, ecn1, true);
   model.guarded_mode = true;
-  model.on_ack_received(130 * MS, Space::Data, &[(3, 3)], 0, ecn1, true);
+  model.on_ack_received_ex(130 * MS, Space::Data, &[(3, 3)], 0, ecn1, true, false);
 
-  assert_eq!(model_verbatim.cwnd_capped, 6_000);
-  assert_eq!(model.cwnd_capped, 12_000);
+  assert_eq!(model_verbatim.cwnd_bc, 6_000);
+  assert!(model_verbatim.congestion_recovery_start_time.is_some());
+  assert_eq!(model.congestion_recovery_start_time, None);
+  assert_eq!(rec.recovery_start(), None);
   assert_eq!(rec.window(), 12_000);
 }
 
@@ -2049,6 +2119,18 @@ enum Op {
   },
 }
 
+fn step_newreno_ack(w: &mut u64, a: &mut u64, ss: u64, d: u64, bytes: u64) {
+  if *w < ss {
+    *w = w.saturating_add(bytes);
+  } else {
+    *a = a.saturating_add(bytes);
+    while *a >= *w && *w > 0 {
+      *a -= *w;
+      *w = w.saturating_add(d);
+    }
+  }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct DivergenceFlags {
   /// D1: Initial ACK with non-zero ack_delay (Recovery uses 0 in Initial).
@@ -2064,9 +2146,15 @@ struct DivergenceFlags {
   /// Late non-raising ACK newly naming only an overwritten ACK-only packet
   /// returns early in Recovery without resetting PTO or running loss check.
   quiet_late_non_raising_ack: bool,
-  /// Overwritten ACK-only ECN bit: an overwritten ACK-only marked packet is
-  /// newly acknowledged during the 3-PTO old-path window alongside a CE rise.
-  quiet_overwritten_ecn_count: bool,
+  /// RFC 9000 §9.4 3-PTO heuristic edge: old-path CE arrived after the 3-PTO
+  /// suppression window expired (Recovery cuts cwnd; per-packet tracking knows
+  /// the mark came from the old path).
+  old_path_ce_after_window: bool,
+  /// RFC 9000 §9.4 3-PTO heuristic edge: current-path CE arrived inside the
+  /// 3-PTO window while `d_ect0 >= newly_acked_marked` (for example from an
+  /// old-path ECT(0) return, a banked non-raising ACK, or an overwritten
+  /// marked ACK-only packet).
+  old_path_ect0_masks_new_ce: bool,
   /// D3a/D3b: persistent congestion on loss timer or min_rtt reset on PC.
   persistent_congestion: bool,
   /// D5: full 32-packet ring eviction / Room::Full / app_limited stickiness.
@@ -2085,7 +2173,8 @@ impl DivergenceFlags {
       || self.quiet_rtt_approx
       || self.quiet_ce_boundary
       || self.quiet_late_non_raising_ack
-      || self.quiet_overwritten_ecn_count
+      || self.old_path_ce_after_window
+      || self.old_path_ect0_masks_new_ce
       || self.persistent_congestion
       || self.full_ring_or_app_limited
       || self.unconfirmed_pto
@@ -2100,6 +2189,9 @@ struct ReplayStats {
   compared_after_second_ack_only: usize,
   compared_after_new_path: usize,
   compared_after_ce: usize,
+  checked_rfc78_utilized: usize,
+  checked_rfc78_underutilized: usize,
+  checked_persistent_congestion_acks: usize,
   hit_second_ack_only: bool,
   hit_new_path: bool,
   hit_ce: bool,
@@ -2125,6 +2217,7 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
   let mut confirmed = false;
   let mut keys = [true, true, true];
   let mut sent_pns: [Vec<u64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+  let mut old_path_pns: [BTreeSet<u64>; 3] = [BTreeSet::new(), BTreeSet::new(), BTreeSet::new()];
   let mut quiet_pns: [BTreeSet<u64>; 3] = [BTreeSet::new(), BTreeSet::new(), BTreeSet::new()];
   let mut last_quiet: [Option<u64>; 3] = [None; 3];
   let mut probe_pns: [BTreeSet<u64>; 3] = [BTreeSet::new(), BTreeSet::new(), BTreeSet::new()];
@@ -2132,6 +2225,11 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
   let mut peer_received: [BTreeSet<u64>; 3] = [BTreeSet::new(), BTreeSet::new(), BTreeSet::new()];
   let mut peer_ect0 = [0u64; 3];
   let mut peer_ce = [0u64; 3];
+  let mut unprocessed_current_ce = [0u64; 3];
+  let mut unprocessed_old_ce = [0u64; 3];
+  let mut migrated_3pto_until: Option<u64> = None;
+  let mut ca_acked_lo = 0u64;
+  let mut ca_acked_hi = 0u64;
   let mut ack_only_total = [0usize; 3];
   let mut seen_second_ack_only = false;
   let mut seen_new_path = false;
@@ -2161,8 +2259,9 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
           flags.full_ring_or_app_limited = true;
           continue;
         }
+        let prev_rec_w = rec.window();
         let r_pn = rec.sent(Time::from_nanos(now_ns), *space, *info);
-        let m_pn = model.on_packet_sent(now_ns, *space, *info);
+        let m_pn = model.on_packet_sent_with_cwnd(now_ns, *space, *info, prev_rec_w);
         if r_pn != m_pn {
           return ReplayOutcome {
             mismatch: Some(format!("step {step_idx} Send pn rec={r_pn} model={m_pn}")),
@@ -2225,14 +2324,23 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
         }
 
         // Track physically valid per-packet ECN counts as the peer receives
-        // each marked packet for the first time.
+        // each marked packet for the first time, keeping old-path and
+        // current-path CE marks separate for RFC 9000 §9.4.
         let prev_peer_ce = peer_ce[si];
+        let prev_model_ect0 = model.spaces[si].ecn_ect0_counter;
+        let prev_model_ce = model.spaces[si].ecn_ce_counter;
         let mut marked_ce_this_ack = false;
         for &pn in &chosen {
           if peer_received[si].insert(pn) && marked_pns[si].contains(&pn) {
+            let is_old = old_path_pns[si].contains(&pn);
             if *ecn_ce_inc && !marked_ce_this_ack {
               peer_ce[si] += 1;
               marked_ce_this_ack = true;
+              if is_old {
+                unprocessed_old_ce[si] += 1;
+              } else {
+                unprocessed_current_ce[si] += 1;
+              }
             } else {
               peer_ect0[si] += 1;
             }
@@ -2251,8 +2359,8 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
           None
         };
 
-        // Inspect narrow, catalogued ACK-only / old-path edge cases BEFORE
-        // mutating `model` so every excluded step has an exact, named reason.
+        // Inspect narrow, catalogued ACK-only / 3-PTO heuristic edge cases
+        // BEFORE mutating `model` so every excluded step has a named reason.
         let in_ranges = |pn: u64| ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&pn));
         let newly_acked_model: Vec<VerbatimPacket> = model.spaces[si]
           .sent_packets
@@ -2268,11 +2376,40 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
           .iter()
           .any(|p| p.in_flight && p.current_path);
         let quiet_slot_hit = last_quiet[si].is_some_and(in_ranges);
+        let quiet_marked_hit =
+          last_quiet[si].is_some_and(|q| in_ranges(q) && marked_pns[si].contains(&q));
         let largest_is_overwritten_quiet =
           quiet_pns[si].contains(&ack_largest) && last_quiet[si] != Some(ack_largest);
-        let ce_will_rise = raised
-          && ecn.is_some_and(|c| c.ecn_ce() > model.spaces[si].ecn_ce_counter)
-          && rec.ecn_capable();
+        let ce_will_rise =
+          raised && ecn.is_some_and(|c| c.ecn_ce() > prev_model_ce) && rec.ecn_capable();
+
+        let cur_ce = if raised {
+          let cur = unprocessed_current_ce[si] > 0;
+          let old = unprocessed_old_ce[si] > 0;
+          let pending_cur = cur || model.spaces[si].deferred_current_ce;
+          let d_ect0 = ecn.map_or(0, |c| c.ect0().saturating_sub(prev_model_ect0));
+          let in_old_window = migrated_3pto_until.is_some_and(|u| now_ns < u);
+          let mut rec_newly_acked_marked = newly_acked_model
+            .iter()
+            .filter(|p| p.in_flight && p.current_path && p.ecn)
+            .count() as u64;
+          if quiet_marked_hit {
+            rec_newly_acked_marked += 1;
+          }
+          if rec.ecn_capable() {
+            if old && !pending_cur && (!in_old_window || d_ect0 < rec_newly_acked_marked) {
+              flags.old_path_ce_after_window = true;
+            }
+            if pending_cur && in_old_window && d_ect0 >= rec_newly_acked_marked {
+              flags.old_path_ect0_masks_new_ce = true;
+            }
+          }
+          unprocessed_current_ce[si] = 0;
+          unprocessed_old_ce[si] = 0;
+          cur
+        } else {
+          false
+        };
 
         if largest_is_overwritten_quiet && any_eliciting_newly_acked {
           flags.quiet_rtt_approx = true;
@@ -2288,18 +2425,6 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
             || model.congestion_recovery_start_time.is_some())
         {
           flags.quiet_ce_boundary = true;
-        }
-        let quiet_marked_hit =
-          last_quiet[si].is_some_and(|q| in_ranges(q) && marked_pns[si].contains(&q));
-        let model_has_last_quiet =
-          last_quiet[si].is_some_and(|q| newly_acked_model.iter().any(|p| p.packet_number == q));
-        if ce_will_rise
-          && model.old_path_until.is_some_and(|u| now_ns < u)
-          && (newly_acked_model.iter().any(|p| {
-            !p.in_flight && p.current_path && p.ecn && last_quiet[si] != Some(p.packet_number)
-          }) || (quiet_marked_hit && !model_has_last_quiet))
-        {
-          flags.quiet_overwritten_ecn_count = true;
         }
         if !raised
           && !any_rec_tracked_newly_acked
@@ -2317,8 +2442,9 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
           last_quiet[si] = None;
         }
 
+        let w_before = rec.window();
+        let ss_before = rec.ssthresh();
         let ack_buf = encode_ack_buf(&ranges, ecn);
-        let prev_min_rtt = rec.min_rtt();
         let mut r_lost = Vec::new();
         rec
           .handle_ack(
@@ -2334,31 +2460,176 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
             },
           )
           .unwrap();
-        let (m_lost_raw, m_pc) =
-          model.on_ack_received(now_ns, *space, &ranges, *delay_ns, ecn, confirmed);
+        let (m_lost_raw, m_pc, m_cc_event, m_newly_acked) =
+          model.on_ack_received_ex(now_ns, *space, &ranges, *delay_ns, ecn, confirmed, cur_ce);
         let m_lost = lost_in_flight_pns(&m_lost_raw);
+        let m_had_cc_loss = m_lost_raw
+          .iter()
+          .any(|p| p.in_flight && p.current_path && !p.path_probe);
         r_lost.sort_unstable();
 
-        if m_pc {
-          flags.persistent_congestion = true;
-        }
-        if let (Some(prev), Some(curr)) = (prev_min_rtt, rec.min_rtt())
-          && curr > prev
-        {
-          flags.persistent_congestion = true;
-        }
         if !rec.ecn_capable() {
           flags.ecn_disabled_by_pto = true;
         }
 
-        if !flags.any() && r_lost != m_lost {
-          return ReplayOutcome {
-            mismatch: Some(format!(
-              "step {step_idx} Ack({space:?}, ranges={ranges:?}, ecn={ecn:?}) lost mismatch: rec={r_lost:?} model={m_lost:?}"
-            )),
-            flags,
-            stats,
+        // Compare lost set, in_flight, persistent-congestion verdict, recovery
+        // start, ssthresh, and RFC 9002 §7.8 window bounds BEFORE setting
+        // `flags.persistent_congestion` for D3b `min_rtt` divergence on later steps.
+        if !flags.any() {
+          if r_lost != m_lost {
+            return ReplayOutcome {
+              mismatch: Some(format!(
+                "step {step_idx} Ack({space:?}, ranges={ranges:?}, ecn={ecn:?}) lost mismatch: rec={r_lost:?} model={m_lost:?}"
+              )),
+              flags,
+              stats,
+            };
+          }
+          if rec.in_flight() != model.bytes_in_flight {
+            return ReplayOutcome {
+              mismatch: Some(format!(
+                "step {step_idx} Ack({space:?}, ranges={ranges:?}) in_flight mismatch: rec={} model={}",
+                rec.in_flight(),
+                model.bytes_in_flight
+              )),
+              flags,
+              stats,
+            };
+          }
+          if m_had_cc_loss {
+            let r_pc = rec.recovery_start().is_none();
+            if r_pc != m_pc {
+              return ReplayOutcome {
+                mismatch: Some(format!(
+                  "step {step_idx} Ack({space:?}, ranges={ranges:?}) persistent congestion verdict mismatch: rec_pc={r_pc} model_pc={m_pc}"
+                )),
+                flags,
+                stats,
+              };
+            }
+            if m_pc {
+              stats.checked_persistent_congestion_acks += 1;
+            }
+          }
+          let r_rec_start = rec.recovery_start().map(Time::as_nanos);
+          if r_rec_start != model.congestion_recovery_start_time {
+            return ReplayOutcome {
+              mismatch: Some(format!(
+                "step {step_idx} Ack({space:?}, ranges={ranges:?}) recovery_start mismatch: rec={r_rec_start:?} model={:?}",
+                model.congestion_recovery_start_time
+              )),
+              flags,
+              stats,
+            };
+          }
+
+          let d = model.max_datagram_size;
+          let min_w = 2 * d;
+          let expected_ss = if m_cc_event {
+            (w_before / 2).max(min_w)
+          } else {
+            ss_before
           };
+          if rec.ssthresh() != expected_ss {
+            return ReplayOutcome {
+              mismatch: Some(format!(
+                "step {step_idx} Ack({space:?}, ranges={ranges:?}) ssthresh mismatch: rec={} expected={expected_ss} (w_before={w_before} ss_before={ss_before} cc={m_cc_event} pc={m_pc})",
+                rec.ssthresh()
+              )),
+              flags,
+              stats,
+            };
+          }
+
+          if m_cc_event || m_pc {
+            ca_acked_lo = 0;
+            ca_acked_hi = 0;
+          }
+          let mut w_lo = if m_pc {
+            min_w
+          } else if m_cc_event {
+            expected_ss
+          } else {
+            w_before
+          };
+          let mut w_hi = w_lo;
+          let mut a_lo = ca_acked_lo;
+          let mut a_hi = ca_acked_hi;
+          let rec_start_after = model.congestion_recovery_start_time;
+          let mut saw_boundary_ca = false;
+
+          for p in &m_newly_acked {
+            if !p.in_flight || !p.current_path {
+              continue;
+            }
+            if rec_start_after.is_some_and(|s| p.time_sent <= s) {
+              continue;
+            }
+            if w_lo < w_hi {
+              a_lo = 0;
+              a_hi = w_hi.saturating_sub(1);
+            }
+            let v_lo = model.rfc78_utilization(w_lo, expected_ss);
+            let v_hi = if w_hi == w_lo {
+              v_lo
+            } else {
+              model.rfc78_utilization(w_hi, expected_ss)
+            };
+            if w_lo == w_hi {
+              match v_lo {
+                UtilizationVerdict::Utilized => stats.checked_rfc78_utilized += 1,
+                UtilizationVerdict::Underutilized => stats.checked_rfc78_underutilized += 1,
+                UtilizationVerdict::Boundary => {}
+              }
+            }
+            let must_grow =
+              v_lo == UtilizationVerdict::Utilized && v_hi == UtilizationVerdict::Utilized;
+            let may_grow = !(v_lo == UtilizationVerdict::Underutilized
+              && v_hi == UtilizationVerdict::Underutilized);
+            if must_grow {
+              step_newreno_ack(&mut w_lo, &mut a_lo, expected_ss, d, p.sent_bytes);
+            } else if may_grow && w_lo >= expected_ss {
+              saw_boundary_ca = true;
+            }
+            if may_grow {
+              let straddles_ss = w_lo < expected_ss && w_hi >= expected_ss;
+              step_newreno_ack(&mut w_hi, &mut a_hi, expected_ss, d, p.sent_bytes);
+              if straddles_ss {
+                let from_ss = expected_ss.saturating_sub(1).saturating_add(p.sent_bytes);
+                if from_ss > w_hi {
+                  w_hi = from_ss;
+                  a_hi = 0;
+                }
+              }
+            }
+          }
+
+          let r_w = rec.window();
+          if !(w_lo..=w_hi).contains(&r_w) {
+            return ReplayOutcome {
+              mismatch: Some(format!(
+                "step {step_idx} Ack({space:?}, ranges={ranges:?}) window mismatch: rec={r_w} expected=[{w_lo}, {w_hi}] (w_before={w_before} ss={expected_ss} cc={m_cc_event} pc={m_pc})"
+              )),
+              flags,
+              stats,
+            };
+          }
+          if r_w < expected_ss {
+            ca_acked_lo = 0;
+            ca_acked_hi = 0;
+          } else if w_lo == w_hi && !saw_boundary_ca {
+            ca_acked_lo = a_lo;
+            ca_acked_hi = a_hi;
+          } else {
+            ca_acked_lo = 0;
+            ca_acked_hi = r_w.saturating_sub(1);
+          }
+        }
+
+        // Only after verifying this ACK's persistent-congestion verdict and
+        // state, flag D3b if `min_rtt` diverged for subsequent steps.
+        if m_pc && rec.min_rtt().map(|d| d.as_nanos() as u64) != Some(model.min_rtt) {
+          flags.persistent_congestion = true;
         }
       }
       Op::FireDeadline { extra_ns } => {
@@ -2390,29 +2661,81 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
           heard: Time::from_nanos(now_ns),
           may_send: true,
         };
+        let w_before = rec.window();
+        let ss_before = rec.ssthresh();
         let mut r_lost = Vec::new();
         let _ = rec.handle_deadline(Time::from_nanos(now_ns), &view_now, |pn, f| {
           if f == Fate::Lost {
             r_lost.push(u64::from(pn));
           }
         });
-        let (m_lost_raw, m_pc) = model.on_in_flight_loss_detection_timeout(now_ns, &view_now);
-        if m_pc {
-          flags.persistent_congestion = true;
-        }
+        let (m_lost_raw, m_pc, m_cc_event) =
+          model.on_in_flight_loss_detection_timeout(now_ns, &view_now);
         if !rec.ecn_capable() {
           flags.ecn_disabled_by_pto = true;
         }
         let m_lost = lost_in_flight_pns(&m_lost_raw);
         r_lost.sort_unstable();
-        if !flags.any() && r_lost != m_lost {
-          return ReplayOutcome {
-            mismatch: Some(format!(
-              "step {step_idx} FireDeadline lost mismatch: rec={r_lost:?} model={m_lost:?}"
-            )),
-            flags,
-            stats,
+        if !flags.any() {
+          if r_lost != m_lost {
+            return ReplayOutcome {
+              mismatch: Some(format!(
+                "step {step_idx} FireDeadline lost mismatch: rec={r_lost:?} model={m_lost:?}"
+              )),
+              flags,
+              stats,
+            };
+          }
+          if rec.in_flight() != model.bytes_in_flight {
+            return ReplayOutcome {
+              mismatch: Some(format!(
+                "step {step_idx} FireDeadline in_flight mismatch: rec={} model={}",
+                rec.in_flight(),
+                model.bytes_in_flight
+              )),
+              flags,
+              stats,
+            };
+          }
+        }
+        if m_pc {
+          // D3a: loss-timer persistent congestion diverges between Appendix A.9
+          // and Recovery.
+          flags.persistent_congestion = true;
+        } else if !flags.any() {
+          let min_w = 2 * model.max_datagram_size;
+          let expected_ss = if m_cc_event {
+            (w_before / 2).max(min_w)
+          } else {
+            ss_before
           };
+          let expected_w = if m_cc_event { expected_ss } else { w_before };
+          if rec.recovery_start().map(Time::as_nanos) != model.congestion_recovery_start_time {
+            return ReplayOutcome {
+              mismatch: Some(format!(
+                "step {step_idx} FireDeadline recovery_start mismatch: rec={:?} model={:?}",
+                rec.recovery_start().map(Time::as_nanos),
+                model.congestion_recovery_start_time
+              )),
+              flags,
+              stats,
+            };
+          }
+          if rec.ssthresh() != expected_ss || rec.window() != expected_w {
+            return ReplayOutcome {
+              mismatch: Some(format!(
+                "step {step_idx} FireDeadline cc mismatch: rec=(w={}, ss={}) expected=(w={expected_w}, ss={expected_ss})",
+                rec.window(),
+                rec.ssthresh()
+              )),
+              flags,
+              stats,
+            };
+          }
+          if m_cc_event {
+            ca_acked_lo = 0;
+            ca_acked_hi = 0;
+          }
         }
       }
       Op::ConfirmAndDiscardHandshake { dt_ns } => {
@@ -2427,6 +2750,7 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
             rec.discard(sp, |_, _| {});
             model.on_space_discarded(sp);
             sent_pns[sp.index()].clear();
+            old_path_pns[sp.index()].clear();
             quiet_pns[sp.index()].clear();
             last_quiet[sp.index()] = None;
             probe_pns[sp.index()].clear();
@@ -2434,6 +2758,8 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
             peer_received[sp.index()].clear();
             peer_ect0[sp.index()] = 0;
             peer_ce[sp.index()] = 0;
+            unprocessed_current_ce[sp.index()] = 0;
+            unprocessed_old_ce[sp.index()] = 0;
           }
         }
       }
@@ -2441,12 +2767,23 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
         now_ns = now_ns.saturating_add(*dt_ns);
         seen_new_path = true;
         stats.hit_new_path = true;
+        let old_pto =
+          model.smoothed_rtt + (4 * model.rttvar).max(K_GRANULARITY_NS) + model.max_ack_delay;
+        let until = model
+          .last_event_time
+          .saturating_add(old_pto.saturating_mul(3));
+        migrated_3pto_until = Some(migrated_3pto_until.map_or(until, |prev| prev.max(until)));
         for sp in Space::ALL {
           let si = sp.index();
+          old_path_pns[si].extend(sent_pns[si].iter().copied());
+          unprocessed_old_ce[si] += unprocessed_current_ce[si];
+          unprocessed_current_ce[si] = 0;
           quiet_pns[si].clear();
           last_quiet[si] = None;
           probe_pns[si].clear();
         }
+        ca_acked_lo = 0;
+        ca_acked_hi = 0;
         rec.new_path();
         model.on_new_path();
         // Migration resets RTT, congestion state, PTO, and ECN capability on
@@ -2459,7 +2796,8 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
           flags.quiet_rtt_approx = false;
           flags.quiet_ce_boundary = false;
           flags.quiet_late_non_raising_ack = false;
-          flags.quiet_overwritten_ecn_count = false;
+          flags.old_path_ce_after_window = false;
+          flags.old_path_ect0_masks_new_ce = false;
           flags.persistent_congestion = false;
           flags.path_probe_rtt = false;
           flags.ecn_disabled_by_pto = false;
@@ -2505,18 +2843,6 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
             "step {step_idx} in_flight mismatch: rec={} model={}",
             rec.in_flight(),
             model.bytes_in_flight
-          )),
-          flags,
-          stats,
-        };
-      }
-      if rec.window() != model.cwnd_capped {
-        return ReplayOutcome {
-          mismatch: Some(format!(
-            "step {step_idx} window mismatch: rec={} model_capped={} model_bc={}",
-            rec.window(),
-            model.cwnd_capped,
-            model.cwnd_bc
           )),
           flags,
           stats,
@@ -2614,6 +2940,9 @@ fn witness_clean_subset_agrees_on_every_step() {
   let steps = if cfg!(miri) { 28 } else { 85 };
 
   let mut compared_after_ce = 0usize;
+  let mut checked_rfc78_utilized = 0usize;
+  let mut checked_rfc78_underutilized = 0usize;
+  let mut checked_persistent_congestion_acks = 0usize;
 
   for seed in 0..seeds {
     let mut rng = Rng::new(seed ^ 0x9002_2222_aaaa_5555);
@@ -2628,8 +2957,12 @@ fn witness_clean_subset_agrees_on_every_step() {
       ops.push(Op::ConfirmAndDiscardHandshake { dt_ns: MS });
     }
 
-    for _ in 0..steps {
-      let dt_ns = (1 + rng.range(20)) * MS;
+    for step in 0..steps {
+      let dt_ns = if step > 6 && rng.chance(0.05) {
+        (120 + rng.range(380)) * MS
+      } else {
+        (1 + rng.range(20)) * MS
+      };
       if !confirmed && rng.chance(0.08) {
         confirmed = true;
         ops.push(Op::ConfirmAndDiscardHandshake { dt_ns });
@@ -2707,12 +3040,27 @@ fn witness_clean_subset_agrees_on_every_step() {
       );
     }
     compared_after_ce += out.stats.compared_after_ce;
+    checked_rfc78_utilized += out.stats.checked_rfc78_utilized;
+    checked_rfc78_underutilized += out.stats.checked_rfc78_underutilized;
+    checked_persistent_congestion_acks += out.stats.checked_persistent_congestion_acks;
   }
 
   if !cfg!(miri) {
     assert!(
       compared_after_ce > 0,
       "clean subset never compared steps after an ECN CE rise"
+    );
+    assert!(
+      checked_rfc78_utilized > 500,
+      "clean subset checked too few RFC 9002 §7.8 Utilized ACKs: {checked_rfc78_utilized}"
+    );
+    assert!(
+      checked_rfc78_underutilized > 500,
+      "clean subset checked too few RFC 9002 §7.8 Underutilized ACKs: {checked_rfc78_underutilized}"
+    );
+    assert!(
+      checked_persistent_congestion_acks > 0,
+      "clean subset never verified an Op::Ack persistent-congestion verdict"
     );
   }
 }

@@ -113,7 +113,14 @@ fn build_fixture(
   let mut provider = rustls::crypto::ring::default_provider();
   provider.secure_random = &SEEDED_RNG;
   if let Some(suite) = only_suite {
-    provider.cipher_suites = vec![suite];
+    let aes128 = rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256;
+    if suite == aes128 {
+      provider.cipher_suites = vec![suite];
+    } else {
+      // rustls::quic requires AES-128-GCM-SHA256 in the provider for Initial
+      // packets; placing `suite` first causes both peers to negotiate it.
+      provider.cipher_suites = vec![suite, aes128];
+    }
   }
   let provider = Arc::new(provider);
   let clock: Arc<dyn TimeProvider> = Arc::new(FixedClock);

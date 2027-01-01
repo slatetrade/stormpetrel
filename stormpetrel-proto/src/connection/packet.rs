@@ -488,7 +488,9 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
           });
         }
       };
-      if !frame.allowed_in(kind) {
+      if !frame.allowed_in(kind)
+        || (kind == PacketType::ZeroRtt && matches!(frame, Frame::RetireConnectionId(_)))
+      {
         return Err(Fault::Error {
           error: TransportError::ProtocolViolation,
           frame: frame_type_id(&frame),

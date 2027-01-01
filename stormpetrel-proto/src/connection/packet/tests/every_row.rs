@@ -583,6 +583,19 @@ fn read_validates_empty_unknown_forbidden_partial_and_defers_note() {
     })
   );
 
+  // RETIRE_CONNECTION_ID in 0-RTT -> PROTOCOL_VIOLATION (RFC 9000 §12.5).
+  let mut rcid_buf = [0u8; 16];
+  let rcid_len = Frame::RetireConnectionId(RetireConnectionIdFrame::new(0))
+    .encode(&mut rcid_buf)
+    .unwrap();
+  assert_eq!(
+    pair.server.read(PacketType::ZeroRtt, &rcid_buf[..rcid_len]),
+    Err(Fault::Error {
+      error: TransportError::ProtocolViolation,
+      frame: 0x19,
+    })
+  );
+
   // authenticated packet with valid STREAM followed
   // by malformed frame closes with FRAME_ENCODING_ERROR, leaves stream data untouched,
   // and does NOT note the packet in `received`.
@@ -937,6 +950,85 @@ fn build_order_cancel_end_level_ack_reclaim_padding_skips_and_close() {
   assert!(!pair5.client.levels().has(PacketType::Initial));
   #[cfg(feature = "simulation")]
   pair5.client.check().unwrap();
+
+  // Verify exact discard ordering in end_level: recovery.discard must settle
+  // in-flight items BEFORE streams.discard frees and drops level CRYPTO chunks.
+  {
+    use core::cell::RefCell;
+    use std::rc::Rc;
+
+    struct TrackDrop {
+      bytes: Vec<u8>,
+      log: Rc<RefCell<Vec<&'static str>>>,
+    }
+    impl AsRef<[u8]> for TrackDrop {
+      fn as_ref(&self) -> &[u8] {
+        &self.bytes
+      }
+    }
+    impl Drop for TrackDrop {
+      fn drop(&mut self) {
+        self.log.borrow_mut().push("crypto_dropped");
+      }
+    }
+    struct OrderControl {
+      sent: bool,
+      log: Rc<RefCell<Vec<&'static str>>>,
+    }
+    impl crate::connection::item::Control for OrderControl {
+      fn front(&self, kind: PacketType, _room: usize) -> Option<(Item, Frame<'_>)> {
+        if kind == PacketType::Initial && !self.sent {
+          Some((Item::Ping(7), Frame::Ping))
+        } else {
+          None
+        }
+      }
+      fn written(&mut self, _kind: PacketType) {
+        self.sent = true;
+      }
+      fn settled(&mut self, item: Item, _fate: Fate) {
+        if item == Item::Ping(7) {
+          self.log.borrow_mut().push("control_settled");
+        }
+      }
+      fn packet(&mut self, _packet: crate::recovery::Settled) {}
+    }
+
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let plain = Plain::new(0x55aa);
+    let (init_seal, init_open) = plain.keys(PacketType::Initial, EndpointRole::Client, 30);
+    let mut pkts: Packets<Plain, TrackDrop, Global> =
+      Packets::new_in(true, limits, VERSION_1, 8, None, Global);
+    pkts.levels_mut().install_initial(init_seal, init_open);
+
+    let mut octrl = OrderControl {
+      sent: false,
+      log: Rc::clone(&log),
+    };
+    let mut obuf = [0u8; 1_200];
+    let oask = ask_for(PacketType::Initial, pair5.server_cid, pair5.client_cid, Why::Room);
+    let od = pkts.build(t0, &oask, &mut octrl, &mut obuf, 0).unwrap();
+    pkts.seal(t0, &od, false, &mut octrl, &mut obuf).unwrap();
+
+    // Queue an unsent Initial CRYPTO chunk in streams; end_level must settle
+    // recovery's in-flight Item::Ping(7) before streams drops this chunk.
+    pkts
+      .streams_mut()
+      .write_crypto(
+        Level::Initial,
+        TrackDrop {
+          bytes: vec![0x55; 64],
+          log: Rc::clone(&log),
+        },
+      )
+      .unwrap();
+    pkts.end_level(PacketType::Initial, &mut octrl);
+    assert_eq!(
+      *log.borrow(),
+      vec!["control_settled", "crypto_dropped"],
+      "end_level must discard recovery before streams"
+    );
+  }
 
   // non-due ACK (`rides == true, should_ack == false`) room is reclaimed
   // when nothing fits beside it!

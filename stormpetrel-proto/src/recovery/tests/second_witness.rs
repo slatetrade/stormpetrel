@@ -1816,6 +1816,7 @@ fn witness_ce_rise_on_ack_only_packets_agrees() {
   let limits = Limits::new().with_congestion(CongestionAlgorithm::NewReno);
   let mut rec = Recovery::<u32>::new(true, limits);
   let mut model = VerbatimRfc9002::new(true);
+  model.guarded_mode = true;
 
   let data = Sent {
     size: 1200,
@@ -1859,7 +1860,7 @@ fn witness_ce_rise_on_ack_only_packets_agrees() {
       |_, _| {},
     )
     .unwrap();
-  model.on_ack_received_ex(40 * MS, Space::Data, &[(0, 9)], 0, ecn0, true, true);
+  model.on_ack_received(40 * MS, Space::Data, &[(0, 9)], 0, ecn0, true);
   assert_eq!(rec.window(), model.cwnd_capped);
 
   for k in 0..10u64 {
@@ -1883,7 +1884,7 @@ fn witness_ce_rise_on_ack_only_packets_agrees() {
       |_, _| {},
     )
     .unwrap();
-  model.on_ack_received_ex(42 * MS, Space::Data, &[(0, 11)], 0, ecn1, true, true);
+  model.on_ack_received(42 * MS, Space::Data, &[(0, 11)], 0, ecn1, true);
   assert_eq!(rec.window(), 12_000);
   assert_eq!(model.cwnd_capped, 12_000);
 
@@ -1899,7 +1900,7 @@ fn witness_ce_rise_on_ack_only_packets_agrees() {
       |_, _| {},
     )
     .unwrap();
-  model.on_ack_received_ex(80 * MS, Space::Data, &[(0, 22)], 0, ecn2, true, true);
+  model.on_ack_received(80 * MS, Space::Data, &[(0, 22)], 0, ecn2, true);
   assert_eq!(rec.window(), 12_000);
   assert_eq!(model.cwnd_capped, 12_000);
 }
@@ -2003,7 +2004,8 @@ fn witness_d12_old_path_ce_suppressed_after_migration() {
     .unwrap();
   let mut model_verbatim = model.clone();
   model_verbatim.on_ack_received(130 * MS, Space::Data, &[(3, 3)], 0, ecn1, true);
-  model.on_ack_received_ex(130 * MS, Space::Data, &[(3, 3)], 0, ecn1, true, true);
+  model.guarded_mode = true;
+  model.on_ack_received(130 * MS, Space::Data, &[(3, 3)], 0, ecn1, true);
 
   assert_eq!(model_verbatim.cwnd_capped, 6_000);
   assert_eq!(model.cwnd_capped, 12_000);

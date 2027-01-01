@@ -13,7 +13,8 @@ cfg_heap! {
 
 /// A place in the endpoint's lookup table.
 ///
-/// A place that is reused carries a distinct generation.
+/// A place that is reused carries a distinct generation; the same generation
+/// comes back after 2^32 connections on that place.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 pub struct Handle {
   place: u32,

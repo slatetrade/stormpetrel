@@ -552,11 +552,17 @@ impl<A: Allocator> Table<A> {
   /// Looks up a connection by the last 16 octets of a candidate stateless reset
   /// datagram.
   pub(crate) fn find_token(&self, last: &ResetToken) -> Option<Handle> {
+    let hash = self.hash_token(last);
+    let idx = self.find_token_hash_place(hash)?;
+    let place = self.places.as_slice().get(idx as usize)?;
+    Some(Handle::new(idx, place.generation))
+  }
+
+  fn find_token_hash_place(&self, hash: u64) -> Option<u32> {
     let len = self.slots.len();
     if len == 0 {
       return None;
     }
-    let hash = self.hash_token(last);
     let slots = self.slots.as_slice();
     let mut cur = home_slot(hash, len);
     for _ in 0..len {
@@ -569,7 +575,7 @@ impl<A: Allocator> Table<A> {
         && let Some(place) = self.places.as_slice().get(slot.place as usize)
         && place.is_live()
       {
-        return Some(Handle::new(slot.place, place.generation));
+        return Some(slot.place);
       }
       cur = next_slot(cur, len);
     }
@@ -1001,7 +1007,7 @@ impl<A: Allocator> Table<A> {
     h.write_u32(self.live);
     h.write_u32(self.free_head);
     h.write_bytes(&self.key);
-    for place in self.places.as_slice() {
+    for (idx, place) in self.places.as_slice().iter().enumerate() {
       h.write_u32(place.generation);
       h.write_u8(place.flags);
       if place.is_live() {
@@ -1035,6 +1041,7 @@ impl<A: Allocator> Table<A> {
           {
             h.write_u8(1);
             h.write_u64(th);
+            h.write_u8(u8::from(self.find_token_hash_place(th) == Some(idx as u32)));
           } else {
             h.write_u8(0);
           }

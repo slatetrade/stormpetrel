@@ -879,7 +879,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
           if pkt.has(FLAG_ELICITING) {
             any_eliciting_acked = true;
           }
-          if pkt.has(FLAG_ECN) {
+          if pkt.has(FLAG_ECN) && pkt.has(FLAG_CURRENT_PATH) {
             newly_acked_marked = newly_acked_marked.saturating_add(1);
           }
           if pkt.has(FLAG_CURRENT_PATH) {

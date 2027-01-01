@@ -461,6 +461,26 @@ fn sec2_new_path_ecn_tracks_counted_while_disabled_and_ect1_delta() {
   .unwrap();
   assert!(r2.ecn_capable());
   assert_eq!(r2.window(), w_new + 1200);
+
+  // 3. Old-path marked packets whose marks were bleached do not fail ECN on
+  //    the new path when acknowledged alongside a marked new-path packet.
+  let mut r3 = new_rec(true, Limits::new());
+  let old0 = r3.sent(ms(0), Space::Data, ecn_pkt);
+  let old1 = r3.sent(ms(5), Space::Data, ecn_pkt);
+  r3.new_path();
+  let new0 = r3.sent(ms(20), Space::Data, ecn_pkt);
+  let a3 = encode_ack_buf(&[(old0, new0)], Some(EcnCounts::new(1, 0, 0).unwrap()));
+  assert_eq!(old1, old0 + 1);
+  r3.handle_ack(
+    ms(40),
+    Space::Data,
+    &decode_ack_buf(&a3),
+    Duration::ZERO,
+    true,
+    |_, _| {},
+  )
+  .unwrap();
+  assert!(r3.ecn_capable());
 }
 
 // ---- Section 3: ACK handling (points 1–7) ----

@@ -614,6 +614,76 @@ fn old_large_proofs_give_way_to_new_ones() {
   check_ok(&m2);
 }
 
+#[test]
+fn a_probe_that_arrives_ends_the_bursts_below_it() {
+  let rtt = ms(50);
+
+  // Part 1: an acknowledged search probe is a proof like any other and clears
+  // earlier bursts whose packet numbers and sizes it covers.
+  let mut m = Mtu::new(0, MTU_MOST);
+  m.begin(true);
+  let mut pn = 1u64;
+  let mut now = 1u64;
+  while let Some(sz) = m.owed(t_s(now)) {
+    m.asked(t_s(now), pn, sz);
+    if sz <= 1_325 {
+      m.acked(pn, sz, true);
+    } else {
+      m.lost(pn, t_s(now), sz, true, rtt);
+    }
+    let _ = m.look(t_s(now));
+    pn += 1;
+    now += 1;
+  }
+  assert_eq!(m.size(), 1_325);
+  let done_at = t_s(now - 1);
+
+  // Three separate 1,325-octet loss bursts before re-probing.
+  for k in 0u64..3 {
+    let t = done_at.saturating_add(Duration::from_secs(10 + k));
+    m.lost(100 + k * 10, t, 1_325, false, rtt);
+    assert_eq!(m.look(t), Change::None);
+  }
+
+  // After MTU_AGAIN, a 1,452 search probe arrives and confirms 1,452.
+  let again = done_at.saturating_add(MTU_AGAIN);
+  assert_eq!(m.owed(again), Some(1_452));
+  m.asked(again, 200, 1_452);
+  m.acked(200, 1_452, true);
+  assert_eq!(m.look(again), Change::Grown);
+  assert_eq!(m.size(), 1_452);
+
+  // One ordinary 1,452 loss afterwards is only burst #1 (not #4), because the
+  // confirmed 1,452 probe disproved all three earlier 1,325 bursts.
+  let after = again.saturating_add(Duration::from_secs(5));
+  m.lost(210, after, 1_452, false, rtt);
+  assert_eq!(m.look(after), Change::None);
+  assert_eq!(m.size(), 1_452);
+  check_ok(&m);
+
+  // Part 2: acked() forgets disproved bursts immediately even if newer proofs
+  // later push that proof out of the four-proof table before look() runs.
+  let mut m2 = Mtu::new(0, MTU_MOST);
+  m2.begin(true);
+  m2.asked(t_s(0), 1, 1_452);
+  m2.acked(1, 1_452, true);
+  assert_eq!(m2.look(t_s(1)), Change::Grown);
+  m2.lost(10, t_s(10), 1_300, false, rtt);
+  m2.lost(20, t_s(11), 1_300, false, rtt);
+  m2.lost(30, t_s(12), 1_300, false, rtt);
+  m2.acked(31, 1_300, false);
+  // Four newer smaller proofs displace (31, 1_300) before look().
+  m2.acked(40, 1_250, false);
+  m2.acked(41, 1_240, false);
+  m2.acked(42, 1_230, false);
+  m2.acked(43, 1_220, false);
+  // One new 1,300 burst must NOT combine with the already-disproved three.
+  m2.lost(50, t_s(13), 1_300, false, rtt);
+  assert_eq!(m2.look(t_s(14)), Change::None);
+  assert_eq!(m2.size(), 1_452);
+  check_ok(&m2);
+}
+
 // ── Simulation marks & canonical digest ──────────────────────────────────────
 
 #[cfg(feature = "simulation")]
@@ -874,25 +944,10 @@ impl ReferenceMtu {
         .any(|&(pn, ps)| pn > b.last && ps >= b.least)
   }
 
-  fn acked(&mut self, number: u64, size: u16, is_probe: bool) {
-    if self.phase == ModelPhase::Asked && number == self.probe_number {
-      let confirmed = size.min(self.probe_size).min(self.top());
-      if confirmed > self.size {
-        self.size = confirmed;
-        if self.high < self.size {
-          self.high = self.size;
-        }
-        self.grown = true;
-      }
-      self.tries = 0;
-      self.probe_size = 0;
-      self.probe_asked_at = Time::from_nanos(0);
-      self.phase = ModelPhase::Ready;
-      return;
-    }
-    if is_probe || number < self.first || size <= 1_200 {
-      return;
-    }
+  fn apply_proof(&mut self, number: u64, size: u16) {
+    self
+      .bursts
+      .retain(|b| !(number > b.last && size >= b.least));
     if self
       .proofs
       .iter()
@@ -918,6 +973,31 @@ impl ReferenceMtu {
         self.proofs[idx] = (number, size);
       }
     }
+  }
+
+  fn acked(&mut self, number: u64, size: u16, is_probe: bool) {
+    if self.phase == ModelPhase::Asked && number == self.probe_number {
+      let confirmed = size.min(self.probe_size).min(self.top());
+      if confirmed > self.size {
+        self.size = confirmed;
+        if self.high < self.size {
+          self.high = self.size;
+        }
+        self.grown = true;
+      }
+      self.tries = 0;
+      self.probe_size = 0;
+      self.probe_asked_at = Time::from_nanos(0);
+      self.phase = ModelPhase::Ready;
+      if number >= self.first && confirmed > 1_200 {
+        self.apply_proof(number, confirmed);
+      }
+      return;
+    }
+    if is_probe || number < self.first || size <= 1_200 {
+      return;
+    }
+    self.apply_proof(number, size);
   }
 
   fn lost(&mut self, number: u64, at: Time, size: u16, is_probe: bool, rtt: Duration) {

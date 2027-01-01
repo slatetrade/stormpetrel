@@ -1552,6 +1552,7 @@ impl ReferencePaths {
     mut map: [Option<Spot>; 3],
   ) -> Option<u64> {
     let left_has_answers = self.answers.iter().any(|(s, _)| *s == left_spot);
+    let left_theirs = left.as_ref().and_then(|p| p.theirs);
     let gone_cand = if let Some(mut place) = left
       && left_has_answers
       && !probed_has_answers
@@ -1569,7 +1570,7 @@ impl ReferencePaths {
       old_probed
     } else {
       map[left_spot as usize] = None;
-      left.and_then(|p| p.theirs)
+      left_theirs
     };
     self.remap_all_answers(map);
     self.gone_if_unused(gone_cand)

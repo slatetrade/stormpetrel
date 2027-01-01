@@ -244,6 +244,28 @@ fn server_only_parameters_and_preferred_address_rules() {
 }
 
 #[test]
+fn preferred_address_zeroes_ipv6_flowinfo_and_scope_id() {
+  let cid = ConnectionId::from_slice(&[1, 2, 3, 4]).unwrap();
+  let pref = PreferredAddress::new(
+    SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 443),
+    SocketAddrV6::new(Ipv6Addr::LOCALHOST, 443, 0x1_2345, 7),
+    cid,
+    [0xbb; 16],
+  )
+  .unwrap();
+  assert_eq!(pref.ipv6().flowinfo(), 0);
+  assert_eq!(pref.ipv6().scope_id(), 0);
+
+  let params = TransportParameters::new()
+    .with_preferred_address(Some(pref))
+    .with_initial_source_connection_id(Some(cid));
+  let mut buf = [0u8; 256];
+  let n = encode(&params, EndpointRole::Server, 42, &mut buf).unwrap();
+  let decoded = decode(&buf[..n], EndpointRole::Server).unwrap();
+  assert_eq!(decoded, params);
+}
+
+#[test]
 fn overflowing_param_length_reports_exact_truncation() {
   // Parameter id 0x01 with value length 0xffff_ffff starting at offset 9: both
   // 32-bit and 64-bit targets must report Truncated with the exact missing

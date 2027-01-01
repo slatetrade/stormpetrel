@@ -51,6 +51,27 @@ fn encode_boundaries_for_every_width() {
     PacketNumberLen::Four
   );
 
+  // 4-byte upper boundary: 2^31 - 1 unacked succeeds; 2^31 or more fails.
+  let max_four = encode((1u64 << 31) - 1, Some(0)).unwrap();
+  assert_eq!(max_four.len(), PacketNumberLen::Four);
+  assert_eq!(max_four.value(), (1u32 << 31) - 1);
+  assert_eq!(
+    encode(1u64 << 31, Some(0)),
+    Err(PacketNumberError::WindowTooWide(1u64 << 31))
+  );
+  assert_eq!(
+    encode((1u64 << 31) - 2, None).unwrap().len(),
+    PacketNumberLen::Four
+  );
+  assert_eq!(
+    encode((1u64 << 31) - 1, None),
+    Err(PacketNumberError::WindowTooWide(1u64 << 31))
+  );
+  assert_eq!(
+    encode(MAX_PACKET_NUMBER, Some(0)),
+    Err(PacketNumberError::WindowTooWide(MAX_PACKET_NUMBER))
+  );
+
   // Upper limit: 2^62 - 1 accepted; 2^62 rejected.
   let at_max = encode(MAX_PACKET_NUMBER, Some(MAX_PACKET_NUMBER - 1)).unwrap();
   assert_eq!(at_max.len(), PacketNumberLen::One);

@@ -4940,7 +4940,7 @@ fn local_reset_with_only_unsent_data_discards_and_sends_zero_final_size() {
   // 2. Partially sent state: 1,500 queued, 1,100 sent -> final_size = 1,100, 400 unsent restored.
   let s1 = cli.open(StreamDir::Uni).unwrap();
   cli.send(s1, vec![0xbb; 1_500]).unwrap();
-  let (_, p1) = write_new_pkt(&mut cli, Level::Data, 1_120);
+  let (_, p1) = write_new_pkt(&mut cli, Level::Data, 1_104);
   assert!(cli.reset(s1, 2));
   assert_eq!(cli.conn_send_used(), 1_100);
   let (w1, it1) = take_control(&mut cli);
@@ -5203,7 +5203,7 @@ fn peer_stop_sending_with_unsent_data_and_fin_reports_sent_end() {
   // Queue 1,500 bytes + FIN; transmit only 1,100 bytes; remaining 400 + FIN are unsent.
   cli.send(id, vec![0xab; 1_500]).unwrap();
   cli.finish(id).unwrap();
-  let (_, p1) = write_new_pkt(&mut cli, Level::Data, 1_120);
+  let (_, p1) = write_new_pkt(&mut cli, Level::Data, 1_104);
   assert_eq!(cli.inspect_stream(id).unwrap().sent_end, 1_100);
   assert_eq!(cli.conn_send_used(), 1_500);
 

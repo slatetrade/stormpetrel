@@ -18,9 +18,12 @@ use crate::{
 };
 
 #[cfg(feature = "simulation")]
-use crate::simulation::{
-  Broken, Hasher, MARK_STREAM_FIN_BEFORE_LAST_BYTES, MARK_STREAM_PEER_IMPLICIT_OPEN,
-  MARK_STREAM_RESET_CREDITS_WINDOW,
+use crate::{
+  limits::HANDSHAKE_MAX_ITEMS,
+  simulation::{
+    Broken, Hasher, MARK_STREAM_FIN_BEFORE_LAST_BYTES, MARK_STREAM_PEER_IMPLICIT_OPEN,
+    MARK_STREAM_RESET_CREDITS_WINDOW,
+  },
 };
 
 use super::{EVT_OPENED, EVT_RESET, EVT_STOPPED, EVT_STREAM_ROOM, StreamEntry, Streams};
@@ -671,6 +674,16 @@ impl<B, A: Allocator> Streams<B, A> {
           "streams: crypto open_octets exceeds send_queued_end",
         ));
       }
+      if c.live_items > HANDSHAKE_MAX_ITEMS {
+        return Err(Broken::new(
+          "streams: crypto live_items exceeds HANDSHAKE_MAX_ITEMS",
+        ));
+      }
+      if c.discarded && c.live_items != 0 {
+        return Err(Broken::new(
+          "streams: discarded crypto level still has live items",
+        ));
+      }
       if c.recv.read > c.recv.ready {
         return Err(Broken::new("streams: crypto recv.read exceeds recv.ready"));
       }
@@ -760,6 +773,7 @@ impl<B, A: Allocator> Streams<B, A> {
       h.write_u64(c.send_queued_end);
       h.write_u64(c.send_sent_end);
       h.write_u64(c.open_octets);
+      h.write_u64(c.live_items as u64);
       h.write_u64(c.recv.read);
       h.write_u64(c.recv.ready);
       h.write_u64(c.recv.highest);

@@ -4,6 +4,7 @@
 use std::alloc::Allocator;
 
 use crate::{
+  limits::HANDSHAKE_MAX_ITEMS,
   stream::{
     send::{
       MAX_CRYPTO_ITEM_LEN, MAX_STREAM_ITEM_LEN, MIN_NEW_FRAME_ROOM, crypto_frame_len,
@@ -25,17 +26,14 @@ use super::{MAX_COALESCED_PICKS, Streams};
 
 impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
   /// The places that the queue of Data needs so that everything that lives could wait there at
-  /// once: the items of octets and `more` new ones, one end for each stream, and what CRYPTO
-  /// becomes.
+  /// once: live stream items, one end for each live stream, live Data CRYPTO items, and `more`
+  /// new ones.
   fn data_places(&self, more: usize) -> usize {
-    let crypto = self.crypto.get(Level::Data).open_octets >> 6;
     self
       .live_data_items
-      .saturating_add(more)
       .saturating_add(self.live_streams())
-      .saturating_add(usize::try_from(crypto).unwrap_or(usize::MAX))
-      .saturating_add(self.chunks.crypto_chunks_used())
-      .saturating_add(4)
+      .saturating_add(self.crypto.get(Level::Data).live_items)
+      .saturating_add(more)
   }
 
   /// Hands `octets` to `stream` all-or-nothing. Each chunk consumes an item, so
@@ -121,20 +119,6 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
     else {
       return Err((octets, CryptoError::NoMemory));
     };
-    let need_wait = if level == Level::Data {
-      let places = usize::try_from(len_u64 >> 6)
-        .unwrap_or(usize::MAX)
-        .saturating_add(1);
-      self.data_places(places)
-    } else {
-      usize::try_from(c_copy.open_octets.saturating_add(len_u64) >> 6)
-        .unwrap_or(usize::MAX)
-        .saturating_add(self.chunks.crypto_chunks_used())
-        .saturating_add(4)
-    };
-    if self.wait.ensure_cap(level, need_wait).is_err() {
-      return Err((octets, CryptoError::NoMemory));
-    }
     let chunk_idx =
       match self
         .chunks
@@ -297,16 +281,13 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
     sent_end: &mut u64,
     max_payload: usize,
     item_cap: usize,
-    count_data_items: bool,
+    item_budget: usize,
     item: &mut impl FnMut(Item) -> bool,
   ) -> ([(u32, u32, u16); MAX_COALESCED_PICKS], usize, usize, bool) {
     let mut picks = [(0u32, 0u32, 0u16); MAX_COALESCED_PICKS];
+    let limit = MAX_COALESCED_PICKS.min(item_budget);
     let (mut pick_len, mut total, mut refused) = (0usize, 0usize, false);
-    while pick_len < MAX_COALESCED_PICKS
-      && total < max_payload
-      && *cur != NONE
-      && (!count_data_items || self.live_data_items < self.limits.max_items())
-    {
+    while pick_len < limit && total < max_payload && *cur != NONE {
       let Some(meta) = self.chunks.get(*cur).copied() else {
         break;
       };
@@ -335,9 +316,6 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
       }
       total = total.saturating_add(take);
       *sent_end = sent_end.saturating_add(take as u64);
-      if count_data_items {
-        self.live_data_items = self.live_data_items.saturating_add(1);
-      }
       let done = self.chunks.get_mut(*cur).is_some_and(|m| {
         m.sent = m.sent.saturating_add(u32::from(take_u16));
         m.sent >= m.len
@@ -361,6 +339,19 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
       if c.discarded || c.unsent_head == NONE {
         break;
       }
+      let budget = HANDSHAKE_MAX_ITEMS.saturating_sub(c.live_items);
+      if budget == 0 {
+        break;
+      }
+      let more = MAX_COALESCED_PICKS.min(budget);
+      let need_wait = if level == Level::Data {
+        self.data_places(more)
+      } else {
+        c.live_items.saturating_add(more)
+      };
+      if self.wait.ensure_cap(level, need_wait).is_err() {
+        break;
+      }
       let max_pay =
         max_crypto_payload(c.send_sent_end, out.len().saturating_sub(pos)).min(MAX_CRYPTO_ITEM_LEN);
       let unsent = c.send_queued_end.saturating_sub(c.send_sent_end);
@@ -373,7 +364,7 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
         &mut next_end,
         max_pay,
         MAX_CRYPTO_ITEM_LEN,
-        false,
+        budget,
         &mut item,
       );
       if plen == 0 {
@@ -385,6 +376,7 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
         cs.unsent_tail = NONE;
       }
       cs.send_sent_end = next_end;
+      cs.live_items = cs.live_items.saturating_add(plen);
       if let Some(dst) = out.get_mut(pos..)
         && let Some(n) = encode_crypto_frame_slices(
           c.send_sent_end,
@@ -432,7 +424,8 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
         self.ranks.remove(place, &mut self.stores);
         continue;
       }
-      if self.live_data_items >= self.limits.max_items() {
+      let budget = self.limits.max_items().saturating_sub(self.live_data_items);
+      if budget == 0 {
         break;
       }
       let max_pay = max_stream_payload(id.get(), s_copy.sent_end, rem).min(MAX_STREAM_ITEM_LEN);
@@ -446,12 +439,13 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
         &mut next_end,
         max_pay,
         MAX_STREAM_ITEM_LEN,
-        true,
+        budget,
         &mut item,
       );
       if plen == 0 {
         break;
       }
+      self.live_data_items = self.live_data_items.saturating_add(plen);
       let mut fin = false;
       if !refused && cur == NONE && s_copy.finish_called && !s_copy.end_sent {
         if item(Item::End(place)) {

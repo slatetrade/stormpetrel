@@ -154,6 +154,7 @@ struct CryptoStream {
   send_queued_end: u64,
   send_sent_end: u64,
   open_octets: u64,
+  live_items: usize,
   unsent_head: u32,
   unsent_tail: u32,
   recv: RecvState,
@@ -166,6 +167,7 @@ impl CryptoStream {
       send_queued_end: 0,
       send_sent_end: 0,
       open_octets: 0,
+      live_items: 0,
       unsent_head: NONE,
       unsent_tail: NONE,
       recv: RecvState::new(),
@@ -702,6 +704,7 @@ impl<B, A: Allocator> Streams<B, A> {
     c.unsent_head = NONE;
     c.unsent_tail = NONE;
     c.open_octets = 0;
+    c.live_items = 0;
     c.discarded = true;
     #[cfg(feature = "simulation")]
     {
@@ -1226,9 +1229,11 @@ impl<B, A: Allocator> Streams<B, A> {
             return;
           }
           if fate == Fate::Lost {
-            let _ = self.wait.push(lvl, item);
+            let waits = self.wait.push(lvl, item);
+            debug_assert!(waits, "an item has a place before it is made");
             return;
           }
+          c.live_items = c.live_items.saturating_sub(1);
           c.open_octets = c.open_octets.saturating_sub(u64::from(len));
           let free_now = self.chunks.get_mut(chunk).is_some_and(|m| {
             m.open = m.open.saturating_sub(u32::from(len));

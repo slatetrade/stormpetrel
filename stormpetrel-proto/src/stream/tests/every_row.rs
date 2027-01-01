@@ -1486,3 +1486,175 @@ fn one_mib_handed_over_without_writes_keeps_wait_queue_at_first_step() {
     s.wait_cap(Level::Data)
   );
 }
+
+#[test]
+fn crypto_large_flight_257_items_all_lost_and_200kb_in_70_octet_packets() {
+  // 1. 257 * 512-byte Handshake CRYPTO flight: write_new bounds live items to
+  //    HANDSHAKE_MAX_ITEMS (256), loses all 256 without dropping any, delivers
+  //    them via write_again, then emits the 257th once space frees.
+  let limits = Limits::new().with_max_crypto_octets(256 * 1024);
+  let mut sender: Streams<Vec<u8>, Global> = Streams::with_reserved(true, limits, Global).unwrap();
+  let mut peer: Streams<Vec<u8>, Global> = Streams::with_reserved(false, limits, Global).unwrap();
+  let flight_257: Vec<u8> = (0..(257 * 512))
+    .map(|i| (i.wrapping_mul(17).wrapping_add(3) & 0xff) as u8)
+    .collect();
+  sender
+    .write_crypto(Level::Handshake, flight_257.clone())
+    .unwrap();
+
+  let mut first_wave = Vec::new();
+  let mut buf = [0u8; 530];
+  loop {
+    let n = sender.write_new(Level::Handshake, &mut buf, |it| {
+      first_wave.push(it);
+      true
+    });
+    if n == 0 {
+      break;
+    }
+  }
+  assert_eq!(first_wave.len(), 256);
+
+  // Lose all 256 items at once: every item fits in the wait queue.
+  for &it in &first_wave {
+    sender.settle(it, Fate::Lost);
+  }
+  assert_eq!(sender.wait_len(Level::Handshake), 256);
+
+  // Retransmit all 256 items, deliver to peer, and acknowledge them.
+  let mut got = Vec::with_capacity(flight_257.len());
+  let mut resent = Vec::new();
+  loop {
+    let n = sender.write_again(Level::Handshake, &mut buf, |it| {
+      resent.push(it);
+      true
+    });
+    if n == 0 {
+      break;
+    }
+    deliver_payload(
+      &mut peer,
+      Level::Handshake,
+      &buf[..n],
+      |_, _, _, _| 0,
+      |_, data| {
+        got.extend_from_slice(data);
+        data.len()
+      },
+    )
+    .unwrap();
+  }
+  assert_eq!(resent.len(), 256);
+  assert_eq!(sender.wait_len(Level::Handshake), 0);
+  for &it in &resent {
+    sender.settle(it, Fate::Acked);
+  }
+
+  // Now the 257th item writes, delivers, and releases the chunk.
+  let mut tail_items = Vec::new();
+  loop {
+    let n = sender.write_new(Level::Handshake, &mut buf, |it| {
+      tail_items.push(it);
+      true
+    });
+    if n == 0 {
+      break;
+    }
+    deliver_payload(
+      &mut peer,
+      Level::Handshake,
+      &buf[..n],
+      |_, _, _, _| 0,
+      |_, data| {
+        got.extend_from_slice(data);
+        data.len()
+      },
+    )
+    .unwrap();
+  }
+  assert_eq!(tail_items.len(), 1);
+  for &it in &tail_items {
+    sender.settle(it, Fate::Acked);
+  }
+  assert_eq!(got, flight_257);
+  assert_eq!(sender.live_chunks(), 0);
+  assert_eq!(sender.wait_len(Level::Handshake), 0);
+  #[cfg(feature = "simulation")]
+  {
+    sender.check().unwrap();
+    peer.check().unwrap();
+  }
+
+  // 2. 200 KB Handshake CRYPTO flight through minimum-room packets (71 octets:
+  //    1-byte type + 4-byte offset past 16,384 + 2-byte length + 64-byte
+  //    MIN_NEW_FRAME_ROOM payload) with loss every alternate round delivers
+  //    every octet cleanly with zero leaks.
+  let flight_200k: Vec<u8> = (0..(200 * 1024))
+    .map(|i| (i.wrapping_mul(31).wrapping_add(7) & 0xff) as u8)
+    .collect();
+  let mut s2: Streams<Vec<u8>, Global> = Streams::new_in(true, limits, Global);
+  let mut p2: Streams<Vec<u8>, Global> = Streams::new_in(false, limits, Global);
+  s2.write_crypto(Level::Handshake, flight_200k.clone())
+    .unwrap();
+
+  let mut got_200k = Vec::with_capacity(flight_200k.len());
+  let mut pkt_small = [0u8; 71];
+  let mut round = 0usize;
+  loop {
+    let mut wave = Vec::new();
+    let mut packets: Vec<Vec<u8>> = Vec::new();
+    loop {
+      let mut n = s2.write_again(Level::Handshake, &mut pkt_small, |it| {
+        wave.push(it);
+        true
+      });
+      if n == 0 {
+        n = s2.write_new(Level::Handshake, &mut pkt_small, |it| {
+          wave.push(it);
+          true
+        });
+      }
+      if n == 0 {
+        break;
+      }
+      packets.push(pkt_small[..n].to_vec());
+    }
+    if wave.is_empty() {
+      break;
+    }
+    assert!(wave.len() <= 256);
+    if round.is_multiple_of(2) {
+      for &it in &wave {
+        s2.settle(it, Fate::Lost);
+      }
+      assert_eq!(s2.wait_len(Level::Handshake), wave.len());
+    } else {
+      for wire in &packets {
+        deliver_payload(
+          &mut p2,
+          Level::Handshake,
+          wire,
+          |_, _, _, _| 0,
+          |_, data| {
+            got_200k.extend_from_slice(data);
+            data.len()
+          },
+        )
+        .unwrap();
+      }
+      for &it in &wave {
+        s2.settle(it, Fate::Acked);
+      }
+    }
+    round += 1;
+    assert!(round < 500, "200 KB CRYPTO flight did not make progress");
+  }
+  assert_eq!(got_200k, flight_200k);
+  assert_eq!(s2.live_chunks(), 0);
+  assert_eq!(s2.wait_len(Level::Handshake), 0);
+  #[cfg(feature = "simulation")]
+  {
+    s2.check().unwrap();
+    p2.check().unwrap();
+  }
+}

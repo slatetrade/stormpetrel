@@ -47,6 +47,7 @@ struct VerbatimPacket {
   packet_number: u64,
   ack_eliciting: bool,
   in_flight: bool,
+  current_path: bool,
   sent_bytes: u64,
   time_sent: u64,
   ecn: bool,
@@ -60,6 +61,7 @@ struct VerbatimSpace {
   largest_acked_packet: Option<u64>,
   time_of_last_ack_eliciting_packet: Option<u64>,
   loss_time: Option<u64>,
+  in_flight_loss_time: Option<u64>,
   ecn_ect0_counter: u64,
   ecn_ce_counter: u64,
   acked_packets: BTreeSet<u64>,
@@ -73,6 +75,7 @@ impl VerbatimSpace {
       largest_acked_packet: None,
       time_of_last_ack_eliciting_packet: None,
       loss_time: None,
+      in_flight_loss_time: None,
       ecn_ect0_counter: 0,
       ecn_ce_counter: 0,
       acked_packets: BTreeSet::new(),
@@ -119,6 +122,9 @@ struct VerbatimRfc9002 {
   app_limited: bool,
   // Old-path ECN CE suppression deadline after migration (D12 / RFC 9000 §9.4).
   old_path_until: Option<u64>,
+  // When true (Layer B), apply guarded ECN (RFC 9000 §13.4.2.1 / §9.4) and
+  // retain old-path in-flight packets for item settlement / immediate expiry.
+  guarded_mode: bool,
   // Last event timestamp for verbatim Appendix A.8 anti-deadlock anchor.
   last_event_time: u64,
 }
@@ -159,6 +165,7 @@ impl VerbatimRfc9002 {
       congestion_recovery_start_time: None,
       app_limited: false,
       old_path_until: None,
+      guarded_mode: false,
       last_event_time: 0,
     }
   }
@@ -178,6 +185,7 @@ impl VerbatimRfc9002 {
         packet_number: pn,
         ack_eliciting: info.eliciting,
         in_flight,
+        current_path: true,
         sent_bytes,
         time_sent: now,
         ecn: info.ecn,
@@ -314,11 +322,11 @@ impl VerbatimRfc9002 {
     let congestion_period = pto * K_PERSISTENT_CONGESTION_THRESHOLD;
     let sp = &self.spaces[space.index()];
 
-    // Check every pair (a, b) of ack-eliciting, non-path-probe lost packets
-    // sent after first_rtt with no acknowledged packet between them.
+    // Check every pair (a, b) of ack-eliciting, current-path, non-path-probe
+    // lost packets sent after first_rtt with no acknowledged packet between them.
     let eligible: Vec<&VerbatimPacket> = lost_packets
       .iter()
-      .filter(|p| p.ack_eliciting && !p.path_probe && p.time_sent > first_rtt)
+      .filter(|p| p.ack_eliciting && p.current_path && !p.path_probe && p.time_sent > first_rtt)
       .collect();
     for (i, first) in eligible.iter().enumerate() {
       for last in &eligible[(i + 1)..] {
@@ -423,6 +431,7 @@ impl VerbatimRfc9002 {
   ) -> (Vec<VerbatimPacket>, bool) {
     let sp = &mut self.spaces[space.index()];
     sp.loss_time = None;
+    sp.in_flight_loss_time = None;
     let Some(largest_acked) = sp.largest_acked_packet else {
       return (Vec::new(), false);
     };
@@ -438,13 +447,17 @@ impl VerbatimRfc9002 {
       .collect();
     for pn in candidates {
       let pkt = sp.sent_packets[&pn];
-      if now.saturating_sub(pkt.time_sent) >= loss_delay || largest_acked >= pn + K_PACKET_THRESHOLD
-      {
+      let is_late =
+        (self.guarded_mode && !pkt.current_path) || now.saturating_sub(pkt.time_sent) >= loss_delay;
+      if is_late || largest_acked >= pn + K_PACKET_THRESHOLD {
         sp.sent_packets.remove(&pn);
         lost_packets.push(pkt);
       } else {
         let t = pkt.time_sent + loss_delay;
         sp.loss_time = Some(sp.loss_time.map_or(t, |prev| prev.min(t)));
+        if pkt.in_flight {
+          sp.in_flight_loss_time = Some(sp.in_flight_loss_time.map_or(t, |prev| prev.min(t)));
+        }
       }
     }
     let persistent = if !lost_packets.is_empty() {
@@ -455,7 +468,7 @@ impl VerbatimRfc9002 {
     (lost_packets, persistent)
   }
 
-  // RFC 9002 Appendix A.7: OnAckReceived (verbatim ECN).
+  // RFC 9002 Appendix A.7: OnAckReceived.
   fn on_ack_received(
     &mut self,
     now: u64,
@@ -464,19 +477,6 @@ impl VerbatimRfc9002 {
     ack_delay: u64,
     ecn: Option<EcnCounts>,
     confirmed: bool,
-  ) -> (Vec<VerbatimPacket>, bool) {
-    self.on_ack_received_ex(now, space, ranges, ack_delay, ecn, confirmed, false)
-  }
-
-  fn on_ack_received_ex(
-    &mut self,
-    now: u64,
-    space: Space,
-    ranges: &[(u64, u64)],
-    ack_delay: u64,
-    ecn: Option<EcnCounts>,
-    confirmed: bool,
-    guarded_ecn: bool,
   ) -> (Vec<VerbatimPacket>, bool) {
     self.last_event_time = self.last_event_time.max(now);
     self.handshake_confirmed = confirmed;
@@ -496,11 +496,20 @@ impl VerbatimRfc9002 {
       .collect();
 
     if keys.is_empty() {
-      if guarded_ecn && raised {
+      if self.guarded_mode && raised {
         self.process_ecn_guarded(now, space, ecn, 0, None);
       }
       if raised {
-        return self.detect_and_remove_lost_packets(now, space);
+        let res = self.detect_and_remove_lost_packets(now, space);
+        if self.guarded_mode {
+          if space == Space::Handshake {
+            self.handshake_acked = true;
+          }
+          if self.peer_completed_address_validation() {
+            self.pto_count = 0;
+          }
+        }
+        return res;
       }
       return (Vec::new(), false);
     }
@@ -515,17 +524,25 @@ impl VerbatimRfc9002 {
     let largest_newly_acked = newly_acked.iter().find(|p| p.packet_number == ack_largest);
     let includes_eliciting = newly_acked.iter().any(|p| p.ack_eliciting);
     if let Some(largest_pkt) = largest_newly_acked
+      && largest_pkt.current_path
       && includes_eliciting
     {
       let latest_rtt = now.saturating_sub(largest_pkt.time_sent);
       self.update_rtt(now, latest_rtt, ack_delay);
     }
 
-    let newest_sent_time = newly_acked.iter().map(|p| p.time_sent).max();
-    let newly_acked_marked = newly_acked.iter().filter(|p| p.ecn).count() as u64;
-    if guarded_ecn {
+    let newest_current_sent = newly_acked
+      .iter()
+      .filter(|p| p.current_path)
+      .map(|p| p.time_sent)
+      .max();
+    let newly_acked_marked = newly_acked
+      .iter()
+      .filter(|p| p.ecn && p.current_path)
+      .count() as u64;
+    if self.guarded_mode {
       if raised {
-        self.process_ecn_guarded(now, space, ecn, newly_acked_marked, newest_sent_time);
+        self.process_ecn_guarded(now, space, ecn, newly_acked_marked, newest_current_sent);
       }
     } else if let Some(largest_pkt) = largest_newly_acked {
       self.process_ecn(now, space, ecn, largest_pkt.time_sent);
@@ -622,23 +639,15 @@ impl VerbatimRfc9002 {
     self.get_pto_time_and_space(view).map(|(t, _)| t)
   }
 
-  // In-flight-only loss timer (excludes non-in-flight ACK-only packets, D2d).
+  // In-flight-only loss timer (excludes non-in-flight ACK-only packets, D2d),
+  // using each space's stored deadline from `detect_and_remove_lost_packets`.
   fn in_flight_loss_time_and_space(&self) -> Option<(u64, Space)> {
-    let loss_delay = ((u128::from(self.latest_rtt.max(self.smoothed_rtt)) * 9) / 8)
-      .max(u128::from(K_GRANULARITY_NS)) as u64;
     let mut best: Option<(u64, Space)> = None;
     for space in Space::ALL {
-      let sp = &self.spaces[space.index()];
-      let Some(largest) = sp.largest_acked_packet else {
-        continue;
-      };
-      for (&pn, pkt) in &sp.sent_packets {
-        if pn <= largest && pkt.in_flight {
-          let t = pkt.time_sent + loss_delay;
-          if best.is_none_or(|(b, _)| t < b) {
-            best = Some((t, space));
-          }
-        }
+      if let Some(t) = self.spaces[space.index()].in_flight_loss_time
+        && best.is_none_or(|(b, _)| t < b)
+      {
+        best = Some((t, space));
       }
     }
     best
@@ -708,6 +717,7 @@ impl VerbatimRfc9002 {
     sp.sent_packets.clear();
     sp.time_of_last_ack_eliciting_packet = None;
     sp.loss_time = None;
+    sp.in_flight_loss_time = None;
     if space != Space::Data {
       sp.largest_acked_packet = None;
       self.pto_count = 0;
@@ -715,8 +725,7 @@ impl VerbatimRfc9002 {
   }
 
   // RFC 9000 §9.4: path migration resets RTT, congestion controller, PTO, and
-  // bytes_in_flight for the new path, records the 3-PTO old-path ECN window,
-  // and clears old-path timers.
+  // bytes_in_flight for the new path, and records the 3-PTO old-path ECN window.
   fn on_new_path(&mut self) {
     let old_pto = self.smoothed_rtt + (4 * self.rttvar).max(K_GRANULARITY_NS) + self.max_ack_delay;
     let until = self
@@ -746,10 +755,28 @@ impl VerbatimRfc9002 {
     self.prev_most_in_flight = 0;
     self.congestion_recovery_start_time = None;
     self.app_limited = false;
-    for sp in &mut self.spaces {
-      sp.sent_packets.clear();
-      sp.time_of_last_ack_eliciting_packet = None;
-      sp.loss_time = None;
+    if self.guarded_mode {
+      let last_now = self.last_event_time;
+      for sp in &mut self.spaces {
+        sp.sent_packets.retain(|_, p| p.in_flight);
+        for p in sp.sent_packets.values_mut() {
+          p.current_path = false;
+          p.in_flight = false;
+        }
+        if sp.in_flight_loss_time.is_some() {
+          sp.in_flight_loss_time = Some(last_now);
+          sp.loss_time = Some(last_now);
+        } else {
+          sp.loss_time = None;
+        }
+      }
+    } else {
+      for sp in &mut self.spaces {
+        sp.sent_packets.clear();
+        sp.time_of_last_ack_eliciting_packet = None;
+        sp.loss_time = None;
+        sp.in_flight_loss_time = None;
+      }
     }
   }
 }
@@ -757,7 +784,7 @@ impl VerbatimRfc9002 {
 fn lost_in_flight_pns(pkts: &[VerbatimPacket]) -> Vec<u64> {
   let mut out: Vec<u64> = pkts
     .iter()
-    .filter(|p| p.in_flight)
+    .filter(|p| p.in_flight || !p.current_path)
     .map(|p| p.packet_number)
     .collect();
   out.sort_unstable();
@@ -2047,9 +2074,6 @@ struct DivergenceFlags {
   path_probe_rtt: bool,
   /// RFC 9000 §13.4.2.1: 3 PTOs expired before ECN validation disabled ECN.
   ecn_disabled_by_pto: bool,
-  /// Old-path-only ACK after migration reset pto_count in Recovery while the
-  /// verbatim model already dropped old-path records on new_path().
-  old_path_ack_pto_reset: bool,
 }
 
 impl DivergenceFlags {
@@ -2064,7 +2088,6 @@ impl DivergenceFlags {
       || self.unconfirmed_pto
       || self.path_probe_rtt
       || self.ecn_disabled_by_pto
-      || self.old_path_ack_pto_reset
   }
 }
 
@@ -2093,6 +2116,7 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
     .with_max_items(max_pkts.saturating_mul(4).max(64));
   let mut rec = Recovery::<u32>::new(client, limits);
   let mut model = VerbatimRfc9002::new(client);
+  model.guarded_mode = true;
 
   let mut now_ns = 10 * MS;
   let mut confirmed = false;
@@ -2102,7 +2126,6 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
   let mut last_quiet: [Option<u64>; 3] = [None; 3];
   let mut probe_pns: [BTreeSet<u64>; 3] = [BTreeSet::new(), BTreeSet::new(), BTreeSet::new()];
   let mut marked_pns: [BTreeSet<u64>; 3] = [BTreeSet::new(), BTreeSet::new(), BTreeSet::new()];
-  let mut old_path_pns: [BTreeSet<u64>; 3] = [BTreeSet::new(), BTreeSet::new(), BTreeSet::new()];
   let mut peer_received: [BTreeSet<u64>; 3] = [BTreeSet::new(), BTreeSet::new(), BTreeSet::new()];
   let mut peer_ect0 = [0u64; 3];
   let mut peer_ce = [0u64; 3];
@@ -2110,7 +2133,6 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
   let mut seen_second_ack_only = false;
   let mut seen_new_path = false;
   let mut seen_ce = false;
-  let mut d6_migration_now: Option<u64> = None;
   let mut flags = DivergenceFlags::default();
   let mut stats = ReplayStats::default();
 
@@ -2236,7 +2258,12 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
           .filter(|p| in_ranges(p.packet_number))
           .collect();
         let any_eliciting_newly_acked = newly_acked_model.iter().any(|p| p.ack_eliciting);
-        let any_in_flight_newly_acked = newly_acked_model.iter().any(|p| p.in_flight);
+        let any_rec_tracked_newly_acked = newly_acked_model
+          .iter()
+          .any(|p| p.in_flight || !p.current_path);
+        let any_current_in_flight_acked = newly_acked_model
+          .iter()
+          .any(|p| p.in_flight && p.current_path);
         let quiet_slot_hit = last_quiet[si].is_some_and(in_ranges);
         let largest_is_overwritten_quiet =
           quiet_pns[si].contains(&ack_largest) && last_quiet[si] != Some(ack_largest);
@@ -2247,31 +2274,30 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
         if largest_is_overwritten_quiet && any_eliciting_newly_acked {
           flags.quiet_rtt_approx = true;
         }
-        if ce_will_rise && largest_is_overwritten_quiet {
-          if *space != Space::Data && !any_in_flight_newly_acked {
-            flags.quiet_ce_boundary = true;
-          } else if *space == Space::Data
-            && let Some(exact_ts) = newly_acked_model
-              .iter()
-              .find(|p| p.packet_number == ack_largest)
-              .map(|p| p.time_sent)
-            && let Some(rs) = model.congestion_recovery_start_time
-          {
-            let spacing = model.latest_rtt.max(model.smoothed_rtt) / 8;
-            if exact_ts > rs && rs >= exact_ts.saturating_sub(spacing) {
-              flags.quiet_ce_boundary = true;
-            }
-          }
+        if ce_will_rise
+          && !any_current_in_flight_acked
+          && !quiet_slot_hit
+          && newly_acked_model
+            .iter()
+            .any(|p| !p.in_flight && p.current_path && last_quiet[si] != Some(p.packet_number))
+          && (*space != Space::Data
+            || !largest_is_overwritten_quiet
+            || model.congestion_recovery_start_time.is_some())
+        {
+          flags.quiet_ce_boundary = true;
         }
         if ce_will_rise
           && model.old_path_until.is_some_and(|u| now_ns < u)
-          && newly_acked_model
-            .iter()
-            .any(|p| !p.in_flight && p.ecn && last_quiet[si] != Some(p.packet_number))
+          && newly_acked_model.iter().any(|p| {
+            !p.in_flight && p.current_path && p.ecn && last_quiet[si] != Some(p.packet_number)
+          })
         {
           flags.quiet_overwritten_ecn_count = true;
         }
-        if !raised && !any_in_flight_newly_acked && !quiet_slot_hit && !newly_acked_model.is_empty()
+        if !raised
+          && !any_rec_tracked_newly_acked
+          && !quiet_slot_hit
+          && !newly_acked_model.is_empty()
         {
           let loss_due = model
             .in_flight_loss_time_and_space()
@@ -2279,12 +2305,6 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
           if rec.pto_count() > 0 || loss_due {
             flags.quiet_late_non_raising_ack = true;
           }
-        }
-        let pto_before = rec.pto_count();
-        let touches_only_old_path =
-          newly_acked_model.is_empty() && chosen.iter().any(|pn| old_path_pns[si].contains(pn));
-        if touches_only_old_path && pto_before > 0 {
-          flags.old_path_ack_pto_reset = true;
         }
 
         if quiet_slot_hit {
@@ -2309,13 +2329,9 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
           )
           .unwrap();
         let (m_lost_raw, m_pc) =
-          model.on_ack_received_ex(now_ns, *space, &ranges, *delay_ns, ecn, confirmed, true);
+          model.on_ack_received(now_ns, *space, &ranges, *delay_ns, ecn, confirmed);
         let m_lost = lost_in_flight_pns(&m_lost_raw);
-        let mut r_lost_new: Vec<u64> = r_lost
-          .into_iter()
-          .filter(|pn| !old_path_pns[si].contains(pn))
-          .collect();
-        r_lost_new.sort_unstable();
+        r_lost.sort_unstable();
 
         if m_pc {
           flags.persistent_congestion = true;
@@ -2329,10 +2345,10 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
           flags.ecn_disabled_by_pto = true;
         }
 
-        if !flags.any() && r_lost_new != m_lost {
+        if !flags.any() && r_lost != m_lost {
           return ReplayOutcome {
             mismatch: Some(format!(
-              "step {step_idx} Ack({space:?}, ranges={ranges:?}, ecn={ecn:?}) lost mismatch: rec={r_lost_new:?} model={m_lost:?}"
+              "step {step_idx} Ack({space:?}, ranges={ranges:?}, ecn={ecn:?}) lost mismatch: rec={r_lost:?} model={m_lost:?}"
             )),
             flags,
             stats,
@@ -2351,49 +2367,12 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
         let Some(r_due) = rec.deadline(&view) else {
           continue;
         };
-        // D6: if Recovery holds an immediate old-path loss timer from new_path(),
-        // drain it on Recovery alone and verify only old-path packets settle.
-        if d6_migration_now.is_some_and(|mig| r_due.as_nanos() == mig)
-          && model.in_flight_loss_detection_timer(&view) != Some(r_due.as_nanos())
-        {
-          let mut r_lost = Vec::new();
-          let owed = rec.handle_deadline(Time::from_nanos(now_ns), &view, |pn, f| {
-            if f == Fate::Lost {
-              r_lost.push(u64::from(pn));
-            }
-          });
-          if !owed.is_empty() {
-            return ReplayOutcome {
-              mismatch: Some(format!(
-                "step {step_idx} D6 old-path loss drain unexpectedly owed probes {owed:?}"
-              )),
-              flags,
-              stats,
-            };
-          }
-          if r_lost
-            .iter()
-            .any(|pn| !old_path_pns.iter().any(|s| s.contains(pn)))
-          {
-            return ReplayOutcome {
-              mismatch: Some(format!(
-                "step {step_idx} D6 old-path loss drain lost new-path packet: {r_lost:?}"
-              )),
-              flags,
-              stats,
-            };
-          }
-          if rec.deadline(&view).map(Time::as_nanos) != d6_migration_now {
-            d6_migration_now = None;
-          }
-          continue;
-        }
 
         if !confirmed && model.in_flight_loss_time_and_space().is_none() {
           flags.unconfirmed_pto = true;
         }
-        let target = r_due.as_nanos().saturating_add(*extra_ns);
-        if target < now_ns || target - now_ns > 30_000 * MS {
+        let target = r_due.as_nanos().saturating_add(*extra_ns).max(now_ns);
+        if target - now_ns > 30_000 * MS {
           continue;
         }
         now_ns = target;
@@ -2419,15 +2398,11 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
           flags.ecn_disabled_by_pto = true;
         }
         let m_lost = lost_in_flight_pns(&m_lost_raw);
-        let mut r_lost_new: Vec<u64> = r_lost
-          .into_iter()
-          .filter(|pn| !old_path_pns.iter().any(|s| s.contains(pn)))
-          .collect();
-        r_lost_new.sort_unstable();
-        if !flags.any() && r_lost_new != m_lost {
+        r_lost.sort_unstable();
+        if !flags.any() && r_lost != m_lost {
           return ReplayOutcome {
             mismatch: Some(format!(
-              "step {step_idx} FireDeadline lost mismatch: rec={r_lost_new:?} model={m_lost:?}"
+              "step {step_idx} FireDeadline lost mismatch: rec={r_lost:?} model={m_lost:?}"
             )),
             flags,
             stats,
@@ -2450,7 +2425,6 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
             last_quiet[sp.index()] = None;
             probe_pns[sp.index()].clear();
             marked_pns[sp.index()].clear();
-            old_path_pns[sp.index()].clear();
             peer_received[sp.index()].clear();
             peer_ect0[sp.index()] = 0;
             peer_ce[sp.index()] = 0;
@@ -2463,9 +2437,6 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
         stats.hit_new_path = true;
         for sp in Space::ALL {
           let si = sp.index();
-          for &pn in &sent_pns[si] {
-            old_path_pns[si].insert(pn);
-          }
           quiet_pns[si].clear();
           last_quiet[si] = None;
           probe_pns[si].clear();
@@ -2482,23 +2453,10 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
         flags.persistent_congestion = false;
         flags.path_probe_rtt = false;
         flags.ecn_disabled_by_pto = false;
-        flags.old_path_ack_pto_reset = false;
-        if !flags.full_ring_or_app_limited {
-          let view = View {
-            client,
-            confirmed,
-            keys,
-            waiting: [None, None],
-            heard: Time::from_nanos(now_ns),
-            may_send: true,
-          };
-          let r_dl = rec.deadline(&view).map(Time::as_nanos);
-          let m_dl = model.in_flight_loss_detection_timer(&view);
-          d6_migration_now = if r_dl != m_dl { r_dl } else { None };
-        }
       }
       Op::RoomCheck { dt_ns, space } => {
         now_ns = now_ns.saturating_add(*dt_ns);
+        model.last_event_time = model.last_event_time.max(now_ns);
         let r = rec.room(Time::from_nanos(now_ns), *space, confirmed);
         if matches!(r, Room::Full) {
           flags.full_ring_or_app_limited = true;
@@ -2562,31 +2520,27 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
         may_send: true,
       };
       let r_dl = rec.deadline(&view).map(Time::as_nanos);
-      let d6_armed = d6_migration_now.is_some_and(|mig| r_dl == Some(mig));
-      if !d6_armed {
-        d6_migration_now = None;
-        if confirmed {
-          let m_dl = model.in_flight_loss_detection_timer(&view);
-          if r_dl != m_dl {
-            return ReplayOutcome {
-              mismatch: Some(format!(
-                "step {step_idx} confirmed timer mismatch: rec={r_dl:?} model={m_dl:?}"
-              )),
-              flags,
-              stats,
-            };
-          }
-        } else if let Some((m_loss, _)) = model.in_flight_loss_time_and_space()
-          && r_dl != Some(m_loss)
-        {
+      if confirmed {
+        let m_dl = model.in_flight_loss_detection_timer(&view);
+        if r_dl != m_dl {
           return ReplayOutcome {
             mismatch: Some(format!(
-              "step {step_idx} unconfirmed loss-timer mismatch: rec={r_dl:?} model_loss={m_loss}"
+              "step {step_idx} confirmed timer mismatch: rec={r_dl:?} model={m_dl:?}"
             )),
             flags,
             stats,
           };
         }
+      } else if let Some((m_loss, _)) = model.in_flight_loss_time_and_space()
+        && r_dl != Some(m_loss)
+      {
+        return ReplayOutcome {
+          mismatch: Some(format!(
+            "step {step_idx} unconfirmed loss-timer mismatch: rec={r_dl:?} model_loss={m_loss}"
+          )),
+          flags,
+          stats,
+        };
       }
     }
   }

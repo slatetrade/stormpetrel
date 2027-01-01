@@ -28,8 +28,11 @@ pub fn decode_packet(
   input: &[u8],
   local_cid_len: usize,
 ) -> Result<(usize, ProtectedPacket<'_>), PacketError> {
-  let (packet, _) = decode_packet_split(input, local_cid_len)?;
-  Ok((packet.raw().len(), packet))
+  let &first_byte = input.first().ok_or(TruncatedDetail::new(1))?;
+  if (first_byte & 0x80) == 0 {
+    return decode_short_packet(input, local_cid_len);
+  }
+  decode_long_packet(input)
 }
 
 /// Returns an iterator over coalesced QUIC packets in a single UDP datagram
@@ -96,23 +99,7 @@ pub fn decode_unprotected_long(
   if (first_byte & 0x80) == 0 {
     return Err(PacketError::InvalidHeaderForm);
   }
-  let fixed_bit = (first_byte & 0x40) != 0;
-  let reserved_bits = (first_byte >> 2) & 0x03;
-  let pn_len = PacketNumberLen::from_wire_bits(first_byte & 0x03);
-  let (truncated_pn, payload) = split_pn(protected_part, pn_len)?;
-  let payload_offset = protected_offset
-    .checked_add(pn_len.as_usize())
-    .ok_or(PacketError::InvalidLength)?;
-  Ok(UnprotectedHeader {
-    fixed_bit,
-    reserved_bits,
-    spin_bit: None,
-    key_phase: None,
-    pn_len,
-    truncated_pn,
-    payload_offset,
-    payload,
-  })
+  decode_unprotected_inner(first_byte, protected_part, protected_offset, false)
 }
 
 /// Step 2 for short headers (1-RTT): reads spin bit, reserved bits, key phase,
@@ -127,10 +114,26 @@ pub fn decode_unprotected_short(
   if (first_byte & 0x80) != 0 {
     return Err(PacketError::InvalidHeaderForm);
   }
+  decode_unprotected_inner(first_byte, protected_part, protected_offset, true)
+}
+
+#[inline]
+pub(crate) fn decode_unprotected_inner(
+  first_byte: u8,
+  protected_part: &[u8],
+  protected_offset: usize,
+  is_short: bool,
+) -> Result<UnprotectedHeader<'_>, PacketError> {
   let fixed_bit = (first_byte & 0x40) != 0;
-  let spin_bit = (first_byte & 0x20) != 0;
-  let reserved_bits = (first_byte >> 3) & 0x03;
-  let key_phase = (first_byte & 0x04) != 0;
+  let (reserved_bits, spin_bit, key_phase) = if is_short {
+    (
+      (first_byte >> 3) & 0x03,
+      Some((first_byte & 0x20) != 0),
+      Some((first_byte & 0x04) != 0),
+    )
+  } else {
+    ((first_byte >> 2) & 0x03, None, None)
+  };
   let pn_len = PacketNumberLen::from_wire_bits(first_byte & 0x03);
   let (truncated_pn, payload) = split_pn(protected_part, pn_len)?;
   let payload_offset = protected_offset
@@ -139,13 +142,43 @@ pub fn decode_unprotected_short(
   Ok(UnprotectedHeader {
     fixed_bit,
     reserved_bits,
-    spin_bit: Some(spin_bit),
-    key_phase: Some(key_phase),
+    spin_bit,
+    key_phase,
     pn_len,
     truncated_pn,
     payload_offset,
     payload,
   })
+}
+
+#[inline]
+fn decode_short_packet(
+  input: &[u8],
+  local_cid_len: usize,
+) -> Result<(usize, ProtectedPacket<'_>), PacketError> {
+  if local_cid_len > MAX_CID_LEN {
+    return Err(PacketError::CidTooLong(CidTooLong::new(local_cid_len)));
+  }
+  let protected_offset = local_cid_len.saturating_add(1);
+  let min_len = protected_offset.saturating_add(1);
+  if input.len() < min_len {
+    return Err(PacketError::Truncated(TruncatedDetail::new(
+      min_len.saturating_sub(input.len()),
+    )));
+  }
+  Ok((
+    input.len(),
+    ProtectedPacket::Short(ProtectedShort {
+      protected_offset,
+      raw: input,
+    }),
+  ))
+}
+
+#[inline(never)]
+fn decode_long_packet(input: &[u8]) -> Result<(usize, ProtectedPacket<'_>), PacketError> {
+  let (packet, tail) = decode_long(input)?;
+  Ok((input.len().saturating_sub(tail.len()), packet))
 }
 
 #[inline]

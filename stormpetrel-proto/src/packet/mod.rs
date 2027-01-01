@@ -206,11 +206,10 @@ impl<'a> ProtectedPacket<'a> {
         offset.saturating_sub(unprotected_packet.len()).max(1),
       )));
     };
-    if is_short {
-      decode_unprotected_short(first_byte, protected_part, offset)
-    } else {
-      decode_unprotected_long(first_byte, protected_part, offset)
+    if ((first_byte & 0x80) == 0) != is_short {
+      return Err(PacketError::InvalidHeaderForm);
     }
+    decode::decode_unprotected_inner(first_byte, protected_part, offset, is_short)
   }
 }
 

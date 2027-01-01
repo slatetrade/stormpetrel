@@ -25,6 +25,7 @@ include = [
 default = ["std"]
 std = ["stormpetrel-proto/std"]
 alloc = ["stormpetrel-proto/alloc"]
+simulation = ["stormpetrel-proto/simulation"]
 
 [dependencies]
 stormpetrel-proto = { workspace = true }

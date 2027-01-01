@@ -1327,8 +1327,8 @@ fn all_five_paths_marks_are_reachable_and_named() {
   s.question(&p_c, 1_200, [2; 8]); // kept under flood
   s.moved(t_ms(0), &p_c, 200, 1, ms(1_000));
   s.asked(t_ms(0), Spot::InUse, [3; 8], false);
-  s.answer(t_ms(10), &[3; 8]); // small answer
-  s.handle_deadline(t_ms(3_010)); // Back to Last
+  s.answer(t_ms(0), &[3; 8]); // small answer
+  s.handle_deadline(t_ms(3_000)); // Back to Last
   seen |= s.marks();
   assert_eq!(s.marks(), 0);
 

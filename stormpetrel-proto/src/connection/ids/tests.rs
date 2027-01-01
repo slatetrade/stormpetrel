@@ -1194,6 +1194,7 @@ fn second_model_matches_10000_seeds_200_steps() {
           // Occasionally reuse an existing CID or token to test conflict and duplicate paths.
           let (c, t) = if (rng.next() % 5) == 0
             && let Some(&(ec, Some(et), _)) = model.theirs.get(&seq)
+            && !ec.is_empty()
           {
             match rng.next() % 3 {
               0 => (ec, et),

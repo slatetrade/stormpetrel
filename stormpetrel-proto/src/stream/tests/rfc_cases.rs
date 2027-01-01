@@ -122,7 +122,7 @@ fn check_invariants(st: &Streams<Vec<u8>, Global>) {
 
 #[test]
 fn crypto_recv_bound_advances_relative_to_consumed() {
-  let limits = Limits::new().with_max_crypto_octets(256);
+  let limits = Limits::new().with_max_crypto_octets(4_096);
   let mut s: Streams<Vec<u8>, Global> = Streams::with_reserved(true, limits, Global).unwrap();
 
   let mut got = Vec::new();
@@ -137,38 +137,38 @@ fn crypto_recv_bound_advances_relative_to_consumed() {
   .unwrap();
   assert_eq!(got.len(), 100);
 
-  // Consumed 100 bytes; frame ending at 100 + 256 = 356 must succeed.
+  // Consumed 100 bytes; frame ending at 100 + 4_096 = 4_196 must succeed.
   s.receive_crypto(
     Level::Initial,
-    &CryptoFrame::new(300, &[0x22; 56]).unwrap(),
+    &CryptoFrame::new(4_000, &[0x22; 196]).unwrap(),
     |_| 0,
   )
   .unwrap();
 
-  // One byte past 100 + 256 must fail with CRYPTO_BUFFER_EXCEEDED.
+  // One byte past 100 + 4_096 must fail with CRYPTO_BUFFER_EXCEEDED.
   assert_eq!(
     s.receive_crypto(
       Level::Initial,
-      &CryptoFrame::new(356, &[0x33]).unwrap(),
+      &CryptoFrame::new(4_196, &[0x33]).unwrap(),
       |_| 0
     ),
     Err(TransportError::CryptoBufferExceeded)
   );
 
-  // Closing the gap delivers [100..356) contiguously and frees all blocks.
+  // Closing the gap delivers [100..4_196) contiguously and frees all blocks.
   s.receive_crypto(
     Level::Initial,
-    &CryptoFrame::new(100, &[0x44; 200]).unwrap(),
+    &CryptoFrame::new(100, &[0x44; 3_900]).unwrap(),
     |p| {
       got.extend_from_slice(p.octets);
       p.octets.len()
     },
   )
   .unwrap();
-  assert_eq!(got.len(), 356);
+  assert_eq!(got.len(), 4_196);
   assert_eq!(got[..100], [0x11; 100]);
-  assert_eq!(got[100..300], [0x44; 200]);
-  assert_eq!(got[300..356], [0x22; 56]);
+  assert_eq!(got[100..4_000], [0x44; 3_900]);
+  assert_eq!(got[4_000..4_196], [0x22; 196]);
   assert_eq!(s.live_blocks(), 0);
   check_invariants(&s);
 }
@@ -1391,7 +1391,7 @@ fn uni_stream_reclaims_when_single_active_half_finishes() {
   assert!(cli.release(pu));
   // Unread data still held until consumed.
   assert_eq!(cli.live_streams(), 1);
-  assert_eq!(cli.consume(pu, 3), 3);
+  assert_eq!(cli.consume(pu, 3).octets(), 3);
   assert_eq!(cli.live_streams(), 0);
   check_invariants(&cli);
 }
@@ -1461,7 +1461,7 @@ fn bidi_collect_waits_for_all_acks_reads_events_but_ignores_stop_after_local_res
     .unwrap();
   cli.settle(r_it[0], Fate::Acked);
   assert_eq!(cli.live_streams(), 1);
-  assert_eq!(cli.consume(id, 2), 2);
+  assert_eq!(cli.consume(id, 2).octets(), 2);
   assert!(cli.release(id));
   assert_eq!(cli.live_streams(), 0);
   check_invariants(&cli);
@@ -2252,7 +2252,7 @@ fn partial_read_and_zero_consume_defer_fin_until_final_byte() {
 
   // Nonexistent stream returns None and consumes 0.
   assert!(srv.read(sid).is_none());
-  assert_eq!(srv.consume(sid, 10), 0);
+  assert_eq!(srv.consume(sid, 10).octets(), 0);
 
   // Receive two contiguous chunks with FIN buffered (on takes 0).
   srv
@@ -2263,31 +2263,31 @@ fn partial_read_and_zero_consume_defer_fin_until_final_byte() {
     .unwrap();
 
   // Zero-length consume changes nothing.
-  assert_eq!(srv.consume(sid, 0), 0);
+  assert_eq!(srv.consume(sid, 0).octets(), 0);
   assert_eq!(srv.read(sid).unwrap().octets, b"helloworld");
   assert!(srv.read(sid).unwrap().end);
   assert!(!srv.inspect_stream(sid).unwrap().recv_ended);
 
   // Read 1 byte at a time, then 4 bytes (exact first chunk), then 3 bytes, then final 2 bytes.
   assert_eq!(&srv.read(sid).unwrap().octets[..1], b"h");
-  assert_eq!(srv.consume(sid, 1), 1);
+  assert_eq!(srv.consume(sid, 1).octets(), 1);
   assert!(!srv.inspect_stream(sid).unwrap().recv_ended);
 
   assert_eq!(&srv.read(sid).unwrap().octets[..4], b"ello");
-  assert_eq!(srv.consume(sid, 4), 4);
+  assert_eq!(srv.consume(sid, 4).octets(), 4);
   assert_eq!(srv.read(sid).unwrap().octets, b"world");
   assert!(!srv.inspect_stream(sid).unwrap().recv_ended);
 
-  assert_eq!(srv.consume(sid, 3), 3);
+  assert_eq!(srv.consume(sid, 3).octets(), 3);
   assert_eq!(srv.read(sid).unwrap().octets, b"ld");
   assert!(srv.read(sid).unwrap().end);
   assert!(!srv.inspect_stream(sid).unwrap().recv_ended);
 
   // Consuming with capacity larger than buffered length drains exact remaining 2 bytes and finishes.
-  assert_eq!(srv.consume(sid, 100), 2);
+  assert_eq!(srv.consume(sid, 100).octets(), 2);
   assert!(srv.inspect_stream(sid).unwrap().recv_ended);
   assert!(srv.read(sid).is_none());
-  assert_eq!(srv.consume(sid, 1), 0);
+  assert_eq!(srv.consume(sid, 1).octets(), 0);
 
   // Separate stream: read 1 byte at a time across two chunks until empty.
   let s1 = StreamId::new(4).unwrap();
@@ -2301,7 +2301,7 @@ fn partial_read_and_zero_consume_defer_fin_until_final_byte() {
   for _ in 0..4 {
     let b = srv.read(s1).unwrap().octets[0];
     one_by_one.push(b);
-    assert_eq!(srv.consume(s1, 1), 1);
+    assert_eq!(srv.consume(s1, 1).octets(), 1);
   }
   assert_eq!(one_by_one, b"abcd");
   assert!(srv.read(s1).is_none());
@@ -2329,11 +2329,11 @@ fn interleaved_read_and_consume_advances_offset_with_fin_on_final_byte() {
   // Read [0..5), discard [5..10), read [10..19) incrementally into small slices.
   let first = srv.read(sid).unwrap().octets[..5].to_vec();
   assert_eq!(first, b"abcde");
-  assert_eq!(srv.consume(sid, 5), 5);
+  assert_eq!(srv.consume(sid, 5).octets(), 5);
   assert!(!srv.inspect_stream(sid).unwrap().recv_ended);
 
   // Discard 5 bytes without copying.
-  assert_eq!(srv.consume(sid, 5), 5);
+  assert_eq!(srv.consume(sid, 5).octets(), 5);
   assert!(!srv.inspect_stream(sid).unwrap().recv_ended);
 
   // Read remaining 9 bytes in 4-byte steps; recv_ended flips only on the final byte.
@@ -2342,7 +2342,7 @@ fn interleaved_read_and_consume_advances_offset_with_fin_on_final_byte() {
     let take = piece.octets.len().min(4);
     tail.extend_from_slice(&piece.octets[..take]);
     let is_final = take == piece.octets.len() && piece.end;
-    assert_eq!(srv.consume(sid, take), take);
+    assert_eq!(srv.consume(sid, take).octets(), take);
     assert_eq!(srv.inspect_stream(sid).unwrap().recv_ended, is_final);
   }
   assert_eq!(tail, b"012345678");
@@ -2565,7 +2565,7 @@ fn empty_fin_after_buffered_data_merges_fin_on_read() {
   let piece = srv.read(sid).unwrap();
   assert_eq!(piece.octets, b"012345678");
   assert!(piece.end);
-  assert_eq!(srv.consume(sid, 9), 9);
+  assert_eq!(srv.consume(sid, 9).octets(), 9);
   assert!(srv.inspect_stream(sid).unwrap().recv_ended);
   check_invariants(&srv);
 }
@@ -2770,7 +2770,7 @@ fn stale_and_partially_consumed_overlaps_deliver_only_unread_bytes() {
   srv
     .receive(&StreamFrame::new(0, 0, b"0123456", false).unwrap(), |_| 0)
     .unwrap();
-  assert_eq!(srv.consume(sid, 5), 5);
+  assert_eq!(srv.consume(sid, 5).octets(), 5);
   assert_eq!(srv.read(sid).unwrap().octets, b"56");
 
   // Stale data wholly inside consumed [0..5) must not disturb unread [5..7).
@@ -2786,7 +2786,7 @@ fn stale_and_partially_consumed_overlaps_deliver_only_unread_bytes() {
   assert_eq!(srv.read(sid).unwrap().octets, b"56789");
 
   // Consume [5..10), buffer gap tail [13..16)+FIN, then receive frame starting in consumed [8..14).
-  assert_eq!(srv.consume(sid, 5), 5);
+  assert_eq!(srv.consume(sid, 5).octets(), 5);
   srv
     .receive(&StreamFrame::new(0, 13, b"def", true).unwrap(), |_| 0)
     .unwrap();
@@ -3511,7 +3511,7 @@ fn reset_stream_with_unread_data_discards_notifies_and_credits_fc() {
   srv
     .receive(&StreamFrame::new(0, 0, &[1u8; 30], false).unwrap(), |_| 0)
     .unwrap();
-  assert_eq!(srv.consume(s0, 10), 10);
+  assert_eq!(srv.consume(s0, 10).octets(), 10);
   let _ = drain_events(&mut srv);
   assert_eq!(srv.conn_recv_highest(), 30);
   assert_eq!(srv.conn_recv_consumed(), 10);
@@ -3621,7 +3621,7 @@ fn reset_stream_in_size_known_datarecvd_and_consumed_states() {
   srv
     .receive(&StreamFrame::new(4, 0, b"world", true).unwrap(), |_| 0)
     .unwrap();
-  assert_eq!(srv.consume(s1, 2), 2);
+  assert_eq!(srv.consume(s1, 2).octets(), 2);
   let _ = drain_events(&mut srv);
   srv
     .handle_reset_stream(&ResetStreamFrame::new(4, 7, 5).unwrap())
@@ -5827,7 +5827,7 @@ fn receive_flow_control_rejects_over_limit_then_accepts_after_consume_update() {
     Err(TransportError::FlowControlError)
   );
   // Consuming 60 bytes triggers MAX_STREAM_DATA(160).
-  assert_eq!(srv.consume(sid, 60), 60);
+  assert_eq!(srv.consume(sid, 60).octets(), 60);
   assert_eq!(srv.inspect_stream(sid).unwrap().recv_max_data, 160);
   assert!(srv.has_control());
   // Previously rejected [100..130) is now accepted cleanly!
@@ -5891,12 +5891,12 @@ fn receive_flow_control_multi_stream_accounting_and_reads() {
   assert_eq!(srv.conn_recv_consumed(), 0);
 
   // Reading from both streams advances per-stream read and conn consumed; empty read changes nothing.
-  assert_eq!(srv.consume(s0, 40), 40);
-  assert_eq!(srv.consume(s1, 30), 30);
+  assert_eq!(srv.consume(s0, 40).octets(), 40);
+  assert_eq!(srv.consume(s1, 30).octets(), 30);
   assert_eq!(srv.inspect_stream(s0).unwrap().recv_read, 40);
   assert_eq!(srv.inspect_stream(s1).unwrap().recv_read, 30);
   assert_eq!(srv.conn_recv_consumed(), 70);
-  assert_eq!(srv.consume(s0, 10), 0);
+  assert_eq!(srv.consume(s0, 10).octets(), 0);
   assert_eq!(srv.conn_recv_consumed(), 70);
   check_invariants(&srv);
 }
@@ -5970,13 +5970,13 @@ fn half_window_threshold_gates_stream_and_connection_updates() {
     )
     .unwrap();
   // Consuming 49 bytes leaves remaining window 51 >= 50 -> NO update.
-  assert_eq!(srv.consume(sid, 49), 49);
+  assert_eq!(srv.consume(sid, 49).octets(), 49);
   assert!(!srv.has_control());
   assert_eq!(srv.conn_recv_max_data(), 100);
   assert_eq!(srv.inspect_stream(sid).unwrap().recv_max_data, 100);
 
   // Consuming 1 more byte (50 total) triggers MAX_DATA(150) and MAX_STREAM_DATA(150).
-  assert_eq!(srv.consume(sid, 1), 1);
+  assert_eq!(srv.consume(sid, 1).octets(), 1);
   assert_eq!(srv.conn_recv_max_data(), 150);
   assert_eq!(srv.inspect_stream(sid).unwrap().recv_max_data, 150);
   let (ctrl, _) = take_control(&mut srv);
@@ -6016,10 +6016,10 @@ fn configurable_tenth_window_update_threshold_for_stream_and_conn() {
     )
     .unwrap();
   // Retiring 99 bytes (< 100 = 1/10 of window) emits no update.
-  assert_eq!(srv.consume(sid, 99), 99);
+  assert_eq!(srv.consume(sid, 99).octets(), 99);
   assert!(!srv.has_control());
   // Retiring 1 more byte (100) schedules MAX_DATA(1100) and MAX_STREAM_DATA(1100).
-  assert_eq!(srv.consume(sid, 1), 1);
+  assert_eq!(srv.consume(sid, 1).octets(), 1);
   let (ctrl, _) = take_control(&mut srv);
   let frames = decode_frames(&ctrl);
   assert!(frames.contains(&Frame::MaxData(MaxDataFrame::new(1_100).unwrap())));
@@ -6041,7 +6041,7 @@ fn configurable_tenth_window_update_threshold_for_stream_and_conn() {
       |_| 0,
     )
     .unwrap();
-  assert_eq!(s100.consume(sid, 10), 10);
+  assert_eq!(s100.consume(sid, 10).octets(), 10);
   assert!(!s100.has_control());
   check_invariants(&srv);
   check_invariants(&s100);
@@ -6065,11 +6065,11 @@ fn separate_stream_and_connection_thresholds_emit_independently() {
     )
     .unwrap();
   // 199 consumed -> below both 200 and 500 -> no update.
-  assert_eq!(srv.consume(sid, 199), 199);
+  assert_eq!(srv.consume(sid, 199).octets(), 199);
   assert!(!srv.has_control());
 
   // 200 consumed -> emits MAX_STREAM_DATA(1200) ALONE.
-  assert_eq!(srv.consume(sid, 1), 1);
+  assert_eq!(srv.consume(sid, 1).octets(), 1);
   let (w1, _) = take_control(&mut srv);
   assert_eq!(
     decode_frames(&w1),
@@ -6079,11 +6079,11 @@ fn separate_stream_and_connection_thresholds_emit_independently() {
   );
 
   // Advance to 400 consumed (drains second stream update at 1400), then 499 (no update), then 500 -> emits MAX_DATA(2500) ALONE.
-  assert_eq!(srv.consume(sid, 200), 200);
+  assert_eq!(srv.consume(sid, 200).octets(), 200);
   let _ = take_control(&mut srv);
-  assert_eq!(srv.consume(sid, 99), 99);
+  assert_eq!(srv.consume(sid, 99).octets(), 99);
   assert!(!srv.has_control());
-  assert_eq!(srv.consume(sid, 1), 1);
+  assert_eq!(srv.consume(sid, 1).octets(), 1);
   let (w2, _) = take_control(&mut srv);
   assert_eq!(
     decode_frames(&w2),
@@ -6133,7 +6133,7 @@ fn window_update_emits_only_after_read_not_on_receipt() {
   assert!(!srv.has_control());
 
   // Reading s0 emits MAX_STREAM_DATA + MAX_DATA and writing clears pending.
-  assert_eq!(srv.consume(s0, 100), 100);
+  assert_eq!(srv.consume(s0, 100).octets(), 100);
   let (w, _) = take_control(&mut srv);
   assert!(!w.is_empty());
   assert!(!srv.has_control());
@@ -6159,8 +6159,8 @@ fn in_flight_window_updates_and_loss_retransmission() {
     .unwrap();
 
   // Consume 100 (queues 1100), then 100 more while still pending -> advances emitted value to 1200.
-  assert_eq!(srv.consume(sid, 100), 100);
-  assert_eq!(srv.consume(sid, 100), 100);
+  assert_eq!(srv.consume(sid, 100).octets(), 100);
+  assert_eq!(srv.consume(sid, 100).octets(), 100);
   let (w1, it1) = take_control(&mut srv);
   assert!(!srv.has_control());
   assert_eq!(it1.len(), 2);
@@ -6171,11 +6171,11 @@ fn in_flight_window_updates_and_loss_retransmission() {
   )));
 
   // Zero-byte consume is a no-op and schedules nothing.
-  assert_eq!(srv.consume(sid, 0), 0);
+  assert_eq!(srv.consume(sid, 0).octets(), 0);
   assert!(!srv.has_control());
 
   // While w1 is still in flight, consuming another 100 crosses next threshold -> emits higher 1300!
-  assert_eq!(srv.consume(sid, 100), 100);
+  assert_eq!(srv.consume(sid, 100).octets(), 100);
   let (w2, it2) = take_control(&mut srv);
   let f2 = decode_frames(&w2);
   assert!(f2.contains(&Frame::MaxData(MaxDataFrame::new(1_300).unwrap())));
@@ -6333,7 +6333,7 @@ fn size_known_and_datarecvd_flow_control_and_final_size_checks() {
     Err(TransportError::FinalSizeError)
   );
   // Reading retires all 100 bytes into connection MAX_DATA and emits NO MAX_STREAM_DATA.
-  assert_eq!(srv.consume(s0, 100), 100);
+  assert_eq!(srv.consume(s0, 100).octets(), 100);
   assert_eq!(srv.conn_recv_consumed(), 100);
   let (ctrl, _) = take_control(&mut srv);
   assert_eq!(
@@ -6368,7 +6368,7 @@ fn set_window_raises_immediately_and_shrink_is_monotonic() {
   assert!(!srv.has_control());
   assert_eq!(srv.inspect_stream(sid).unwrap().recv_max_data, 1_000);
   // Consuming 300 leaves read + 400 = 700 <= 1,000 -> still no MAX_STREAM_DATA.
-  assert_eq!(srv.consume(sid, 300), 300);
+  assert_eq!(srv.consume(sid, 300).octets(), 300);
   assert!(!srv.has_control());
 
   // Consuming [300..900) pushes read + 400 = 1,300 > 1,000 -> emits MAX_STREAM_DATA(1,300).

@@ -217,6 +217,7 @@ fn main() {
   match args.as_slice() {
     [flag] if flag == "--list" => list_all(),
     [flag, engine, row] if flag == "--metrics" => {
+      counting::enable();
       let metrics = if let Some(cr) = CodecRow::parse(row) {
         let ce =
           CodecEngine::parse(engine).unwrap_or_else(|| panic!("unknown codec engine: {engine}"));

@@ -7,7 +7,26 @@
 use std::{
   alloc::{GlobalAlloc, Layout, System},
   cell::Cell,
+  sync::atomic::{AtomicBool, Ordering},
 };
+
+/// Whether allocation accounting is active in this process.
+///
+/// Only `--metrics` enables this flag; `--count` leaves it `false` so
+/// [`SideCountingAlloc`] forwards directly to [`System`] after one relaxed load
+/// without copying thread-local state.
+static ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Enables allocation and memory accounting for this process.
+#[inline]
+pub fn enable() {
+  ENABLED.store(true, Ordering::Relaxed);
+}
+
+#[inline]
+fn is_enabled() -> bool {
+  ENABLED.load(Ordering::Relaxed)
+}
 
 /// Active accounting bucket on the benchmark thread.
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -60,29 +79,37 @@ thread_local! {
 pub struct SideCountingAlloc;
 
 // SAFETY: every method forwards directly to `std::alloc::System` with identical
-// arguments and updates only thread-local counters via `try_with`, never
-// allocating or re-entering the allocator.
+// arguments and updates only thread-local counters via `try_with` when enabled,
+// never allocating or re-entering the allocator.
 unsafe impl GlobalAlloc for SideCountingAlloc {
   unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-    record_alloc(layout.size());
+    if is_enabled() {
+      record_alloc(layout.size());
+    }
     // SAFETY: delegated to `System` with identical preconditions.
     unsafe { System.alloc(layout) }
   }
 
   unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-    record_alloc(layout.size());
+    if is_enabled() {
+      record_alloc(layout.size());
+    }
     // SAFETY: delegated to `System` with identical preconditions.
     unsafe { System.alloc_zeroed(layout) }
   }
 
   unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-    record_realloc(layout.size(), new_size);
+    if is_enabled() {
+      record_realloc(layout.size(), new_size);
+    }
     // SAFETY: delegated to `System` with identical preconditions.
     unsafe { System.realloc(ptr, layout, new_size) }
   }
 
   unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-    record_dealloc(layout.size());
+    if is_enabled() {
+      record_dealloc(layout.size());
+    }
     // SAFETY: delegated to `System` with identical preconditions.
     unsafe { System.dealloc(ptr, layout) }
   }
@@ -154,11 +181,17 @@ pub struct Snapshot {
 
 /// Resets all buckets and disarms post-handshake counting.
 pub fn reset() {
+  if !is_enabled() {
+    return;
+  }
   STATE.with(|cell| cell.set(State::new()));
 }
 
 /// Arms post-handshake allocation counting (keeps current live & peak intact).
 pub fn arm_post_handshake() {
+  if !is_enabled() {
+    return;
+  }
   STATE.with(|cell| {
     let mut s = cell.get();
     s.post_hs_armed = true;
@@ -172,6 +205,9 @@ pub fn arm_post_handshake() {
 
 /// Disarms post-handshake allocation counting.
 pub fn disarm_post_handshake() {
+  if !is_enabled() {
+    return;
+  }
   STATE.with(|cell| {
     let mut s = cell.get();
     s.post_hs_armed = false;
@@ -183,6 +219,9 @@ pub fn disarm_post_handshake() {
 /// bucket even on unwind.
 #[inline]
 pub fn in_bucket<R>(bucket: Bucket, f: impl FnOnce() -> R) -> R {
+  if !is_enabled() {
+    return f();
+  }
   struct Guard(Bucket);
   impl Drop for Guard {
     fn drop(&mut self) {
@@ -206,6 +245,9 @@ pub fn in_bucket<R>(bucket: Bucket, f: impl FnOnce() -> R) -> R {
 
 /// Reads the current snapshot for `bucket`.
 pub fn snapshot(bucket: Bucket) -> Snapshot {
+  if !is_enabled() {
+    return Snapshot::default();
+  }
   STATE.with(|cell| {
     let b = cell.get().buckets[bucket as usize];
     Snapshot {

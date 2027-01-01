@@ -223,9 +223,9 @@ impl<A: Allocator + Clone> Table<A> {
     let most_usize = usize::try_from(most).map_err(|_| NoMemory)?;
     let slot_count = most_usize.checked_mul(SLOTS_PER_CONN).ok_or(NoMemory)?;
 
-    let mut slots = Block::new_in(slot_count, alloc.clone());
+    let mut slots: Block<Slot, A> = Block::new_in(slot_count, alloc.clone());
     slots.take_all()?;
-    let mut places = Block::new_in(most_usize, alloc);
+    let mut places: Block<Place, A> = Block::new_in(most_usize, alloc);
     places.take_all()?;
 
     let places_slice = places.as_mut();

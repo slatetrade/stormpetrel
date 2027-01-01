@@ -1,0 +1,23 @@
+name: Red check machines R3 planted
+
+on:
+  push:
+    branches:
+      - try/red-check-machines-r3-planted-2
+
+permissions:
+  contents: read
+
+jobs:
+  red-check:
+    name: planted ids paths-a mtu
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify ids, paths-a, and mtu planted mistakes red
+        run: bash ci/planted/run.sh ids paths-a mtu

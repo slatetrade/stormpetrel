@@ -1,0 +1,16 @@
+diff --git a/stormpetrel-proto/src/connection/mtu.rs b/stormpetrel-proto/src/connection/mtu.rs
+--- a/stormpetrel-proto/src/connection/mtu.rs
++++ b/stormpetrel-proto/src/connection/mtu.rs
+@@ -406,6 +406,12 @@ impl Mtu {
+     // Prune non-suspicious closed bursts while leaving the open burst intact,
+     // then count closed suspicious bursts plus the open burst if suspicious.
+     self.prune_non_suspicious_closed_bursts();
++    if self.flag(FLAG_HAS_OPEN) && !self.is_values_suspicious(self.open_last, self.open_least) {
++      self.clear_flag(FLAG_HAS_OPEN);
++      self.open_begun = Time::from_nanos(0);
++      self.open_last = 0;
++      self.open_least = 0;
++    }
+     let open_suspicious = usize::from(
+       self.flag(FLAG_HAS_OPEN) && self.is_values_suspicious(self.open_last, self.open_least),
+     );

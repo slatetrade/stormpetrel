@@ -1,0 +1,12 @@
+diff --git a/stormpetrel-proto/src/connection/paths.rs b/stormpetrel-proto/src/connection/paths.rs
+--- a/stormpetrel-proto/src/connection/paths.rs
++++ b/stormpetrel-proto/src/connection/paths.rs
+@@ -728,7 +728,7 @@ impl Paths {
+     self.remap_all_answers([None, last_dst, probed_dst]);
+     let _ = self.maybe_forget_idle_last();
+ 
+-    let gone = self.gone_if_unused(old_theirs);
++    let gone = None;
+ 
+     Moved {
+       is_back: false,

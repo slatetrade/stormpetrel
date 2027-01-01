@@ -281,6 +281,7 @@ struct QuietMarks {
   marks: [(u64, Time); 16],
   len: u8,
   next: u8,
+  floor: u64,
 }
 
 impl QuietMarks {
@@ -290,13 +291,15 @@ impl QuietMarks {
       marks: [(0, Time::from_nanos(0)); 16],
       len: 0,
       next: 0,
+      floor: 0,
     }
   }
 
   #[inline]
-  fn clear(&mut self) {
+  fn clear_from(&mut self, floor: u64) {
     self.len = 0;
     self.next = 0;
+    self.floor = floor;
   }
 
   /// A packet with an ACK alone has left.
@@ -324,6 +327,9 @@ impl QuietMarks {
   /// marks, the time of the oldest one once all sixteen are in use; `None` while fewer exist.
   #[inline]
   fn when(&self, number: u64) -> Option<Time> {
+    if number < self.floor {
+      return None;
+    }
     let count = usize::from(self.len);
     if count == 0 {
       return None;
@@ -494,7 +500,8 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.ecn_validated = false;
     self.ecn_marked_on_path = false;
     self.ecn_pto_count = 0;
-    self.quiet_marks.clear();
+    let data_next = self.space(Space::Data).next;
+    self.quiet_marks.clear_from(data_next);
     self.congestion.reset(self.datagram);
     self.pace.reset(self.datagram);
   }
@@ -1589,7 +1596,8 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
         self.pto_count = 0;
       }
     } else {
-      self.quiet_marks.clear();
+      let data_next = self.space(Space::Data).next;
+      self.quiet_marks.clear_from(data_next);
     }
   }
 
@@ -1775,6 +1783,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     h.write_opt_time(self.last_now);
     self.congestion.digest(&mut h);
     self.pace.digest(&mut h);
+    h.write_u64(self.quiet_marks.floor);
     h.write_u8(self.quiet_marks.len);
     for i in 0..usize::from(self.quiet_marks.len) {
       let idx = usize::from(

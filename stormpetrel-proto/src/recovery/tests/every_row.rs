@@ -2846,3 +2846,78 @@ fn sec3_point4_ecn_validation_fails_when_ect0_plus_ce_exceeds_marked() {
   assert!(rec3.ecn_capable());
   assert_eq!(rec3.window(), w3 / 2);
 }
+
+#[test]
+fn sec3_point3_old_path_ack_only_not_dated_by_new_path_quiet_marks() {
+  for marks in [3u64, 15, 16, 30] {
+    let mut rec = new_rec(true, Limits::new());
+    assert!(rec.item(Space::Data, 0));
+    let p0 = rec.sent(ms(0), Space::Data, pkt(1200, true));
+    let ack0 = encode_ack_buf(&[(p0, p0)], None);
+    rec
+      .handle_ack(
+        ms(50),
+        Space::Data,
+        &decode_ack_buf(&ack0),
+        Duration::ZERO,
+        true,
+        |_, _| {},
+      )
+      .unwrap();
+
+    // Send one eliciting packet and one ACK-only packet on the old path.
+    assert!(rec.item(Space::Data, 1));
+    let _p1 = rec.sent(ms(1_000), Space::Data, pkt(60, true));
+    let p2 = rec.sent(ms(1_001), Space::Data, pkt(40, false));
+    assert_eq!(p2, 2);
+
+    // Migrate to a new path and fill QuietMarks with ACK-only packets there.
+    rec.new_path();
+    let mut t = 1_002u64;
+    for _ in 0..marks {
+      let _ = rec.sent(ms(t), Space::Data, pkt(40, false));
+      t += 43;
+    }
+
+    // Late ACK of old-path packets 0..=2 must not sample RTT from the new path's marks.
+    let late = encode_ack_buf(&[(0, p2)], None);
+    rec
+      .handle_ack(
+        ms(t),
+        Space::Data,
+        &decode_ack_buf(&late),
+        Duration::ZERO,
+        true,
+        |_, _| {},
+      )
+      .unwrap();
+    assert_eq!(
+      rec.min_rtt(),
+      None,
+      "marks={marks}: old-path ACK-only packet must not produce a new-path RTT sample"
+    );
+    assert_eq!(rec.rtt(), Duration::from_millis(333));
+
+    // A new-path eliciting packet acknowledged alongside a new-path ACK-only packet
+    // still produces a normal RTT sample.
+    assert!(rec.item(Space::Data, 2));
+    let p_new = rec.sent(ms(t + 1), Space::Data, pkt(60, true));
+    let q_new = rec.sent(ms(t + 2), Space::Data, pkt(40, false));
+    let _ = rec.sent(ms(t + 3), Space::Data, pkt(40, false));
+    let ack_new = encode_ack_buf(&[(p_new, q_new)], None);
+    rec
+      .handle_ack(
+        ms(t + 22),
+        Space::Data,
+        &decode_ack_buf(&ack_new),
+        Duration::ZERO,
+        true,
+        |_, _| {},
+      )
+      .unwrap();
+    assert!(
+      rec.min_rtt().is_some(),
+      "marks={marks}: new-path ACK-only packet must still yield an RTT sample"
+    );
+  }
+}

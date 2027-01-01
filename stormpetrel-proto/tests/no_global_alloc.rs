@@ -19,42 +19,68 @@ mod gate {
 
   static COUNTING_ENABLED: AtomicBool = AtomicBool::new(false);
   static GLOBAL_ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+  static GLOBAL_LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
 
   std::thread_local! {
     static COUNTING_THIS_THREAD: Cell<bool> = const { Cell::new(false) };
   }
 
   #[inline]
-  fn record_if_counting() {
-    if COUNTING_ENABLED.load(Ordering::Acquire)
+  fn is_counting_here() -> bool {
+    COUNTING_ENABLED.load(Ordering::Acquire)
       && COUNTING_THIS_THREAD.try_with(Cell::get).unwrap_or(false)
-    {
+  }
+
+  #[inline]
+  fn record_alloc(size: usize) {
+    if is_counting_here() {
       GLOBAL_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+      GLOBAL_LIVE_BYTES.fetch_add(size, Ordering::Relaxed);
+    }
+  }
+
+  #[inline]
+  fn record_dealloc(size: usize) {
+    if is_counting_here() {
+      GLOBAL_LIVE_BYTES.fetch_sub(size, Ordering::Relaxed);
+    }
+  }
+
+  #[inline]
+  fn record_realloc(old_size: usize, new_size: usize) {
+    if is_counting_here() {
+      GLOBAL_ALLOC_CALLS.fetch_add(1, Ordering::Relaxed);
+      if new_size >= old_size {
+        GLOBAL_LIVE_BYTES.fetch_add(new_size - old_size, Ordering::Relaxed);
+      } else {
+        GLOBAL_LIVE_BYTES.fetch_sub(old_size - new_size, Ordering::Relaxed);
+      }
     }
   }
 
   // SAFETY: forwards every allocation call directly to `std::alloc::System`,
-  // recording only an atomic counter when enabled on the test thread.
+  // recording only atomic counters when enabled on the test thread.
   unsafe impl GlobalAlloc for CountingGlobal {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-      record_if_counting();
+      record_alloc(layout.size());
       // SAFETY: delegated to `System` with identical preconditions.
       unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+      record_dealloc(layout.size());
       // SAFETY: delegated to `System` with identical preconditions.
       unsafe { System.dealloc(ptr, layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-      record_if_counting();
+      record_alloc(layout.size());
       // SAFETY: delegated to `System` with identical preconditions.
       unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-      record_if_counting();
+      record_realloc(layout.size(), new_size);
       // SAFETY: delegated to `System` with identical preconditions.
       unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -256,5 +282,51 @@ mod gate {
         panic!("refusing allocation k={k} of {total_attempts} failed: {err}");
       }
     }
+  }
+
+  #[test]
+  fn streams_rest_releases_all_octets_to_zero_on_counting_allocator() {
+    let _guard = STORAGE_LOCK.lock().unwrap();
+    let mut samples = [usize::MAX; 8];
+    GLOBAL_ALLOC_CALLS.store(0, Ordering::SeqCst);
+    GLOBAL_LIVE_BYTES.store(0, Ordering::SeqCst);
+    COUNTING_THIS_THREAD.with(|flag| flag.set(true));
+    COUNTING_ENABLED.store(true, Ordering::SeqCst);
+
+    let res = stormpetrel_proto::__alloc_gate::exercise_streams_rest_lifecycle(|slot| {
+      if let Some(dst) = samples.get_mut(slot) {
+        *dst = GLOBAL_LIVE_BYTES.load(Ordering::SeqCst);
+      }
+    });
+
+    COUNTING_ENABLED.store(false, Ordering::SeqCst);
+    COUNTING_THIS_THREAD.with(|flag| flag.set(false));
+
+    res.expect("Streams rest lifecycle failed");
+    assert_eq!(samples[0], 0, "lazy Streams::new_in must start at 0 octets");
+    assert!(
+      samples[1] > 0,
+      "active Streams must allocate backing memory"
+    );
+    assert_eq!(
+      samples[2], 0,
+      "rest() must return all octets when idle (left {} octets)",
+      samples[2]
+    );
+    assert!(
+      samples[3] > 0,
+      "reused Streams after rest() must allocate cleanly"
+    );
+    assert_eq!(
+      samples[4], 0,
+      "second rest() must return all octets to 0 (left {} octets)",
+      samples[4]
+    );
+    assert!(samples[5] > 0, "with_reserved must allocate up front");
+    assert_eq!(
+      samples[6], samples[5],
+      "rest() must keep pre-reserved memory intact"
+    );
+    assert_eq!(samples[7], 0, "dropping reserved Streams frees all octets");
   }
 }

@@ -153,6 +153,16 @@ impl Congestion {
     }
   }
 
+  /// Returns the controller's current maximum datagram size in octets.
+  #[cfg(test)]
+  #[inline]
+  pub(crate) const fn datagram(&self) -> u64 {
+    match self {
+      Self::Cubic(c) => c.datagram,
+      Self::NewReno(r) => r.datagram,
+    }
+  }
+
   /// Marks an acknowledged packet as unused for congestion-window growth
   /// because recent bytes in flight stayed below the utilization gate
   /// (RFC 9438 §4.6, §5.8).
@@ -215,6 +225,35 @@ impl Congestion {
     match self {
       Self::Cubic(c) => c.on_persistent_congestion(),
       Self::NewReno(r) => r.on_persistent_congestion(),
+    }
+  }
+
+  /// Restores the state modified by a congestion cut from `kept` while keeping
+  /// the current datagram size and idleness marks intact (RFC 9438 §4.9.2).
+  pub(super) fn take_back(&mut self, kept: &Self) {
+    match (self, kept) {
+      (Self::Cubic(cur), Self::Cubic(prev)) => {
+        let floor = min_window(cur.datagram);
+        cur.window = prev.window.max(floor);
+        cur.w_prior = prev.w_prior;
+        cur.ssthresh = prev.ssthresh;
+        cur.w_max = prev.w_max;
+        cur.k_ms = prev.k_ms;
+        cur.epoch_start = prev.epoch_start;
+        cur.w_est = prev.w_est;
+        cur.cubic_rem = prev.cubic_rem;
+        cur.est_rem = prev.est_rem;
+        cur.recovery_start = prev.recovery_start;
+        cur.after_persistent = prev.after_persistent;
+      }
+      (Self::NewReno(cur), Self::NewReno(prev)) => {
+        let floor = min_window(cur.datagram);
+        cur.window = prev.window.max(floor);
+        cur.ssthresh = prev.ssthresh;
+        cur.acked_bytes = prev.acked_bytes;
+        cur.recovery_start = prev.recovery_start;
+      }
+      _ => {}
     }
   }
 

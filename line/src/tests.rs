@@ -232,3 +232,56 @@ fn reorder_fallback_across_directions_is_deterministic() {
     assert_eq!(fp, expected_fp);
   }
 }
+
+#[test]
+fn rate_serializes_back_to_back_datagrams_and_late_bursts_delay_whole_groups() {
+  let a = addr("192.0.2.1:1000");
+  let b = addr("192.0.2.2:2000");
+
+  // 1,000,000 octets/s -> each 1,000-octet datagram takes 1 ms to serialize.
+  let mut line = Line::new(7);
+  line.set_plan(
+    Plan::new()
+      .with_delay(Duration::from_millis(5)..Duration::from_millis(5))
+      .with_rate(1_000_000),
+  );
+  line.send(a, b, 0, None, &[1u8; 1_000]);
+  line.send(a, b, 0, None, &[2u8; 1_000]);
+  line.send(a, b, 0, None, &[3u8; 1_000]);
+
+  assert_eq!(line.next(), Some(Duration::from_millis(6)));
+  assert_eq!(line.advance(Duration::from_millis(6)).len(), 1);
+  assert_eq!(line.next(), Some(Duration::from_millis(7)));
+  assert_eq!(line.advance(Duration::from_millis(7)).len(), 1);
+  assert_eq!(line.next(), Some(Duration::from_millis(8)));
+  assert_eq!(line.advance(Duration::from_millis(8)).len(), 1);
+
+  // Late bursts delay every packet of a chosen burst by `by`, allowing the next
+  // non-delayed burst to overtake it.
+  let mut burst_line = Line::new(42);
+  burst_line.set_plan(
+    Plan::new()
+      .with_delay(Duration::from_millis(5)..Duration::from_millis(5))
+      .with_late_bursts(4, 500, Duration::from_millis(20)),
+  );
+  let mut saw_early = 0usize;
+  let mut saw_late = 0usize;
+  for group in 0..20u8 {
+    let base = burst_line.now();
+    for k in 0..4u8 {
+      burst_line.send(a, b, 0, None, &[group, k]);
+    }
+    let early = burst_line.advance(base + Duration::from_millis(6));
+    let late = burst_line.advance(base + Duration::from_millis(30));
+    assert!(
+      (early.len() == 4 && late.is_empty()) || (early.is_empty() && late.len() == 4),
+      "each burst must arrive wholly early or wholly late"
+    );
+    if early.len() == 4 {
+      saw_early += 1;
+    } else {
+      saw_late += 1;
+    }
+  }
+  assert!(saw_early > 0 && saw_late > 0);
+}

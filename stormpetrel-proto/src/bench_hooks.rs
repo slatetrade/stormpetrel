@@ -74,6 +74,67 @@ impl BenchRecovery {
     );
     settled.wrapping_add(self.rec.in_flight())
   }
+
+  /// Switches recovery into `by_time` mode, leaves an unacknowledged packet
+  /// sitting at the front of a `count`-packet flight (not yet late), and
+  /// processes `ack` acknowledging packets behind the hole.
+  pub fn run_ack_hole_by_time(
+    &mut self,
+    ack_p3: &AckFrame<'_>,
+    ack_p0: &AckFrame<'_>,
+    ack_hole: &AckFrame<'_>,
+  ) -> u64 {
+    self.rec.reset_for_bench();
+    let info = Sent {
+      size: 1_200,
+      eliciting: true,
+      padded: false,
+      ecn: false,
+      path_probe: false,
+    };
+    for i in 0..4u64 {
+      let _ = self.rec.sent(
+        Time::from_nanos(i.saturating_mul(100_000)),
+        Space::Data,
+        info,
+      );
+    }
+    let _ = self.rec.handle_ack(
+      Time::from_nanos(20_000_000),
+      Space::Data,
+      ack_p3,
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    );
+    let _ = self.rec.handle_ack(
+      Time::from_nanos(21_000_000),
+      Space::Data,
+      ack_p0,
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    );
+
+    // Send `count` packets (PNs 4..4+count) spaced 5 us apart (<= 5 ms total),
+    // leaving PN 4 unacknowledged as an old hole in front.
+    for i in 0..self.count {
+      let t = Time::from_nanos(30_000_000u64.saturating_add((i as u64).saturating_mul(5_000)));
+      let _ = self.rec.sent(t, Space::Data, info);
+    }
+    let mut settled = 0u64;
+    let _ = self.rec.handle_ack(
+      Time::from_nanos(40_000_000),
+      Space::Data,
+      ack_hole,
+      Duration::ZERO,
+      true,
+      |_, _| {
+        settled = settled.saturating_add(1);
+      },
+    );
+    settled.wrapping_add(self.rec.in_flight())
+  }
 }
 
 /// Pre-reserved full-ring recovery benchmark harness with zero allocations

@@ -58,10 +58,17 @@ impl Reorder {
   }
 }
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+struct LateBursts {
+  length: u32,
+  per_mille: u16,
+  by: Duration,
+}
+
 /// Network impairment, queue-bound, and batching parameters.
 ///
 /// Defaults: 10 ms one-way delay, in order, nothing lost, MTU of 1,452 octets,
-/// unbounded queue, and each datagram delivered individually.
+/// unbounded queue, unlimited rate, and each datagram delivered individually.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
   delay: Range<Duration>,
@@ -73,6 +80,8 @@ pub struct Plan {
   gro: usize,
   max_queue: Option<usize>,
   reorder: Option<Reorder>,
+  rate: Option<u64>,
+  late_bursts: Option<LateBursts>,
   down: bool,
 }
 
@@ -95,6 +104,8 @@ impl Plan {
       gro: 1,
       max_queue: None,
       reorder: None,
+      rate: None,
+      late_bursts: None,
       down: false,
     }
   }
@@ -161,6 +172,38 @@ impl Plan {
   #[must_use]
   pub const fn with_reorder(mut self, reorder: Option<Reorder>) -> Self {
     self.reorder = reorder;
+    self
+  }
+
+  /// Sets the bottleneck link serialization rate in octets per second.
+  ///
+  /// Setting `0` disables rate limiting.
+  #[must_use]
+  pub const fn with_rate(mut self, octets_per_second: u64) -> Self {
+    self.rate = if octets_per_second == 0 {
+      None
+    } else {
+      Some(octets_per_second)
+    };
+    self
+  }
+
+  /// Delays whole bursts of `length` consecutive datagrams by `by` with
+  /// probability `per_mille` parts per thousand (`0..=1000`).
+  ///
+  /// Setting `length == 0`, `per_mille == 0`, or `by.is_zero()` disables burst
+  /// delays.
+  #[must_use]
+  pub const fn with_late_bursts(mut self, length: u32, per_mille: u16, by: Duration) -> Self {
+    self.late_bursts = if length == 0 || per_mille == 0 || by.is_zero() {
+      None
+    } else {
+      Some(LateBursts {
+        length,
+        per_mille,
+        by,
+      })
+    };
     self
   }
 
@@ -279,12 +322,20 @@ pub struct Line {
   forgotten: BTreeSet<SocketAddr>,
   queue: BinaryHeap<Reverse<Packet>>,
   reorder_state: BTreeMap<(SocketAddr, SocketAddr), ReorderDir>,
+  rate_free: BTreeMap<(SocketAddr, SocketAddr), Duration>,
+  burst_state: BTreeMap<(SocketAddr, SocketAddr), BurstDir>,
   seq: u64,
   sent: u64,
   lost: u64,
   queue_dropped: u64,
   delivered: u64,
   fingerprint: u64,
+}
+
+#[derive(Default)]
+struct BurstDir {
+  pos: u32,
+  late: bool,
 }
 
 #[derive(Default)]
@@ -312,6 +363,8 @@ impl Line {
       forgotten: BTreeSet::new(),
       queue: BinaryHeap::new(),
       reorder_state: BTreeMap::new(),
+      rate_free: BTreeMap::new(),
+      burst_state: BTreeMap::new(),
       seq: 0,
       sent: 0,
       lost: 0,
@@ -549,9 +602,41 @@ impl Line {
       payload[byte_idx] ^= 1u8 << bit_idx;
     }
 
-    let delay = self.sample_delay(&plan.delay);
-    let arrive_at = self.now.saturating_add(delay);
     let dir_key = (seen_from, delivered_to);
+    let depart_at = if let Some(rate) = plan.rate {
+      let free = self
+        .rate_free
+        .get(&dir_key)
+        .copied()
+        .unwrap_or(Duration::ZERO);
+      let start = self.now.max(free);
+      let tx_ns = u128::from(data.len() as u64)
+        .saturating_mul(1_000_000_000)
+        .checked_div(u128::from(rate))
+        .unwrap_or(0);
+      let tx_dur = Duration::from_nanos(u64::try_from(tx_ns).unwrap_or(u64::MAX));
+      let tx_end = start.saturating_add(tx_dur);
+      self.rate_free.insert(dir_key, tx_end);
+      tx_end
+    } else {
+      self.now
+    };
+
+    let mut delay = self.sample_delay(&plan.delay);
+    if let Some(burst) = plan.late_bursts {
+      let st = self.burst_state.entry(dir_key).or_default();
+      if st.pos == 0 {
+        st.late = self.rng.chance(burst.per_mille);
+      }
+      if st.late {
+        delay = delay.saturating_add(burst.by);
+      }
+      st.pos = st.pos.saturating_add(1);
+      if st.pos >= burst.length {
+        st.pos = 0;
+      }
+    }
+    let arrive_at = depart_at.saturating_add(delay);
 
     let pkt = Packet {
       arrive_at,

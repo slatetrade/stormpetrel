@@ -2349,6 +2349,56 @@ fn sec7_pace_below_2ms_rtt_bounds_burst_with_1ms_wake() {
   );
 }
 
+#[test]
+fn sec7_pace_retains_sub_octet_credit_under_rapid_polling() {
+  use super::super::pace::Pacer;
+
+  let window = 12_000u64;
+  let rtt = Duration::from_millis(100);
+  let d = 1_200u64;
+  let poll_ns = 12_700u64;
+  let duration_ns = if cfg!(miri) {
+    100_000_000u64
+  } else {
+    1_000_000_000u64
+  };
+
+  let mut pacer = Pacer::new(d);
+  // Drain the initial 10-datagram burst bucket at t = 0 so steady-state refill
+  // alone supplies every subsequent octet.
+  for _ in 0..10 {
+    assert!(pacer.check(Time::from_nanos(0), window, rtt, d).is_ok());
+    pacer.on_sent(Time::from_nanos(0), d, window, rtt, d);
+  }
+  assert!(pacer.check(Time::from_nanos(0), window, rtt, d).is_err());
+
+  let mut now_ns = poll_ns;
+  let mut sent = 0u64;
+  while now_ns <= duration_ns {
+    let now = Time::from_nanos(now_ns);
+    if pacer.check(now, window, rtt, d).is_ok() {
+      pacer.on_sent(now, d, window, rtt, d);
+      sent += d;
+    }
+    now_ns += poll_ns;
+  }
+
+  // Target rate: 1.25 * window / rtt = 150,000 octets/s (within 1%).
+  let expected = if cfg!(miri) { 15_000u64 } else { 150_000u64 };
+  let measured = if cfg!(miri) {
+    let _ = pacer.check(Time::from_nanos(duration_ns), window, rtt, d);
+    sent + pacer.tokens()
+  } else {
+    sent
+  };
+  let lo = expected * 99 / 100;
+  let hi = expected * 101 / 100;
+  assert!(
+    (lo..=hi).contains(&measured),
+    "paced octets {measured} outside 1% of {expected} ({lo}..={hi})"
+  );
+}
+
 // ---- Section 8: due ACK rules ----
 
 #[test]

@@ -392,6 +392,8 @@ jobs:
           shared-key: against-ubuntu-24.04
           save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: against
+      - name: Run against tests
+        run: cargo test --release --manifest-path against/Cargo.toml -- --test-threads=1
       - name: Run against benchmark suite, determinism proof and gate
         run: python3 against/run.py --jobs 4
       - name: Upload against readings and report

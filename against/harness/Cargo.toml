@@ -15,4 +15,5 @@ s2n-quic-core = "0.94"
 s2n-codec = "0.94"
 bytes = "1"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+ring = "0.17"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }

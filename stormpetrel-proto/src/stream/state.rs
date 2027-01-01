@@ -13,7 +13,7 @@ use crate::{
     Frame, MAX_STREAMS_LIMIT, MaxDataFrame, MaxStreamDataFrame, MaxStreamsFrame, ResetStreamFrame,
     StopSendingFrame, StreamDir,
   },
-  limits::Limits,
+  limits::{HANDSHAKE_MAX_ITEMS, Limits},
   recovery::Fate,
   stream::{
     control::{CTRL_RESET, CTRL_STOP, CTRL_STREAM_WINDOW, ControlRing, control_ring_memory},
@@ -370,9 +370,28 @@ impl<B, A: Allocator> Streams<B, A> {
   }
 
   #[inline]
-  pub(crate) fn has_new(&self, level: Level) -> bool {
+  fn can_write_crypto_new(&self, level: Level) -> bool {
     let c = self.crypto.get(level);
-    (!c.discarded && c.unsent_head != NONE) || (level == Level::Data && !self.ranks.is_empty())
+    !c.discarded && c.unsent_head != NONE && c.live_items < HANDSHAKE_MAX_ITEMS
+  }
+
+  #[inline]
+  fn can_write_stream_new(&self) -> bool {
+    let Some((_, place)) = self.ranks.front() else {
+      return false;
+    };
+    if self.live_data_items < self.limits.max_items() {
+      return true;
+    }
+    self
+      .stores
+      .get(place)
+      .is_some_and(|(_, s)| s.unsent_head == NONE && s.finish_called && !s.end_sent)
+  }
+
+  #[inline]
+  pub(crate) fn has_new(&self, level: Level) -> bool {
+    self.can_write_crypto_new(level) || (level == Level::Data && self.can_write_stream_new())
   }
 
   #[inline]
@@ -721,6 +740,11 @@ impl<B, A: Allocator> Streams<B, A> {
     true
   }
 
+  /// Discards all outbound and inbound CRYPTO state for `level`.
+  ///
+  /// `Recovery::discard` must be called before `Streams::discard` so every
+  /// in-flight item for `level` is settled before its chunk slots are cleared
+  /// and reused.
   pub(crate) fn discard(&mut self, level: Level) {
     if level == Level::Data {
       let target = CRYPTO_DATA;
@@ -746,6 +770,11 @@ impl<B, A: Allocator> Streams<B, A> {
     }
   }
 
+  /// Resets all application-data stream state after 0-RTT is rejected.
+  ///
+  /// `Recovery::discard` for `Space::Data` must be called before
+  /// `Streams::begin_again` so stale 0-RTT items are settled before chunk and
+  /// stream slots are cleared and reused for 1-RTT data.
   pub(crate) fn begin_again(&mut self) {
     self.chunks.clear_stream_chunks();
     let chunks = &self.chunks;

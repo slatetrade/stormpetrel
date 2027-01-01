@@ -2500,3 +2500,75 @@ fn recv_pool_reuses_empty_rows_and_free_all_wraps_from_row_head() {
   #[cfg(feature = "simulation")]
   s.check().unwrap();
 }
+
+#[test]
+fn has_new_reflects_item_budget_and_allows_front_end_only_stream() {
+  // 1. Data stream item budget (64): once all 64 live items are in use,
+  //    has_new(Data) becomes false even with unsent octets remaining, EXCEPT
+  //    when the front stream in rank order has only its End left.
+  let limits = Limits::new()
+    .with_max_items(64)
+    .with_max_send_octets(256 * 1024)
+    .with_max_crypto_octets(256 * 1024);
+  let mut s: Streams<Vec<u8>, Global> = Streams::new_in(true, limits, Global);
+  s.peer_limits(peer_limits_for(256 * 1024, 256 * 1024, 8, 8, None))
+    .unwrap();
+  let data_stream = s.open(StreamDir::Bidi).unwrap();
+  s.send(data_stream, vec![0xaa; 65 * 1_100]).unwrap();
+  assert!(s.has_new(Level::Data));
+
+  let mut items = Vec::new();
+  let mut pkt = [0u8; 1_200];
+  while s.has_new(Level::Data) {
+    let n = s.write_new(Level::Data, &mut pkt, |it| {
+      items.push(it);
+      true
+    });
+    assert!(n > 0, "has_new was true yet write_new wrote 0");
+  }
+  assert_eq!(items.len(), 64);
+  assert_eq!(s.live_data_items(), 64);
+  assert!(!s.has_new(Level::Data));
+  assert_eq!(s.write_new(Level::Data, &mut pkt, |_| true), 0);
+
+  // An End-only stream placed ahead of the blocked stream needs no item budget.
+  let fin_only = s.open(StreamDir::Bidi).unwrap();
+  s.set_rank(fin_only, crate::Rank::HIGHEST, false);
+  s.finish(fin_only).unwrap();
+  assert!(s.has_new(Level::Data));
+  let mut end_items = Vec::new();
+  let n_end = s.write_new(Level::Data, &mut pkt, |it| {
+    end_items.push(it);
+    true
+  });
+  assert!(n_end > 0);
+  assert_eq!(end_items.len(), 1);
+  assert!(matches!(end_items[0], Item::End(_)));
+  assert!(!s.has_new(Level::Data));
+
+  // Acknowledging one data item re-opens the budget and restores has_new.
+  s.settle(items[0], Fate::Acked);
+  assert!(s.has_new(Level::Data));
+
+  // 2. CRYPTO item budget (HANDSHAKE_MAX_ITEMS = 256): has_new(Handshake)
+  //    turns false once all 256 items are in use and returns true on ack.
+  s.write_crypto(Level::Handshake, vec![0xbb; 257 * 512])
+    .unwrap();
+  let mut crypto_items = Vec::new();
+  let mut cbuf = [0u8; 530];
+  let mut off = 0u64;
+  while s.has_new(Level::Handshake) {
+    let room = 1 + crate::varint::len_of(off) + 2 + 512;
+    let n = s.write_new(Level::Handshake, &mut cbuf[..room], |it| {
+      crypto_items.push(it);
+      true
+    });
+    assert!(n > 0, "has_new(Handshake) was true yet write_new wrote 0");
+    off += 512;
+  }
+  assert_eq!(crypto_items.len(), 256);
+  assert!(!s.has_new(Level::Handshake));
+  assert_eq!(s.write_new(Level::Handshake, &mut cbuf, |_| true), 0);
+  s.settle(crypto_items[0], Fate::Acked);
+  assert!(s.has_new(Level::Handshake));
+}

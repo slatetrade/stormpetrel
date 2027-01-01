@@ -110,11 +110,11 @@ pub const MARKS: &[&str] = &[
   "end.handshake_timeout",
   "end.keep_alive_owed",
   // 59..64: paths
-  "",
-  "",
-  "",
-  "",
-  "",
+  "paths.small_answer_address_only",
+  "paths.validation_back_to_last",
+  "paths.validation_lost",
+  "paths.probed_kept_under_flood",
+  "paths.client_packet_to_old_local",
   // 64..69: mtu
   "",
   "",
@@ -268,6 +268,16 @@ pub(crate) const MARK_END_CLOSING_TO_DRAINING: u128 = 1 << 56;
 pub(crate) const MARK_END_HANDSHAKE_TIMEOUT: u128 = 1 << 57;
 #[allow(dead_code)]
 pub(crate) const MARK_END_KEEP_ALIVE_OWED: u128 = 1 << 58;
+#[allow(dead_code)]
+pub(crate) const MARK_PATHS_SMALL_ANSWER_ADDRESS_ONLY: u128 = 1 << 59;
+#[allow(dead_code)]
+pub(crate) const MARK_PATHS_VALIDATION_BACK_TO_LAST: u128 = 1 << 60;
+#[allow(dead_code)]
+pub(crate) const MARK_PATHS_VALIDATION_LOST: u128 = 1 << 61;
+#[allow(dead_code)]
+pub(crate) const MARK_PATHS_PROBED_KEPT_UNDER_FLOOD: u128 = 1 << 62;
+#[allow(dead_code)]
+pub(crate) const MARK_PATHS_CLIENT_PACKET_TO_OLD_LOCAL: u128 = 1 << 63;
 
 /// Architecture-independent 64-bit FNV-1a state digester.
 ///

@@ -214,6 +214,13 @@ pub const WORKLOADS: &[Workload] = &[
     hi: 1_000,
     run: quic::end_opened_sent_1000,
   },
+  Workload {
+    name: "quic_paths_came_1000",
+    family: Family::Connection,
+    lo: 500,
+    hi: 1_000,
+    run: quic::paths_came_1000,
+  },
 ];
 
 /// One workload's pair of readings, in whatever unit the instrument works in.

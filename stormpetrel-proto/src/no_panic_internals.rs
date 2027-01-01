@@ -7,10 +7,12 @@ use std::alloc::Global;
 use crate::{
   cid::ConnectionId,
   connection::{
+    Path,
     config::Config,
     end::{End, Reason},
     ids::{IdFrame, Ids},
     parameters::{Eight, Seen, peers, remembered},
+    paths::{Origin, Outcome, Paths, Spot},
   },
   frame::{Frame, NewConnectionIdFrame, StreamDir, decode_frame},
   keys::{
@@ -834,4 +836,119 @@ pub fn end_packet_ops(
     acc = acc.wrapping_add(1);
   }
   acc.wrapping_add(end.0.state() as u64)
+}
+
+/// Opaque `Paths` wrapper constructed outside `#[no_panic]` shims and passed
+/// by mutable reference through `black_box`.
+pub struct NoPanicPaths(Paths);
+
+impl NoPanicPaths {
+  /// Constructs a `Paths` state machine for link-time panic-freedom verification.
+  pub fn new(is_client: bool, may_move: bool, local: SocketAddr, peer: SocketAddr) -> Self {
+    Self(Paths::new(
+      is_client,
+      may_move,
+      Path::new(local, peer),
+      false,
+    ))
+  }
+}
+
+/// Forwards to every per-datagram and per-packet `Paths` method.
+#[inline]
+pub fn paths_packet_ops(
+  paths: &mut NoPanicPaths,
+  now_ns: u64,
+  local: SocketAddr,
+  peer: SocketAddr,
+  octets: usize,
+  data: [u8; 8],
+  op: u8,
+) -> u64 {
+  let now = Time::from_nanos(now_ns);
+  let path = Path::new(local, peer);
+  let spot = match op & 3 {
+    0 => Spot::InUse,
+    1 => Spot::Last,
+    _ => Spot::Probed,
+  };
+  let mut acc = 0u64;
+  match op >> 2 {
+    0 => {
+      acc = acc.wrapping_add(match paths.0.came(&path, octets) {
+        Origin::Known(s) => s as u64,
+        Origin::Elsewhere => 10,
+        Origin::Refused => 20,
+      });
+    }
+    1 => paths.0.went(spot, octets),
+    2 => paths.0.validated(),
+    3 => paths.0.confirmed(),
+    4 => paths.0.forbid_moves(),
+    5 => {
+      acc = acc.wrapping_add(paths.0.question(&path, octets, data).unwrap_or(0));
+    }
+    6 => {
+      if let Some(a) = paths.0.answer(now, &data) {
+        acc = acc
+          .wrapping_add(a.spot as u64)
+          .wrapping_add(a.validation as u64)
+          .wrapping_add(u64::from(a.last_forgotten))
+          .wrapping_add(a.gone.unwrap_or(0));
+      }
+    }
+    7 => {
+      let existing = if paths.0.path(Spot::Last) == Some(&path) {
+        paths.0.theirs(Spot::Last)
+      } else if paths.0.path(Spot::Probed) == Some(&path) {
+        paths.0.theirs(Spot::Probed)
+      } else {
+        None
+      };
+      let id = existing.unwrap_or_else(|| u64::from(op));
+      let m = paths
+        .0
+        .moved(now, &path, octets, id, Duration::from_millis(500));
+      acc = acc
+        .wrapping_add(u64::from(m.is_back))
+        .wrapping_add(u64::from(m.is_port_only))
+        .wrapping_add(u64::from(m.left_validated))
+        .wrapping_add(m.gone.unwrap_or(0));
+    }
+    8 => {
+      if paths.0.may_change(&local) {
+        let m = paths.0.local_changed(local, u64::from(op));
+        acc = acc.wrapping_add(m.gone.unwrap_or(0));
+      }
+    }
+    9 => {
+      acc = acc.wrapping_add(paths.0.set_theirs(spot, Some(u64::from(op))).unwrap_or(0));
+    }
+    10 => {
+      if let Some(s) = paths.0.owed_alone(now) {
+        acc = acc.wrapping_add(s as u64);
+        if let Some(ans) = paths.0.answer_owed(s) {
+          acc = acc.wrapping_add(u64::from(ans[0]));
+          paths.0.answered(s);
+        }
+        if paths.0.owes_question(now, s) {
+          paths.0.asked(now, s, data, (op & 1) != 0);
+        }
+      }
+    }
+    _ => {
+      acc = acc.wrapping_add(match paths.0.handle_deadline(now) {
+        Outcome::Nothing => 0,
+        Outcome::Back { gone } => 1u64.wrapping_add(gone.unwrap_or(0)),
+        Outcome::LastGone { gone } => 2u64.wrapping_add(gone.unwrap_or(0)),
+        Outcome::Lost => 3,
+      });
+    }
+  }
+  acc
+    .wrapping_add(paths.0.allows(spot))
+    .wrapping_add(u64::from(paths.0.may_move()))
+    .wrapping_add(u64::from(paths.0.path(spot).is_some()))
+    .wrapping_add(paths.0.theirs(spot).unwrap_or(0))
+    .wrapping_add(paths.0.deadline().map_or(0, Time::as_nanos))
 }

@@ -1,12 +1,20 @@
 //! Benchmark hooks for private `recovery`, `received` and `keys` modules (W12 perf).
 //! Doc-hidden and exempt from semver.
 
-use core::time::Duration;
+use core::{
+  net::{IpAddr, Ipv4Addr, SocketAddr},
+  time::Duration,
+};
 use std::{alloc::Global, vec::Vec};
 
 use crate::{
   cid::ConnectionId,
-  connection::{end::End, ids::Ids},
+  connection::{
+    Path,
+    end::End,
+    ids::Ids,
+    paths::{Origin, Paths},
+  },
   frame::{
     AckFrame, AckRange, Frame, NewConnectionIdFrame, StreamDir, StreamFrame, decode_frame,
     encode_ack,
@@ -639,6 +647,61 @@ impl BenchEnd {
       self.end.sent(t1, true);
       if let Some(dl) = self.end.deadline(pto) {
         acc = acc.wrapping_add(dl.as_nanos());
+      }
+    }
+    acc
+  }
+}
+
+/// Zero-allocation `Paths::came` benchmark harness.
+pub struct BenchPaths {
+  paths: Paths,
+  samples: [Path; 4],
+}
+
+impl Default for BenchPaths {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl BenchPaths {
+  /// Creates a server `Paths` populated with `InUse`, `Last`, and `Probed` slots.
+  pub fn new() -> Self {
+    let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 443);
+    let peer_a = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 5001);
+    let peer_b = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)), 5002);
+    let peer_c = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3)), 5003);
+    let peer_d = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 4)), 5004);
+    let p_a = Path::new(local, peer_a);
+    let p_b = Path::new(local, peer_b);
+    let p_c = Path::new(local, peer_c);
+    let p_d = Path::new(local, peer_d);
+
+    let mut paths = Paths::new(false, true, p_a, true);
+    paths.confirmed();
+    let _ = paths.moved(Time::from_nanos(1), &p_b, 1_200, 1, Duration::from_secs(1));
+    let _ = paths.question(&p_c, 1_200, [7u8; 8]);
+    Self {
+      paths,
+      samples: [p_b, p_a, p_c, p_d],
+    }
+  }
+
+  /// Runs `n` `Paths::came` lookups cycling across `InUse`, `Last`, `Probed`,
+  /// and an unknown path.
+  #[inline]
+  pub fn run_came(&mut self, n: usize) -> u64 {
+    let mut acc = 0u64;
+    for i in 0..n {
+      if let Some(p) = self.samples.get(i & 3) {
+        let code = match self.paths.came(p, 1_200) {
+          Origin::Known(s) => s as u64,
+          Origin::Elsewhere => 10,
+          Origin::Refused => 20,
+        };
+        acc = acc.wrapping_add(code);
       }
     }
     acc

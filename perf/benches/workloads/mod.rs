@@ -30,6 +30,8 @@ pub enum Family {
   Streams,
   /// Packet protection, less the cryptography.
   Keys,
+  /// Endpoint lookup and admission state machines.
+  Endpoint,
 }
 
 impl Family {
@@ -40,6 +42,7 @@ impl Family {
       Self::Recovery => "recovery",
       Self::Streams => "streams",
       Self::Keys => "keys",
+      Self::Endpoint => "endpoint",
     }
   }
 }
@@ -194,6 +197,20 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 32,
     hi: 64,
     run: quic::open_1200,
+  },
+  Workload {
+    name: "quic_table_find_1000",
+    family: Family::Endpoint,
+    lo: 500,
+    hi: 1_000,
+    run: quic::table_find_1000,
+  },
+  Workload {
+    name: "quic_table_open_close_1000",
+    family: Family::Endpoint,
+    lo: 500,
+    hi: 1_000,
+    run: quic::table_open_close_1000,
   },
 ];
 

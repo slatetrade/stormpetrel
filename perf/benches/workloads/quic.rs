@@ -44,6 +44,7 @@ use std::hint::black_box;
 use stormpetrel_proto::{
   __bench::{
     BenchFullRing, BenchKeys, BenchReceived, BenchRecovery, BenchStreamRecv, BenchStreamSend,
+    BenchTable,
   },
   AckRange, ConnectionId, EncodedPacketNumber, EndpointRole, Frame, InitialHeader, LongHeader,
   LongHeaderKind, PacketNumberLen, ShortHeader, StreamFrame, TransportParameters,
@@ -522,5 +523,23 @@ pub(super) fn open_1200(n: usize, region: &mut Region<'_>) {
       acc = acc.wrapping_add(keys.open(black_box(at), black_box(&mut packet)));
     }
     black_box(acc);
+  });
+}
+
+pub(super) fn table_find_1000(n: usize, region: &mut Region<'_>) {
+  let bench = BenchTable::populated(10_000).expect("populated 10k table");
+  assert!(bench.run_find(10) > 0);
+
+  region(&mut || {
+    black_box(bench.run_find(black_box(n)));
+  });
+}
+
+pub(super) fn table_open_close_1000(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchTable::empty(64).expect("empty table");
+  assert_eq!(bench.run_open_close(4), 4);
+
+  region(&mut || {
+    black_box(bench.run_open_close(black_box(n)));
   });
 }

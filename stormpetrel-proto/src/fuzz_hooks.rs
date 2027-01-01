@@ -1286,7 +1286,122 @@ pub fn fuzz_mtu(_data: &[u8]) -> Result<(), &'static str> {
 }
 
 /// Fuzzes the endpoint connection ID and reset-token lookup table.
-pub fn fuzz_table(_data: &[u8]) -> Result<(), &'static str> {
+pub fn fuzz_table(data: &[u8]) -> Result<(), &'static str> {
+  use core::net::Ipv4Addr;
+  use std::alloc::Global;
+
+  use crate::{
+    endpoint::{
+      Handle,
+      table::{TOKENS_EACH, Table},
+    },
+    keys::ResetToken,
+  };
+
+  let Some((&cfg, mut rest)) = data.split_first() else {
+    return Ok(());
+  };
+  let most = u32::from(cfg & 0x1f).saturating_add(1);
+  let key = [cfg; 16];
+  let Ok(mut table) = Table::new_in(most, key, Global) else {
+    return Ok(());
+  };
+
+  let mut handles: [Option<Handle>; 16] = [None; 16];
+
+  let make_addr = |tag: u8| -> SocketAddr {
+    let port = 5_000u16.saturating_add(u16::from(tag & 0x07));
+    if (tag & 8) == 0 {
+      SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, (tag & 3).saturating_add(1))),
+        port,
+      )
+    } else {
+      SocketAddr::new(
+        IpAddr::V6(Ipv4Addr::new(192, 0, 2, (tag & 3).saturating_add(1)).to_ipv6_mapped()),
+        port,
+      )
+    }
+  };
+
+  while let Some((&op, tail)) = rest.split_first() {
+    let a = tail.first().copied().unwrap_or(0);
+    let b = tail.get(1).copied().unwrap_or(0);
+    let step = if tail.len() >= 2 { 2 } else { tail.len() };
+    rest = tail.get(step..).unwrap_or(&[]);
+
+    let slot_idx = usize::from(a & 0x0f);
+    let h = handles
+      .get(slot_idx)
+      .copied()
+      .flatten()
+      .unwrap_or_else(|| Handle::new(u32::from(a & 0x1f), u32::from(b & 3)));
+    let id_len = usize::from(b & 7).saturating_add(1);
+    let id_buf = [a, b, a ^ b, op, 1, 2, 3, 4];
+    let id_slice = id_buf.get(..id_len).unwrap_or(&[]);
+    let cid = ConnectionId::from_slice(id_slice).unwrap_or(ConnectionId::EMPTY);
+    let peer = make_addr(b);
+    let tok = ResetToken::new([a, b, a ^ b, 0x5a, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+
+    match op & 0x0f {
+      0 | 1 => {
+        if let Some(opened) = table.open()
+          && let Some(dst) = handles.get_mut(slot_idx)
+        {
+          *dst = Some(opened);
+        }
+      }
+      2 => {
+        let _ = table.close(h);
+      }
+      3 | 4 => {
+        let _ = table.add_id(h, &cid);
+      }
+      5 => {
+        let _ = table.remove_id(h, &cid);
+      }
+      6 | 7 => {
+        let _ = table.set_first(h, peer, &cid);
+      }
+      8 => {
+        let t2 = ResetToken::new([b; 16]);
+        let arr: [Option<ResetToken>; TOKENS_EACH] = match op >> 4 {
+          0 => [None, None, None],
+          1 => [Some(tok), None, None],
+          2 => [Some(tok), Some(t2), None],
+          _ => [Some(tok), Some(t2), Some(tok)],
+        };
+        table.set_tokens(h, arr);
+      }
+      9 => {
+        let _ = table.find_id(id_slice);
+      }
+      10 => {
+        let _ = table.find_first(peer, id_slice);
+      }
+      11 => {
+        let _ = table.find_token(&tok);
+      }
+      12 => {
+        table.set_note(h, u32::from(b));
+      }
+      13 => {
+        let _ = table.note(h);
+      }
+      _ => {
+        let _ = table.live();
+      }
+    }
+
+    #[cfg(feature = "simulation")]
+    {
+      if table.check().is_err() {
+        return Err("table invariant broken");
+      }
+      let _ = table.digest();
+      let _ = table.marks();
+    }
+  }
   Ok(())
 }
 

@@ -20,7 +20,14 @@ pub(crate) mod reset;
 pub(crate) mod retry;
 mod token;
 
-#[cfg(any(feature = "alloc", feature = "std"))]
+#[cfg(all(
+  any(feature = "alloc", feature = "std"),
+  any(
+    feature = "__alloc_gate",
+    feature = "__bench",
+    feature = "test-no-panic"
+  )
+))]
 pub(crate) mod hollow;
 
 #[cfg(any(test, fuzzing, feature = "simulation"))]

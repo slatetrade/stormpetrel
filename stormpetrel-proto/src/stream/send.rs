@@ -341,6 +341,34 @@ impl<B, A: Allocator> ChunkPool<B, A> {
     Some(old)
   }
 
+  /// Decrements `open` by `len` on a regular-stream chunk, freeing it when
+  /// `open` reaches `0`. Returns `Some(freed)` if `idx` was a live non-CRYPTO
+  /// chunk, or `None` if dead or CRYPTO.
+  #[inline]
+  pub(crate) fn ack_stream_chunk(&mut self, idx: u32, len: u16) -> Option<(u32, bool)> {
+    let i = usize::try_from(idx).ok()?;
+    let m = self.meta.as_mut().get_mut(i)?;
+    if !m.alive || crypto_level(m.stream).is_some() {
+      return None;
+    }
+    let owner = m.stream;
+    m.open = m.open.saturating_sub(u32::from(len));
+    if m.open > 0 {
+      return Some((owner, false));
+    }
+    let old_len = m.len;
+    *m = ChunkMeta {
+      next: self.free_head,
+      alive: false,
+      ..ChunkMeta::default()
+    };
+    self.free_head = idx;
+    let _ = self.bufs.take(i);
+    self.stream_chunks_used = self.stream_chunks_used.saturating_sub(1);
+    self.send_octets_used = self.send_octets_used.saturating_sub(u64::from(old_len));
+    Some((owner, true))
+  }
+
   /// Frees every alive chunk belonging to `crypto_place(level)`.
   pub(crate) fn clear_crypto_level(&mut self, level: Level) {
     let target = crypto_place(level);
@@ -435,6 +463,15 @@ impl<A: Allocator> WaitQueues<A> {
       q.take_all()?;
     }
     Ok(())
+  }
+
+  /// Returns `true` when `level`'s wait queue is already allocated to its bound.
+  #[inline]
+  pub(crate) fn is_at_bound(&self, level: Level) -> bool {
+    self
+      .queues
+      .get(level.index())
+      .is_some_and(|q| q.cap() >= q.most())
   }
 
   /// Ensures `level`'s wait queue has total capacity at least `min_cap`
@@ -555,6 +592,80 @@ pub(crate) const fn crypto_frame_len(offset: u64, data_len: usize) -> usize {
     .saturating_add(data_len)
 }
 
+#[inline]
+fn put_u8(cur: &mut &mut [u8], byte: u8) -> Option<()> {
+  let (dst, rest) = core::mem::take(cur).split_first_mut()?;
+  *dst = byte;
+  *cur = rest;
+  Some(())
+}
+
+#[inline]
+fn put_varint(cur: &mut &mut [u8], val: u64) -> Option<()> {
+  if val < 64 {
+    return put_u8(cur, val as u8);
+  }
+  put_varint_multi(cur, val)
+}
+
+#[inline]
+fn put_varint_multi(cur: &mut &mut [u8], val: u64) -> Option<()> {
+  if val < 16_384 {
+    let (dst, rest) = core::mem::take(cur).split_first_chunk_mut::<2>()?;
+    *dst = ((val as u16) | 0x4000).to_be_bytes();
+    *cur = rest;
+    Some(())
+  } else if val < 1_073_741_824 {
+    let (dst, rest) = core::mem::take(cur).split_first_chunk_mut::<4>()?;
+    *dst = ((val as u32) | 0x8000_0000).to_be_bytes();
+    *cur = rest;
+    Some(())
+  } else {
+    let (dst, rest) = core::mem::take(cur).split_first_chunk_mut::<8>()?;
+    *dst = (val | 0xc000_0000_0000_0000).to_be_bytes();
+    *cur = rest;
+    Some(())
+  }
+}
+
+/// Writes an explicit-length `STREAM` frame header (`0x08 | OFF | LEN | FIN`)
+/// followed by a single chunk payload slice directly into `out`.
+#[inline]
+pub(crate) fn encode_stream_frame_single<B: AsRef<[u8]>, A: Allocator>(
+  stream_id: u64,
+  offset: u64,
+  fin: bool,
+  pick: (u32, u32, usize),
+  chunks: &ChunkPool<B, A>,
+  out: &mut [u8],
+) -> Option<usize> {
+  if stream_id > varint::MAX || offset > varint::MAX {
+    return None;
+  }
+  let (chunk_idx, at, len) = pick;
+  let needed = stream_frame_len(stream_id, offset, len);
+  let mut cur = out.get_mut(..needed)?;
+  let src = chunks.slice(chunk_idx, at, len)?;
+  let mut frame_type = 0x08u8 | 0x02u8;
+  if offset != 0 {
+    frame_type |= 0x04u8;
+  }
+  if fin {
+    frame_type |= 0x01u8;
+  }
+  put_u8(&mut cur, frame_type)?;
+  put_varint(&mut cur, stream_id)?;
+  if offset != 0 {
+    put_varint(&mut cur, offset)?;
+  }
+  put_varint(&mut cur, len as u64)?;
+  if cur.len() != src.len() {
+    return None;
+  }
+  cur.copy_from_slice(src);
+  Some(needed)
+}
+
 /// Writes an explicit-length `STREAM` frame header (`0x08 | OFF | LEN | FIN`)
 /// followed by zero or more payload slices directly into `out`.
 pub(crate) fn encode_stream_frame_slices<B: AsRef<[u8]>, A: Allocator>(
@@ -570,9 +681,7 @@ pub(crate) fn encode_stream_frame_slices<B: AsRef<[u8]>, A: Allocator>(
     return None;
   }
   let needed = stream_frame_len(stream_id, offset, total_len);
-  if out.len() < needed {
-    return None;
-  }
+  let mut cur = out.get_mut(..needed)?;
   let mut frame_type = 0x08u8 | 0x02u8; // LEN always set so further frames can follow
   if offset != 0 {
     frame_type |= 0x04u8;
@@ -580,25 +689,20 @@ pub(crate) fn encode_stream_frame_slices<B: AsRef<[u8]>, A: Allocator>(
   if fin {
     frame_type |= 0x01u8;
   }
-  *out.get_mut(0)? = frame_type;
-  let mut pos = 1usize;
-  pos = pos.saturating_add(varint::encode(stream_id, out.get_mut(pos..)?).ok()?);
+  put_u8(&mut cur, frame_type)?;
+  put_varint(&mut cur, stream_id)?;
   if offset != 0 {
-    pos = pos.saturating_add(varint::encode(offset, out.get_mut(pos..)?).ok()?);
+    put_varint(&mut cur, offset)?;
   }
-  pos = pos.saturating_add(varint::encode(total_len as u64, out.get_mut(pos..)?).ok()?);
+  put_varint(&mut cur, total_len as u64)?;
   for &(chunk_idx, at, len) in picks {
     let n = usize::from(len);
     let src = chunks.slice(chunk_idx, at, n)?;
-    let end = pos.checked_add(n)?;
-    let dst = out.get_mut(pos..end)?;
-    if dst.len() != src.len() {
-      return None;
-    }
+    let (dst, rest) = core::mem::take(&mut cur).split_at_mut_checked(n)?;
     dst.copy_from_slice(src);
-    pos = end;
+    cur = rest;
   }
-  Some(pos)
+  Some(needed)
 }
 
 /// Writes a `CRYPTO` frame header (`0x06`) followed by payload slices directly into `out`.
@@ -613,25 +717,18 @@ pub(crate) fn encode_crypto_frame_slices<B: AsRef<[u8]>, A: Allocator>(
     return None;
   }
   let needed = crypto_frame_len(offset, total_len);
-  if out.len() < needed {
-    return None;
-  }
-  *out.get_mut(0)? = 0x06u8;
-  let mut pos = 1usize;
-  pos = pos.saturating_add(varint::encode(offset, out.get_mut(pos..)?).ok()?);
-  pos = pos.saturating_add(varint::encode(total_len as u64, out.get_mut(pos..)?).ok()?);
+  let mut cur = out.get_mut(..needed)?;
+  put_u8(&mut cur, 0x06u8)?;
+  put_varint(&mut cur, offset)?;
+  put_varint(&mut cur, total_len as u64)?;
   for &(chunk_idx, at, len) in picks {
     let n = usize::from(len);
     let src = chunks.slice(chunk_idx, at, n)?;
-    let end = pos.checked_add(n)?;
-    let dst = out.get_mut(pos..end)?;
-    if dst.len() != src.len() {
-      return None;
-    }
+    let (dst, rest) = core::mem::take(&mut cur).split_at_mut_checked(n)?;
     dst.copy_from_slice(src);
-    pos = end;
+    cur = rest;
   }
-  Some(pos)
+  Some(needed)
 }
 
 /// Computes maximum stream data payload bytes that fit into `room` for an

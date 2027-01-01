@@ -8,8 +8,8 @@ use crate::{
   stream::{
     send::{
       MAX_CRYPTO_ITEM_LEN, MAX_STREAM_ITEM_LEN, MIN_NEW_FRAME_ROOM, crypto_frame_len,
-      encode_crypto_frame_slices, encode_stream_frame_slices, max_crypto_payload,
-      max_stream_payload, stream_frame_len,
+      encode_crypto_frame_slices, encode_stream_frame_single, encode_stream_frame_slices,
+      max_crypto_payload, max_stream_payload, stream_frame_len,
     },
     types::{
       CryptoError, DatagramError, Held, Item, Level, NONE, SendError, StreamId, crypto_level,
@@ -392,18 +392,32 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
       let Some((rank, place)) = self.ranks.front() else {
         break;
       };
-      let places = self.data_places(MAX_COALESCED_PICKS);
-      if self.wait.ensure_cap(Level::Data, places).is_err() {
-        break;
+      if !self.wait.is_at_bound(Level::Data) {
+        let places = self.data_places(MAX_COALESCED_PICKS);
+        if self.wait.ensure_cap(Level::Data, places).is_err() {
+          break;
+        }
       }
-      let Some((id, s_copy)) = self.stores.get(place).map(|(id, s)| (id, *s)) else {
+      let Some((id, unsent_head, sent_end, queued_end, finish_called, end_sent, turns)) =
+        self.stores.get(place).map(|(id, s)| {
+          (
+            id,
+            s.unsent_head,
+            s.sent_end,
+            s.queued_end,
+            s.finish_called,
+            s.end_sent,
+            s.rank_links.turns,
+          )
+        })
+      else {
         self.ranks.remove(place, &mut self.stores);
         continue;
       };
       let rem = out.len().saturating_sub(pos);
-      if s_copy.unsent_head == NONE {
-        if s_copy.finish_called && !s_copy.end_sent {
-          if stream_frame_len(id.get(), s_copy.sent_end, 0) > rem || !item(Item::End(place)) {
+      if unsent_head == NONE {
+        if finish_called && !end_sent {
+          if stream_frame_len(id.get(), sent_end, 0) > rem || !item(Item::End(place)) {
             break;
           }
           if let Some((_, s)) = self.stores.get_mut(place) {
@@ -412,7 +426,7 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
           }
           if let Some(dst) = out.get_mut(pos..)
             && let Some(n) =
-              encode_stream_frame_slices(id.get(), s_copy.sent_end, true, 0, &[], &self.chunks, dst)
+              encode_stream_frame_slices(id.get(), sent_end, true, 0, &[], &self.chunks, dst)
           {
             pos = pos.saturating_add(n);
           }
@@ -424,12 +438,99 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
       if budget == 0 {
         break;
       }
-      let max_pay = max_stream_payload(id.get(), s_copy.sent_end, rem);
-      let unsent = s_copy.queued_end.saturating_sub(s_copy.sent_end);
+      let max_pay = max_stream_payload(id.get(), sent_end, rem);
+      let unsent = queued_end.saturating_sub(sent_end);
       if max_pay == 0 || (max_pay < MIN_NEW_FRAME_ROOM && unsent > (max_pay as u64)) {
         break;
       }
-      let (mut cur, mut next_end) = (s_copy.unsent_head, s_copy.sent_end);
+
+      // Single-chunk fast path: avoids zeroing the 32-slot coalescing array
+      // when the head chunk satisfies the frame on its own (emitting one or
+      // more <= MAX_STREAM_ITEM_LEN items from one contiguous chunk slice).
+      let head_single = self.chunks.get(unsent_head).and_then(|m| {
+        let avail = usize::try_from(m.len.saturating_sub(m.sent)).unwrap_or(0);
+        if avail > 0 && (avail >= max_pay || m.next == NONE) {
+          Some((m.sent, avail.min(max_pay), m.next))
+        } else {
+          None
+        }
+      });
+      if let Some((start_at, want, next_chunk)) = head_single {
+        let limit = MAX_COALESCED_PICKS.min(budget);
+        let (mut total, mut plen, mut refused) = (0usize, 0usize, false);
+        let mut cursor_at = start_at;
+        while plen < limit && total < want {
+          let piece = MAX_STREAM_ITEM_LEN.min(want.saturating_sub(total));
+          let Ok(piece_u16) = u16::try_from(piece) else {
+            break;
+          };
+          if !item(Item::Octets {
+            chunk: unsent_head,
+            at: cursor_at,
+            len: piece_u16,
+          }) {
+            refused = true;
+            break;
+          }
+          cursor_at = cursor_at.saturating_add(u32::from(piece_u16));
+          total = total.saturating_add(piece);
+          plen = plen.saturating_add(1);
+        }
+        if plen == 0 {
+          break;
+        }
+        let done = self.chunks.get_mut(unsent_head).is_some_and(|m| {
+          m.sent = cursor_at;
+          m.sent >= m.len
+        });
+        let cur = if done { next_chunk } else { unsent_head };
+        let next_end = sent_end.saturating_add(total as u64);
+        self.live_data_items = self.live_data_items.saturating_add(plen);
+        let mut fin = false;
+        if !refused && cur == NONE && finish_called && !end_sent {
+          if item(Item::End(place)) {
+            fin = true;
+          } else {
+            refused = true;
+          }
+        }
+        let added_refs = (plen as u32).saturating_add(u32::from(fin));
+        let still_new = self.stores.get_mut(place).is_some_and(|(_, s)| {
+          s.unsent_head = cur;
+          if cur == NONE {
+            s.unsent_tail = NONE;
+          }
+          s.sent_end = next_end;
+          s.refs = s.refs.saturating_add(added_refs);
+          if fin {
+            s.end_sent = true;
+          }
+          s.has_new_to_send()
+        });
+        if let Some(dst) = out.get_mut(pos..)
+          && let Some(n) = encode_stream_frame_single(
+            id.get(),
+            sent_end,
+            fin,
+            (unsent_head, start_at, total),
+            &self.chunks,
+            dst,
+          )
+        {
+          pos = pos.saturating_add(n);
+        }
+        if !still_new {
+          self.ranks.remove(place, &mut self.stores);
+        } else if turns {
+          self.ranks.rotate_front(rank, &mut self.stores);
+        }
+        if refused {
+          break;
+        }
+        continue;
+      }
+
+      let (mut cur, mut next_end) = (unsent_head, sent_end);
       let (picks, plen, total, mut refused) = self.pick_unsent_slices(
         &mut cur,
         &mut next_end,
@@ -443,7 +544,7 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
       }
       self.live_data_items = self.live_data_items.saturating_add(plen);
       let mut fin = false;
-      if !refused && cur == NONE && s_copy.finish_called && !s_copy.end_sent {
+      if !refused && cur == NONE && finish_called && !end_sent {
         if item(Item::End(place)) {
           fin = true;
         } else {
@@ -466,7 +567,7 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
       if let Some(dst) = out.get_mut(pos..)
         && let Some(n) = encode_stream_frame_slices(
           id.get(),
-          s_copy.sent_end,
+          sent_end,
           fin,
           total,
           picks.get(..plen).unwrap_or(&[]),
@@ -478,7 +579,7 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
       }
       if !still_new {
         self.ranks.remove(place, &mut self.stores);
-      } else if s_copy.rank_links.turns {
+      } else if turns {
         self.ranks.rotate_front(rank, &mut self.stores);
       }
       if refused {

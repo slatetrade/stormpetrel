@@ -1305,6 +1305,12 @@ impl<B, A: Allocator> Streams<B, A> {
   pub(crate) fn settle(&mut self, item: Item, fate: Fate) {
     match item {
       Item::Octets { chunk, len, .. } => {
+        if fate == Fate::Acked
+          && let Some((owner, chunk_freed)) = self.chunks.ack_stream_chunk(chunk, len)
+        {
+          self.finish_stream_octets_ack(owner, len, chunk_freed);
+          return;
+        }
         let Some(owner) = self.chunks.get(chunk).map(|m| m.stream) else {
           return;
         };
@@ -1379,14 +1385,11 @@ impl<B, A: Allocator> Streams<B, A> {
     }
   }
 
-  fn ack_stream_octets(&mut self, place: u32, chunk: u32, len: u16) {
+  #[inline]
+  fn finish_stream_octets_ack(&mut self, place: u32, len: u16, chunk_freed: bool) {
     self.live_data_items = self.live_data_items.saturating_sub(1);
-    let free_chunk = self.chunks.get_mut(chunk).is_some_and(|m| {
-      m.open = m.open.saturating_sub(u32::from(len));
-      m.open == 0
-    });
-    let chunk_freed = free_chunk && self.chunks.free(chunk).is_some();
     let mut finished = false;
+    let mut reclaimable = false;
     if let Some((_, s)) = self.stores.get_mut(place) {
       s.open_octets = s.open_octets.saturating_sub(u64::from(len));
       s.refs = s
@@ -1396,6 +1399,7 @@ impl<B, A: Allocator> Streams<B, A> {
         s.send_ended = true;
         finished = true;
       }
+      reclaimable = s.is_reclaimable();
     }
     if chunk_freed {
       self.maybe_fire_conn_room();
@@ -1403,7 +1407,17 @@ impl<B, A: Allocator> Streams<B, A> {
     if finished {
       self.raise_event(place, EVT_FINISHED);
     }
-    self.maybe_reclaim(place);
+    if reclaimable {
+      self.maybe_reclaim(place);
+    }
+  }
+
+  fn ack_stream_octets(&mut self, place: u32, chunk: u32, len: u16) {
+    let chunk_freed = self
+      .chunks
+      .ack_stream_chunk(chunk, len)
+      .is_some_and(|(_, freed)| freed);
+    self.finish_stream_octets_ack(place, len, chunk_freed);
   }
 }
 

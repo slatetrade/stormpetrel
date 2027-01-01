@@ -40,6 +40,8 @@ pub enum Family {
   Endpoint,
   /// Connection state machines.
   Connection,
+  /// Endpoint lookup, stranger handling, and admission state machines.
+  Endpoint,
 }
 
 impl Family {
@@ -54,6 +56,7 @@ impl Family {
       Self::Endpoint => "endpoint",
       Self::Endpoint => "endpoint",
       Self::Connection => "connection",
+      Self::Endpoint => "endpoint",
     }
   }
 }
@@ -257,6 +260,20 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 500,
     hi: 1_000,
     run: quic::mtu_acked_1000,
+  },
+  Workload {
+    name: "quic_nobody_reset_1000",
+    family: Family::Endpoint,
+    lo: 500,
+    hi: 1_000,
+    run: quic::nobody_reset_1000,
+  },
+  Workload {
+    name: "quic_destination_1000",
+    family: Family::Endpoint,
+    lo: 500,
+    hi: 1_000,
+    run: quic::destination_1000,
   },
 ];
 

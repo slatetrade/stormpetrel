@@ -6,7 +6,7 @@ use std::alloc::Global;
 
 use crate::{
   cid::ConnectionId,
-connection::{config::Config, end::{End, Reason}, ids::{IdFrame, Ids}, parameters::{Eight, Seen, peers, remembered}, paths::{Origin, Outcome, Paths, Spot}, mtu::{Change, Mtu}, Path}, frame::{Frame, NewConnectionIdFrame, StreamDir, decode_frame}, endpoint::{table::{Added, TOKENS_EACH, Table}, attempts::{AttemptLimits, Attempts, First, Judged, judge, write_refusal}, used::{NoTokens, TwoPeriods, UsedTokens}, Handle}, error::TransportError,
+connection::{config::Config, end::{End, Reason}, ids::{IdFrame, Ids}, parameters::{Eight, Seen, peers, remembered}, paths::{Origin, Outcome, Paths, Spot}, mtu::{Change, Mtu}, Path}, frame::{Frame, NewConnectionIdFrame, StreamDir, decode_frame}, endpoint::{table::{Added, TOKENS_EACH, Table}, attempts::{AttemptLimits, Attempts, First, Judged, judge, write_refusal}, used::{NoTokens, TwoPeriods, UsedTokens}, nobody::{Nobody, destination}, Handle}, error::TransportError,
   keys::{
     MAX_TOKEN_LEN, ResetToken, Token, TokenAges, TokenFor,
     hollow::{Hollow, HollowKeys},
@@ -1202,4 +1202,60 @@ pub fn mtu_packet_ops(
     }
   }
   acc.wrapping_add(u64::from(mtu.0.owed(now).unwrap_or(0)))
+}
+
+/// Opaque stranger-datagram responder for `#[no_panic]` link verification.
+pub struct NoPanicNobody(Nobody);
+
+impl Default for NoPanicNobody {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl NoPanicNobody {
+  /// Constructs a fresh stranger responder.
+  #[inline]
+  pub const fn new() -> Self {
+    Self(Nobody::new())
+  }
+}
+
+/// Forwards to `endpoint::nobody::destination`.
+#[inline]
+pub fn nobody_destination(datagram: &[u8], id_len: usize) -> usize {
+  match destination(datagram, id_len) {
+    Some(id) => id
+      .len()
+      .wrapping_add(usize::from(id.first().copied().unwrap_or(0)))
+      .wrapping_add(1),
+    None => 0,
+  }
+}
+
+/// Forwards to `Nobody::answer` over the opaque `Hollow` crypto backend.
+#[inline]
+pub fn nobody_answer(
+  nobody: &mut NoPanicNobody,
+  now_ns: u64,
+  datagram: &[u8],
+  id_len: usize,
+  seed: u8,
+  out: &mut [u8],
+) -> usize {
+  let mut s = seed;
+  nobody.0.answer(
+    Time::from_nanos(now_ns),
+    datagram,
+    id_len,
+    &Hollow,
+    |buf| {
+      for b in buf.iter_mut() {
+        s = s.wrapping_mul(31).wrapping_add(17);
+        *b = s;
+      }
+    },
+    out,
+  )
 }

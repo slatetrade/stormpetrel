@@ -12,13 +12,7 @@ use std::{
 };
 
 use crate::{
-  cid::ConnectionId,
-  connection::end::{End, Reason, State as EndState},
-  connection::ids::{IdFrame, Ids},
-  connection::{
-    config::Config,
-    parameters::{Eight, Seen, ours, peers, remembered},
-  },
+cid::{ConnectionId, MAX_CID_LEN}, connection::{end::{End, Reason, State as EndState}, ids::{IdFrame, Ids}, config::Config, parameters::{Eight, Seen, ours, peers, remembered}}, endpoint::{nobody::{MIN_VN_DATAGRAM_LEN, Nobody, destination}},
   error::TransportError,
   frame::{AckRange, EcnCounts, Frame, StreamDir, decode_frame, decode_payload, encode_ack},
   keys::{
@@ -29,7 +23,10 @@ use crate::{
     read_token, write_token,
   },
   limits::{CongestionAlgorithm, Limits},
-  packet::{InitialHeader, LongHeader, LongHeaderKind, PacketType, ShortHeader, decode_packet},
+  packet::{
+    InitialHeader, LongHeader, LongHeaderKind, PacketType, ProtectedPacket, ShortHeader, VERSION_1,
+    VERSION_NEGOTIATION, decode_packet,
+  },
   packet_number::{EncodedPacketNumber, PacketNumberLen},
   received::{EcnCodepoint, Received, Space},
   recovery::{Fate, Recovery, Room, Sent, View},
@@ -1954,7 +1951,127 @@ pub fn fuzz_table(data: &[u8]) -> Result<(), &'static str> {
 }
 
 /// Fuzzes endpoint stranger handling (Version Negotiation and stateless resets).
-pub fn fuzz_nobody(_data: &[u8]) -> Result<(), &'static str> {
+pub fn fuzz_nobody(data: &[u8]) -> Result<(), &'static str> {
+  let mut cur = Cursor::new(data);
+  let crypto = Plain::new(0x3a);
+  let mut nobody = Nobody::new();
+  let mut now_ns = 0u64;
+  let mut out = [0u8; 600];
+
+  while let Some(op) = cur.u8() {
+    let dt_ms = u64::from(op & 0x1f);
+    now_ns = now_ns.saturating_add(dt_ms.saturating_mul(1_000_000));
+    let now = Time::from_nanos(now_ns);
+    let Some(id_len_raw) = cur.u8() else { break };
+    let id_len = usize::from(id_len_raw & 0x1f);
+    let Some(out_cap_raw) = cur.u8() else { break };
+    let out_cap = usize::from(out_cap_raw).saturating_mul(3).min(out.len());
+    let Some(len_lo) = cur.u8() else { break };
+    let mut dgram_len = usize::from(len_lo);
+    if (op & 0x80) != 0 {
+      dgram_len = dgram_len.saturating_add(MIN_VN_DATAGRAM_LEN);
+    }
+    let Some(seed) = cur.u8() else { break };
+
+    // Build a bounded datagram from remaining fuzz bytes (padded with seed when >= 1200).
+    let mut dgram = Vec::with_capacity(dgram_len);
+    let take = dgram_len.min(64);
+    for _ in 0..take {
+      let Some(b) = cur.u8() else { break };
+      dgram.push(b);
+    }
+    if dgram.len() < dgram_len {
+      dgram.resize(dgram_len, seed);
+    }
+
+    let dest = destination(&dgram, id_len);
+    if let Some(&first) = dgram.first()
+      && (first & 0x80) == 0
+      && id_len > MAX_CID_LEN
+      && dest.is_some()
+    {
+      return Err("destination accepted short-header id_len > MAX_CID_LEN");
+    }
+
+    let mut draw_state = seed;
+    let Some(out_slice) = out.get_mut(..out_cap) else {
+      continue;
+    };
+    let written = nobody.answer(
+      now,
+      &dgram,
+      id_len,
+      &crypto,
+      |buf| {
+        for b in buf.iter_mut() {
+          draw_state = draw_state.wrapping_mul(31).wrapping_add(17);
+          *b = draw_state;
+        }
+      },
+      out_slice,
+    );
+    if written > out_cap || written > dgram.len() {
+      return Err("Nobody::answer exceeded output or input length");
+    }
+    if written > 0 {
+      let Some(reply) = out_slice.get(..written) else {
+        return Err("Nobody::answer slice out of bounds");
+      };
+      let Some(&first) = dgram.first() else {
+        return Err("Nobody::answer replied to empty datagram");
+      };
+      if (first & 0x80) != 0 {
+        let Ok((consumed, ProtectedPacket::VersionNegotiation(vn))) = decode_packet(reply, id_len)
+        else {
+          return Err("Nobody::answer produced invalid Version Negotiation");
+        };
+        if consumed != written {
+          return Err("Nobody::answer VN trailing bytes");
+        }
+        let mut vers_count = 0usize;
+        let mut saw_v1 = false;
+        let mut first_ver = 0u32;
+        for v in vn.supported_versions() {
+          if vers_count == 0 {
+            first_ver = v;
+          }
+          if v == VERSION_1 {
+            saw_v1 = true;
+          }
+          vers_count = vers_count.saturating_add(1);
+        }
+        if vers_count != 2 || !saw_v1 || (first_ver & 0x0f0f_0f0f) != 0x0a0a_0a0a {
+          return Err("Nobody::answer VN versions invalid");
+        }
+        if let Some(ver_bytes) = dgram.get(1..5)
+          && let Ok(arr) = <[u8; 4]>::try_from(ver_bytes)
+        {
+          let client_ver = u32::from_be_bytes(arr);
+          if client_ver == VERSION_NEGOTIATION || client_ver == VERSION_1 || first_ver == client_ver
+          {
+            return Err("Nobody::answer violated VN version rule");
+          }
+        }
+      } else {
+        if (first & 0x40) == 0 {
+          return Err("Nobody::answer replied to short header without QUIC bit");
+        }
+        if written >= dgram.len() {
+          return Err("Nobody::answer reset not strictly shorter than question");
+        }
+        if let Some(&r0) = reply.first()
+          && (r0 & 0xc0) != 0x40
+        {
+          return Err("Nobody::answer reset first byte invalid");
+        }
+      }
+    }
+
+    #[cfg(feature = "simulation")]
+    if nobody.check().is_err() {
+      return Err("Nobody::check failed");
+    }
+  }
   Ok(())
 }
 

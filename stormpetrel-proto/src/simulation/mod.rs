@@ -128,11 +128,11 @@ pub const MARKS: &[&str] = &[
   "table.first_replaced",
   "table.probe_collision_step",
   // 74..79: nobody
-  "",
-  "",
-  "",
-  "",
-  "",
+  "nobody.version_negotiation",
+  "nobody.grease_collision_flipped",
+  "nobody.short_vn_dropped",
+  "nobody.reset_rate_limited",
+  "nobody.reset_unwritable",
   // 79..84: attempts
   "attempts.rejected_no_room",
   "attempts.more_rejected",
@@ -308,6 +308,18 @@ pub(crate) const MARK_MTU_PROBE_RETRIED: u128 = 1 << 66;
 pub(crate) const MARK_MTU_REPROBE_AFTER_AGAIN: u128 = 1 << 67;
 #[allow(dead_code)]
 pub(crate) const MARK_MTU_PROBE_ORPHANED_CLEARED: u128 = 1 << 68;
+#[allow(dead_code)]
+pub(crate) const MARK_NOBODY_SHIFT: u32 = 74;
+#[allow(dead_code)]
+pub(crate) const MARK_NOBODY_VERSION_NEGOTIATION: u8 = 1 << 0;
+#[allow(dead_code)]
+pub(crate) const MARK_NOBODY_GREASE_COLLISION_FLIPPED: u8 = 1 << 1;
+#[allow(dead_code)]
+pub(crate) const MARK_NOBODY_SHORT_VN_DROPPED: u8 = 1 << 2;
+#[allow(dead_code)]
+pub(crate) const MARK_NOBODY_RESET_RATE_LIMITED: u8 = 1 << 3;
+#[allow(dead_code)]
+pub(crate) const MARK_NOBODY_RESET_UNWRITABLE: u8 = 1 << 4;
 
 /// Architecture-independent 64-bit FNV-1a state digester.
 ///

@@ -163,4 +163,18 @@ mod gate {
     );
     assert!(bound > 0 && cursor.get() <= ARENA_BYTES);
   }
+
+  #[test]
+  fn probe_returns_false_when_empty_ring_allocator_refuses() {
+    let cursor = Cell::new(0usize);
+    let allocs = Cell::new(0usize);
+    let empty_arena = StaticArena {
+      base: ptr::without_provenance_mut(ARENA_ALIGN),
+      cap: 0,
+      cursor: &cursor,
+      allocs: &allocs,
+    };
+    assert!(stormpetrel_proto::__alloc_gate::probe_refuses_when_empty_ring_oom(empty_arena));
+    assert_eq!(allocs.get(), 0);
+  }
 }

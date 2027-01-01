@@ -179,6 +179,7 @@ struct InSpace<T, A: Allocator> {
   quiet: Option<(u64, Time, bool)>,
   marked: u64,
   counted: EcnCounts,
+  discarded: bool,
 }
 
 impl<T: Copy + Default, A: Allocator> InSpace<T, A> {
@@ -199,6 +200,7 @@ impl<T: Copy + Default, A: Allocator> InSpace<T, A> {
       quiet: None,
       marked: 0,
       counted: EcnCounts::ZERO,
+      discarded: false,
     }
   }
 
@@ -355,6 +357,9 @@ pub(crate) struct Recovery<T: Copy + Default, A: Allocator = Global> {
   datagram: u64,
   peer_max_ack_delay: Duration,
   in_flight: u64,
+  round_start: Option<Time>,
+  most_in_flight: u64,
+  prev_most_in_flight: u64,
   has_sent: bool,
   has_rtt_sample: bool,
   first_rtt_sample: Option<Time>,
@@ -367,6 +372,7 @@ pub(crate) struct Recovery<T: Copy + Default, A: Allocator = Global> {
   ecn_capable: bool,
   ecn_validated: bool,
   ecn_pto_count: u8,
+  old_path_until: Option<Time>,
   last_now: Option<Time>,
   congestion: Congestion,
   pace: Pacer,
@@ -403,6 +409,9 @@ impl<T: Copy + Default, A: Allocator + Clone> Recovery<T, A> {
       datagram: INITIAL_DATAGRAM,
       peer_max_ack_delay: DEFAULT_PEER_MAX_ACK_DELAY,
       in_flight: 0,
+      round_start: None,
+      most_in_flight: 0,
+      prev_most_in_flight: 0,
       has_sent: false,
       has_rtt_sample: false,
       first_rtt_sample: None,
@@ -415,6 +424,7 @@ impl<T: Copy + Default, A: Allocator + Clone> Recovery<T, A> {
       ecn_capable: true,
       ecn_validated: false,
       ecn_pto_count: 0,
+      old_path_until: None,
       last_now: None,
       congestion: Congestion::new(limits.congestion(), INITIAL_DATAGRAM),
       pace: Pacer::new(INITIAL_DATAGRAM),
@@ -462,6 +472,9 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
 
   fn reset_path_state(&mut self) {
     self.in_flight = 0;
+    self.round_start = None;
+    self.most_in_flight = 0;
+    self.prev_most_in_flight = 0;
     self.has_rtt_sample = false;
     self.first_rtt_sample = None;
     self.latest_rtt = Duration::ZERO;
@@ -549,6 +562,13 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
 
   #[cfg(test)]
   #[inline]
+  pub(crate) fn ring_capacities(&self, space: Space) -> (usize, usize) {
+    let sp = self.space(space);
+    (sp.packets.capacity(), sp.items.capacity())
+  }
+
+  #[cfg(test)]
+  #[inline]
   pub(crate) const fn ssthresh(&self) -> u64 {
     self.congestion.ssthresh()
   }
@@ -598,7 +618,9 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
   }
 
   /// Reserves room for one more item in the packet being assembled for `space`
-  /// (at most 255). Must be called before writing the corresponding frame.
+  /// (at most 255). Must be called before writing the corresponding frame. If
+  /// the packet is not sent, call [`cancel_pending`](Self::cancel_pending) to
+  /// return every pending item as [`Fate::Lost`].
   pub(crate) fn item(&mut self, space: Space, item: T) -> bool {
     let sp = self.space_mut(space);
     if sp.pending_items == u8::MAX || !sp.packets.has_places(1) || !sp.items.has_places(1) {
@@ -613,6 +635,28 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     sp.items_tail = sp.items_tail.wrapping_add(1);
     sp.pending_items = sp.pending_items.saturating_add(1);
     true
+  }
+
+  /// Returns every item reserved by [`item`](Self::item) for an unsent packet
+  /// in `space` as [`Fate::Lost`], restoring the item ring to its state before
+  /// those reservations.
+  pub(crate) fn cancel_pending(&mut self, space: Space, mut settle: impl FnMut(T, Fate)) {
+    let sp = self.space_mut(space);
+    let count = usize::from(sp.pending_items);
+    if count == 0 {
+      return;
+    }
+    let base = sp.pending_first.wrapping_sub(sp.items_head) as usize;
+    for k in 0..count {
+      if let Some(&item) = sp.items.get(base.saturating_add(k)) {
+        settle(item, Fate::Lost);
+      }
+    }
+    for _ in 0..count {
+      let _ = sp.items.pop_back();
+    }
+    sp.items_tail = sp.pending_first;
+    sp.pending_items = 0;
   }
 
   /// Records a transmitted packet in `space` and returns its packet number.
@@ -670,6 +714,15 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       if in_flight {
         let size = u64::from(info.size);
         self.in_flight = self.in_flight.saturating_add(size);
+        if self
+          .round_start
+          .is_none_or(|start| now.since(start) >= self.smoothed_rtt)
+        {
+          self.round_start = Some(now);
+          self.prev_most_in_flight = self.most_in_flight;
+          self.most_in_flight = 0;
+        }
+        self.most_in_flight = self.most_in_flight.max(self.in_flight);
         let window = self.congestion.window();
         self
           .pace
@@ -697,18 +750,22 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       self.congestion.clear_idle(now);
       return Room::Window;
     }
-    if let Some(until) = self
+    let bucket = match self
       .pace
       .check(now, base_window, self.smoothed_rtt, self.datagram)
     {
-      #[cfg(feature = "simulation")]
-      {
-        self.marks |= MARK_RECOVERY_PACER_THROTTLED;
+      Ok(tokens) => tokens,
+      Err(until) => {
+        #[cfg(feature = "simulation")]
+        {
+          self.marks |= MARK_RECOVERY_PACER_THROTTLED;
+        }
+        self.congestion.clear_idle(now);
+        return Room::Pace(until);
       }
-      self.congestion.clear_idle(now);
-      return Room::Pace(until);
-    }
-    Room::Octets(eff_window.saturating_sub(self.in_flight))
+    };
+    let win_room = eff_window.saturating_sub(self.in_flight);
+    Room::Octets(win_room.min(bucket).max(self.datagram))
   }
 
   /// Marks the sender as idle (had room to send, but no data available).
@@ -718,10 +775,22 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
   }
 
   /// Prepares `space` before sending an owed PTO probe.
-  pub(crate) fn probe(&mut self, space: Space, waits: bool, mut settle: impl FnMut(T, Fate)) {
+  ///
+  /// Returns `true` when `space` has room for at least one packet record and
+  /// one item, or `false` if the ring is empty and the allocator refused to
+  /// grow it (in which case the caller must not send a probe in `space`).
+  #[must_use]
+  pub(crate) fn probe(
+    &mut self,
+    space: Space,
+    waits: bool,
+    mut settle: impl FnMut(T, Fate),
+  ) -> bool {
+    let mut has_room = false;
     loop {
       let sp = self.space_mut(space);
       if sp.packets.has_places(1) && sp.items.has_places(1) {
+        has_room = true;
         break;
       }
       let Some(&front) = sp.packets.get(0) else {
@@ -746,9 +815,12 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       }
       self.space_mut(space).drain_settled();
     }
+    if !has_room {
+      return false;
+    }
 
     if waits {
-      return;
+      return true;
     }
     let mut stole = false;
     let sp = self.space_mut(space);
@@ -788,6 +860,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     }
     #[cfg(not(feature = "simulation"))]
     let _ = stole;
+    true
   }
 
   /// Processes an incoming `ACK` frame in `space` (RFC 9002 Appendix A.7,
@@ -955,13 +1028,13 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
 
     // 4. ECN validation (RFC 9000 §13.4.2), only when largest_acked rose.
     if raised_largest {
-      self.process_ecn(
-        now,
-        space,
-        ack.ecn(),
-        newly_acked_marked,
-        newest_acked_current_path,
-      );
+      let ecn_sent_at = match (newest_acked_current_path, largest_newly_acked_at) {
+        (Some(a), Some((b, true))) => Some(a.max(b)),
+        (Some(a), _) => Some(a),
+        (None, Some((b, true))) => Some(b),
+        (None, _) => None,
+      };
+      self.process_ecn(now, space, ack.ecn(), newly_acked_marked, ecn_sent_at);
     }
 
     // 5. Time-threshold losses (with the updated RTT), congestion event, then
@@ -999,7 +1072,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     #[cfg(not(feature = "simulation"))]
     let _ = time_threshold_lost;
     if any_lost {
-      self.settle_lost(now, space, end_idx, true, &mut settle);
+      self.settle_lost(now, space, end_idx, Some((ack, prev_largest)), &mut settle);
     }
 
     // 6. Settle newly acknowledged records and grow the congestion window.
@@ -1023,7 +1096,18 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
           if pkt.has(FLAG_IN_FLIGHT) && pkt.has(FLAG_CURRENT_PATH) {
             let size = u64::from(pkt.size);
             self.in_flight = self.in_flight.saturating_sub(size);
-            self.congestion.on_ack(size, pkt.at, now, self.smoothed_rtt);
+            let used = self.most_in_flight.max(self.prev_most_in_flight);
+            let window = self.congestion.window();
+            let underused = if window < self.congestion.ssthresh() {
+              window >= used.saturating_mul(2)
+            } else {
+              used.saturating_add(self.datagram) <= window
+            };
+            if underused {
+              self.congestion.on_unused_ack(now);
+            } else {
+              self.congestion.on_ack(size, pkt.at, now, self.smoothed_rtt);
+            }
           }
         }
       }
@@ -1095,7 +1179,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     space: Space,
     ecn: Option<EcnCounts>,
     newly_acked_marked: u64,
-    newest_acked_current_path: Option<Time>,
+    ecn_sent_at: Option<Time>,
   ) {
     let Some(counts) = ecn else {
       if self.ecn_capable && newly_acked_marked > 0 {
@@ -1142,14 +1226,23 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     if newly_acked_marked > 0 {
       self.ecn_validated = true;
     }
-    if d_ce > 0
-      && let Some(sent_at) = newest_acked_current_path
-    {
-      #[cfg(feature = "simulation")]
+    if d_ce > 0 {
+      let in_old_path_window = self.old_path_until.is_some_and(|until| now < until);
+      if in_old_path_window && d_ect0 >= newly_acked_marked {
+        // Old-path CE counts may still arrive within three old-path PTOs; act
+        // only when fewer ECT(0) marks returned than current-path marked
+        // packets newly acknowledged (RFC 9000 §9.4).
+      } else if let Some(sent_at) = ecn_sent_at {
+        #[cfg(feature = "simulation")]
+        {
+          self.marks |= MARK_RECOVERY_ECN_CE_CONGESTION;
+        }
+        self.congestion.on_congestion_event(sent_at, now);
+      } else if !in_old_path_window
+        && let Ok(kept) = EcnCounts::new(counts.ect0(), counts.ect1(), prev.ecn_ce())
       {
-        self.marks |= MARK_RECOVERY_ECN_CE_CONGESTION;
+        self.space_mut(space).counted = kept;
       }
-      self.congestion.on_congestion_event(sent_at, now);
     }
   }
 
@@ -1172,17 +1265,64 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     now: Time,
     space: Space,
     end_idx: usize,
-    check_persistent: bool,
+    persistent_ack: Option<(&AckFrame<'_>, Option<u64>)>,
     settle: &mut impl FnMut(T, Fate),
   ) {
-    let pc_duration = self
-      .base_pto()
-      .saturating_add(self.peer_max_ack_delay)
-      .saturating_mul(PERSISTENT_CONGESTION_THRESHOLD);
-    let first_sample = self.first_rtt_sample;
-    let mut newest_lost_for_cc: Option<Time> = None;
-    let mut run_first_at: Option<Time> = None;
     let mut persistent = false;
+    if let (Some((ack, prev_largest)), Some(first_sample)) = (persistent_ack, self.first_rtt_sample)
+    {
+      let pc_duration = self
+        .base_pto()
+        .saturating_add(self.peer_max_ack_delay)
+        .saturating_mul(PERSISTENT_CONGESTION_THRESHOLD);
+      let mut run_last_at: Option<Time> = None;
+      let mut run_prev_pn: Option<u64> = None;
+      let mut ranges = ack.ranges();
+      let mut cur_range = ranges.next();
+
+      for idx in (0..end_idx).rev() {
+        let Some(&pkt) = self.space(space).packets.get(idx) else {
+          break;
+        };
+        if let Some(hi_pn) = run_prev_pn {
+          while cur_range.is_some_and(|r| r.smallest() >= hi_pn) {
+            cur_range = ranges.next();
+          }
+          let acked_between = cur_range.is_some_and(|r| r.largest() > pkt.number)
+            || prev_largest.is_some_and(|pl| pkt.number < pl && pl < hi_pn);
+          if acked_between {
+            run_last_at = None;
+            run_prev_pn = None;
+          }
+        }
+        if pkt.has(FLAG_JUST_LOST) {
+          if pkt.has(FLAG_ELICITING)
+            && pkt.has(FLAG_CURRENT_PATH)
+            && !pkt.has(FLAG_PATH_PROBE)
+            && pkt.at > first_sample
+          {
+            match run_last_at {
+              None => {
+                run_last_at = Some(pkt.at);
+                run_prev_pn = Some(pkt.number);
+              }
+              Some(last_at) => {
+                if last_at.since(pkt.at) > pc_duration {
+                  persistent = true;
+                  break;
+                }
+                run_prev_pn = Some(pkt.number);
+              }
+            }
+          }
+        } else if pkt.has(FLAG_SETTLED) || pkt.has(FLAG_JUST_ACKED) {
+          run_last_at = None;
+          run_prev_pn = None;
+        }
+      }
+    }
+
+    let mut newest_lost_for_cc: Option<Time> = None;
 
     for idx in 0..end_idx {
       let Some(&pkt) = self.space(space).packets.get(idx) else {
@@ -1206,23 +1346,6 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
             newest_lost_for_cc = Some(newest_lost_for_cc.map_or(pkt.at, |prev| prev.max(pkt.at)));
           }
         }
-        if check_persistent
-          && pkt.has(FLAG_ELICITING)
-          && pkt.has(FLAG_CURRENT_PATH)
-          && !pkt.has(FLAG_PATH_PROBE)
-          && first_sample.is_some_and(|first| pkt.at > first)
-        {
-          match run_first_at {
-            None => run_first_at = Some(pkt.at),
-            Some(first_at) if pkt.at.since(first_at) > pc_duration => persistent = true,
-            Some(_) => {}
-          }
-        }
-      } else if pkt.has(FLAG_SETTLED) || pkt.has(FLAG_JUST_ACKED) {
-        // An ACK-only packet acknowledged between two losses has no record here,
-        // so persistent congestion can collapse the window too early and never
-        // too late; RFC 9002 §7.6.2 allows that much.
-        run_first_at = None;
       }
     }
 
@@ -1358,13 +1481,16 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     if view.confirmed {
       return Owed { counts: [0, 0, 2] };
     }
-    let [k_init, k_hs, _] = view.keys;
+    let [k_init, k_hs, k_data] = view.keys;
     let [w_init, w_hs] = view.waiting;
     let has_init = k_init && (self.space(Space::Initial).eliciting > 0 || w_init.is_some());
     let has_hs = k_hs && (self.space(Space::Handshake).eliciting > 0 || w_hs.is_some());
+    let has_data = view.client && k_data && self.space(Space::Data).eliciting > 0;
     match (has_init, has_hs) {
       (true, true) => Owed { counts: [1, 1, 0] },
+      (true, false) if has_data => Owed { counts: [1, 0, 1] },
       (true, false) => Owed { counts: [2, 0, 0] },
+      (false, true) if has_data => Owed { counts: [0, 1, 1] },
       (false, true) => Owed { counts: [0, 2, 0] },
       (false, false) if k_hs => Owed { counts: [0, 1, 0] },
       (false, false) if k_init => Owed { counts: [1, 0, 0] },
@@ -1419,7 +1545,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     #[cfg(not(feature = "simulation"))]
     let _ = (pkt_threshold_lost, time_threshold_lost);
     if any_lost {
-      self.settle_lost(now, space, end_idx, false, settle);
+      self.settle_lost(now, space, end_idx, None, settle);
     }
     self.space_mut(space).drain_settled();
   }
@@ -1432,9 +1558,15 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.in_flight = self.in_flight.saturating_sub(removed);
     if space != Space::Data {
       let sp = self.space_mut(space);
+      let already_discarded = sp.discarded;
+      sp.discarded = true;
       sp.largest_acked = None;
       sp.skipped = None;
-      self.pto_count = 0;
+      sp.packets.release();
+      sp.items.release();
+      if !already_discarded {
+        self.pto_count = 0;
+      }
     } else {
       self.quiet_marks.clear();
     }
@@ -1450,8 +1582,10 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       let sp = self.space_mut(space);
       let _ = sp.clear_with_fate(Fate::Lost, &mut settle);
       sp.largest_acked = None;
+      sp.discarded = false;
     }
     self.handshake_acked = false;
+    self.old_path_until = None;
     self.reset_path_state();
   }
 
@@ -1462,6 +1596,12 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     {
       self.marks |= MARK_RECOVERY_NEW_PATH_RESET;
     }
+    let old_pto = self.base_pto().saturating_add(self.peer_max_ack_delay);
+    let until = self
+      .last_now
+      .unwrap_or(Time::from_nanos(0))
+      .saturating_add(old_pto.saturating_mul(3));
+    self.old_path_until = Some(self.old_path_until.map_or(until, |prev| prev.max(until)));
     for sp in &mut self.spaces {
       for idx in 0..sp.packets.len() {
         if let Some(slot) = sp.packets.get_mut(idx) {
@@ -1592,6 +1732,9 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     h.write_u64(self.datagram);
     h.write_duration(self.peer_max_ack_delay);
     h.write_u64(self.in_flight);
+    h.write_opt_time(self.round_start);
+    h.write_u64(self.most_in_flight);
+    h.write_u64(self.prev_most_in_flight);
     h.write_bool(self.has_sent);
     h.write_bool(self.has_rtt_sample);
     h.write_opt_time(self.first_rtt_sample);
@@ -1604,6 +1747,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     h.write_bool(self.ecn_capable);
     h.write_bool(self.ecn_validated);
     h.write_u8(self.ecn_pto_count);
+    h.write_opt_time(self.old_path_until);
     h.write_opt_time(self.last_now);
     self.congestion.digest(&mut h);
     self.pace.digest(&mut h);
@@ -1658,6 +1802,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       h.write_u64(sp.counted.ect0());
       h.write_u64(sp.counted.ect1());
       h.write_u64(sp.counted.ecn_ce());
+      h.write_bool(sp.discarded);
     }
     h.finish()
   }
@@ -1690,9 +1835,11 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       sp.quiet = None;
       sp.marked = 0;
       sp.counted = EcnCounts::ZERO;
+      sp.discarded = false;
     }
     self.pto_count = 0;
     self.handshake_acked = false;
+    self.old_path_until = None;
     #[cfg(feature = "simulation")]
     {
       self.marks = 0;

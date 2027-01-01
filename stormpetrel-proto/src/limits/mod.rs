@@ -176,7 +176,8 @@ impl Limits {
       .and::<T>(data_items)
   }
 
-  /// Returns the upper bound on heap memory required under these limits.
+  /// Returns the upper bound on heap memory required by the recovery packet
+  /// and item rings across all three packet number spaces under these limits.
   #[cfg(any(feature = "alloc", feature = "std"))]
   #[cfg_attr(docsrs, doc(cfg(any(feature = "alloc", feature = "std"))))]
   #[inline]

@@ -56,6 +56,21 @@ impl<T: Copy + Default, A: Allocator> Ring<T, A> {
     self.len == 0
   }
 
+  #[cfg(test)]
+  #[inline]
+  pub(crate) fn capacity(&self) -> usize {
+    self.items.len()
+  }
+
+  /// Clears the queue and releases its backing memory unless pre-reserved via
+  /// [`take_all`](Self::take_all).
+  #[inline]
+  pub(crate) fn release(&mut self) {
+    self.head = 0;
+    self.len = 0;
+    self.items.release();
+  }
+
   /// Makes sure that `more` items can be queued. Those that wait stay as they are.
   #[inline]
   pub(crate) fn has_places(&mut self, more: usize) -> bool {
@@ -157,6 +172,21 @@ impl<T: Copy + Default, A: Allocator> Ring<T, A> {
     self.len = self.len.saturating_sub(1);
     self.head = if self.len == 0 { 0 } else { self.place(1) };
     Some(first)
+  }
+
+  /// Takes the last item out.
+  #[inline]
+  pub(crate) fn pop_back(&mut self) -> Option<T> {
+    if self.len == 0 {
+      return None;
+    }
+    let last_at = self.len.saturating_sub(1);
+    let last = *self.get(last_at)?;
+    self.len = last_at;
+    if self.len == 0 {
+      self.head = 0;
+    }
+    Some(last)
   }
 }
 

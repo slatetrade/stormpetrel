@@ -485,6 +485,38 @@ fn digest_is_deterministic_and_canonical_across_ipv4_mapping() {
   assert_eq!(a.digest(), b.digest());
 }
 
+#[cfg(feature = "simulation")]
+#[test]
+fn digest_distinguishes_shared_token_lookup_winner() {
+  let key = [0x34; 16];
+  let tok = ResetToken::new([0x5a; 16]);
+
+  let mut t1 = Table::new_in(8, key, Global).unwrap();
+  let a1 = t1.open().unwrap();
+  let b1 = t1.open().unwrap();
+  t1.set_tokens(a1, [Some(tok), None, None]);
+  t1.set_tokens(b1, [Some(tok), None, None]);
+
+  let mut t2 = Table::new_in(8, key, Global).unwrap();
+  let a2 = t2.open().unwrap();
+  let b2 = t2.open().unwrap();
+  t2.set_tokens(b2, [Some(tok), None, None]);
+  t2.set_tokens(a2, [Some(tok), None, None]);
+
+  assert_eq!(a1, a2);
+  assert_eq!(b1, b2);
+  assert_eq!(t1.find_token(&tok), Some(a1));
+  assert_eq!(t2.find_token(&tok), Some(b2));
+  assert_ne!(t1.digest(), t2.digest());
+
+  // After closing A in both tables, both resolve `tok` to B and agree on digest.
+  assert!(t1.close(a1));
+  assert!(t2.close(a2));
+  assert_eq!(t1.find_token(&tok), Some(b1));
+  assert_eq!(t2.find_token(&tok), Some(b2));
+  assert_eq!(t1.digest(), t2.digest());
+}
+
 // ── Independent second model: three HashMaps (10,000 seeds × 200 steps) ──────
 
 struct Rng(u64);

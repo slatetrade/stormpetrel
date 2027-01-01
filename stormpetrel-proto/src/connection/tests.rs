@@ -99,3 +99,6 @@ fn path_inequality_on_port_or_address() {
   assert_ne!(Path::new(l1, p1), Path::new(l1, p2));
   assert_ne!(Path::new(l1, p1), Path::new(l1, p3));
 }
+
+#[path = "ids/rows.rs"]
+mod ids_rows;

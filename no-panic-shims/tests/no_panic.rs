@@ -42,8 +42,9 @@ use stormpetrel_proto::{
   TruncatedDetail, VERSION_1, VersionNegotiationHeader,
   frame::{ack_encoded_len, decode_frame, decode_payload, encode_ack},
   no_panic_internals::{
-    NoPanicRecovery, received_insert_and_write, recovery_handle_ack, recovery_handle_deadline,
-    recovery_lifecycle_ops, recovery_sent,
+    NoPanicRecovery, NoPanicStreams, received_insert_and_write, recovery_handle_ack,
+    recovery_handle_deadline, recovery_lifecycle_ops, recovery_sent, streams_receive,
+    streams_settle, streams_write_control, streams_write_octets,
   },
   packet::{decode_datagram, decode_packet, decode_unprotected_long, decode_unprotected_short},
   packet_number, transport_params, varint,
@@ -652,12 +653,16 @@ no_panic_shim! {
     let limits = Limits::new()
       .with_max_packets_in_flight(max_pkts)
       .with_max_items(max_items)
+      .with_max_send_octets(ns0)
+      .with_max_chunks(max_pkts)
+      .with_max_crypto_octets(ns1)
+      .with_stream_window(ns0)
       .with_congestion(if (ns0 & 1) == 0 {
         CongestionAlgorithm::Cubic
       } else {
         CongestionAlgorithm::NewReno
       });
-    let mem = limits.max_memory();
+    let mem = limits.max_memory::<[usize; 4]>();
     shifted
       .as_nanos()
       .wrapping_add(elapsed.as_nanos() as u64)
@@ -831,6 +836,116 @@ fn recovery_and_received_are_panic_free() {
       black_box(1_452),
       black_box(25),
       black_box(0),
+    ) > 0
+  );
+}
+
+// ── streams, flow control & datagrams ────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `Streams::receive`, `receive_crypto`, `handle_reset_stream`,
+  /// `handle_max_*`, `read`, and `consume`.
+  fn shim_streams_receive(
+    s: &mut NoPanicStreams,
+    frame_wire: &[u8],
+    level: u8,
+    take_cap: usize,
+  ) -> u64 {
+    streams_receive(s, frame_wire, level, take_cap)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Streams::write_again`.
+  fn shim_streams_write_octets(
+    s: &mut NoPanicStreams,
+    level: u8,
+    allow_items: u8,
+    out: &mut [u8],
+  ) -> usize {
+    streams_write_octets(s, level, allow_items, out)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Streams::write_control` and `Streams::write_datagram`.
+  fn shim_streams_write_control(
+    s: &mut NoPanicStreams,
+    allow_items: u8,
+    max_empty_packet: usize,
+    out: &mut [u8],
+  ) -> usize {
+    streams_write_control(s, allow_items, max_empty_packet, out)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Streams::settle`.
+  fn shim_streams_settle(
+    s: &mut NoPanicStreams,
+    kind: u8,
+    a: u32,
+    b: u32,
+    len: u16,
+    lost: bool,
+  ) -> u64 {
+    streams_settle(s, kind, a, b, len, lost)
+  }
+}
+
+#[test]
+fn streams_are_panic_free() {
+  let limits = Limits::new()
+    .with_max_local_bidi_streams(4)
+    .with_max_local_uni_streams(4)
+    .with_max_peer_bidi_streams(4)
+    .with_max_peer_uni_streams(4)
+    .with_max_chunks(16)
+    .with_max_items(64)
+    .with_max_crypto_octets(4_096)
+    .with_max_datagrams(8)
+    .with_connection_window(16_384)
+    .with_stream_window(8_192);
+  let mut st = NoPanicStreams::new(true, limits).expect("reserve streams");
+
+  let mut sf_buf = [0u8; 64];
+  let sf = Frame::Stream(StreamFrame::new(1, 0, b"hello", false).expect("stream frame"));
+  let sf_len = sf.encode(&mut sf_buf).expect("encode stream frame");
+
+  assert!(
+    shim_streams_receive(
+      black_box(&mut st),
+      black_box(&sf_buf[..sf_len]),
+      black_box(2),
+      black_box(64),
+    ) > 0
+  );
+
+  let mut out = [0u8; 256];
+  assert!(
+    shim_streams_write_octets(
+      black_box(&mut st),
+      black_box(2),
+      black_box(8),
+      black_box(out.as_mut_slice()),
+    ) > 0
+  );
+  assert!(
+    shim_streams_write_control(
+      black_box(&mut st),
+      black_box(8),
+      black_box(1_200),
+      black_box(out.as_mut_slice()),
+    ) > 0
+  );
+  assert!(
+    shim_streams_settle(
+      black_box(&mut st),
+      black_box(5),
+      black_box(0),
+      black_box(0),
+      black_box(0),
+      black_box(true),
     ) > 0
   );
 }

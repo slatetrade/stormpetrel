@@ -5,10 +5,14 @@ use core::time::Duration;
 use std::alloc::Global;
 
 use crate::{
-  frame::{Frame, decode_frame},
+  frame::{Frame, StreamDir, decode_frame},
   limits::Limits,
   received::{EcnCodepoint, Received, Space},
   recovery::{Fate, Recovery, Sent, View},
+  stream::{
+    Needed, Streams,
+    types::{Item, Level, PeerLimits, StreamId},
+  },
   time::Time,
 };
 
@@ -212,4 +216,196 @@ pub fn recovery_lifecycle_ops(
     _ => rec.0.new_path(),
   }
   acc
+}
+
+/// Opaque pre-reserved `Streams` wrapper constructed outside `#[no_panic]`
+/// shims and passed by mutable reference through `black_box`.
+pub struct NoPanicStreams(Streams<&'static [u8], Global>);
+
+impl NoPanicStreams {
+  /// Constructs a pre-reserved instance with peer limits applied and receive
+  /// room pre-reserved so `receive`, `write_octets`, `write_control`, and
+  /// `settle` run purely on non-allocating paths.
+  pub fn new(is_client: bool, limits: Limits) -> Option<Self> {
+    let mut s = Streams::with_reserved(is_client, limits, Global).ok()?;
+    let _ = s.peer_limits(PeerLimits {
+      initial_max_data: 65_536,
+      initial_max_stream_data_bidi_local: 16_384,
+      initial_max_stream_data_bidi_remote: 16_384,
+      initial_max_stream_data_uni: 16_384,
+      initial_max_streams_bidi: 4,
+      initial_max_streams_uni: 4,
+      max_datagram_frame_size: Some(1_200),
+    });
+    if let Ok(id) = s.open(StreamDir::Bidi) {
+      let _ = s.send(id, b"no-panic stream payload".as_slice());
+      let _ = s.finish(id);
+    }
+    let mut seed_out = [0u8; 256];
+    let mut first = None;
+    let _ = s.write_new(Level::Data, &mut seed_out, |it| {
+      if first.is_none() {
+        first = Some(it);
+      }
+      true
+    });
+    if let Some(it) = first {
+      s.settle(it, Fate::Lost);
+    }
+    let _ = s.write_crypto(Level::Initial, b"no-panic crypto payload".as_slice());
+    let _ = s.send_datagram(b"no-panic dgram".as_slice(), 1_200);
+    let mut needed = Needed::default();
+    if let Some(peer) = StreamId::from_parts(0, !is_client, StreamDir::Bidi) {
+      let _ = s.make_room(&mut needed, peer, 0, 1_024);
+    }
+    let _ = s.make_room_crypto(&mut needed, Level::Initial, 0, 1_024);
+    Some(Self(s))
+  }
+}
+
+#[inline]
+const fn level_of(code: u8) -> Level {
+  match code & 3 {
+    0 => Level::Initial,
+    1 => Level::Handshake,
+    _ => Level::Data,
+  }
+}
+
+/// Forwards to non-allocating inbound stream and CRYPTO frame handling
+/// (`receive`, `receive_crypto`, `handle_reset_stream`, `handle_max_*`,
+/// `read`, and `consume`).
+#[inline]
+pub fn streams_receive(
+  s: &mut NoPanicStreams,
+  frame_wire: &[u8],
+  level: u8,
+  take_cap: usize,
+) -> u64 {
+  let Ok((_, frame)) = decode_frame(frame_wire) else {
+    return 0;
+  };
+  let mut acc = 0u64;
+  match frame {
+    Frame::Stream(sf) => {
+      let res = s.0.receive(&sf, |p| {
+        let take = p.octets.len().min(take_cap);
+        acc = acc.wrapping_add(take as u64).wrapping_add(u64::from(p.end));
+        take
+      });
+      if let Err(e) = res {
+        acc = acc.wrapping_add(e.code());
+      }
+      if let Some(id) = StreamId::new(sf.stream_id()) {
+        if let Some(piece) = s.0.read(id) {
+          acc = acc.wrapping_add(piece.octets.len() as u64);
+        }
+        let consumed = s.0.consume(id, take_cap);
+        acc = acc
+          .wrapping_add(consumed.octets() as u64)
+          .wrapping_add(u64::from(consumed.ended()));
+      }
+    }
+    Frame::Crypto(cf) => {
+      let lvl = level_of(level);
+      let res = s.0.receive_crypto(lvl, &cf, |p| {
+        let take = p.octets.len().min(take_cap);
+        acc = acc.wrapping_add(take as u64);
+        take
+      });
+      if let Err(e) = res {
+        acc = acc.wrapping_add(e.code());
+      }
+      if let Some(piece) = s.0.read_crypto(lvl) {
+        acc = acc.wrapping_add(piece.octets.len() as u64);
+      }
+      acc = acc.wrapping_add(s.0.consume_crypto(lvl, take_cap) as u64);
+    }
+    Frame::ResetStream(rf) => {
+      if let Err(e) = s.0.handle_reset_stream(&rf) {
+        acc = acc.wrapping_add(e.code());
+      }
+      if let Some(id) = StreamId::new(rf.stream_id()) {
+        acc = acc.wrapping_add(u64::from(s.0.release(id)));
+      }
+    }
+    Frame::MaxData(md) => s.0.handle_max_data(&md),
+    Frame::MaxStreamData(msd) => {
+      if let Err(e) = s.0.handle_max_stream_data(&msd) {
+        acc = acc.wrapping_add(e.code());
+      }
+    }
+    Frame::MaxStreams(ms) => s.0.handle_max_streams(&ms),
+    _ => {}
+  }
+  acc.wrapping_add(s.0.live_streams() as u64)
+}
+
+/// Forwards to non-allocating `Streams::write_again`.
+#[inline]
+pub fn streams_write_octets(
+  s: &mut NoPanicStreams,
+  level: u8,
+  allow_items: u8,
+  out: &mut [u8],
+) -> usize {
+  let lvl = level_of(level);
+  let mut left = allow_items;
+  s.0.write_again(lvl, out, |_| {
+    if left == 0 {
+      return false;
+    }
+    left = left.saturating_sub(1);
+    true
+  })
+}
+
+/// Forwards to `Streams::write_control` and `Streams::write_datagram`.
+#[inline]
+pub fn streams_write_control(
+  s: &mut NoPanicStreams,
+  allow_items: u8,
+  max_empty_packet: usize,
+  out: &mut [u8],
+) -> usize {
+  let mut left = allow_items;
+  let n1 = s.0.write_control(out, |_| {
+    if left == 0 {
+      return false;
+    }
+    left = left.saturating_sub(1);
+    true
+  });
+  let rest = out.get_mut(n1..).unwrap_or(&mut []);
+  let n2 = s.0.write_datagram(rest, max_empty_packet);
+  n1.saturating_add(n2)
+}
+
+/// Forwards to `Streams::settle` across all `Item` variants and both `Fate`s.
+#[inline]
+pub fn streams_settle(
+  s: &mut NoPanicStreams,
+  kind: u8,
+  a: u32,
+  b: u32,
+  len: u16,
+  lost: bool,
+) -> u64 {
+  let fate = if lost { Fate::Lost } else { Fate::Acked };
+  let item = match kind & 7 {
+    0 => Item::Octets {
+      chunk: a,
+      at: b,
+      len,
+    },
+    1 => Item::End(a),
+    2 => Item::Reset(a),
+    3 => Item::Stop(a),
+    4 => Item::StreamWindow(a),
+    5 => Item::Window,
+    6 => Item::Streams(StreamDir::Bidi),
+    _ => Item::Streams(StreamDir::Uni),
+  };
+  s.0.settle(item, fate);
+  (s.0.live_streams() as u64).wrapping_add(u64::from(s.0.has_control()))
 }

@@ -9,9 +9,15 @@ use core::time::Duration;
 
 #[cfg(any(feature = "alloc", feature = "std"))]
 use crate::{
-  frame::{AckRange, EcnCounts, Frame, decode_frame, encode_ack},
+  frame::{
+    AckRange, EcnCounts, Frame, ResetStreamFrame, StreamDir, StreamFrame, decode_frame, encode_ack,
+  },
   limits::{CongestionAlgorithm, Limits},
-  recovery::{Recovery, Room, Sent, View},
+  recovery::{Fate, Recovery, Room, Sent, View},
+  stream::{
+    Needed, Streams,
+    types::{Item, Level, PeerLimits, StreamId},
+  },
 };
 
 const MS: u64 = 1_000_000;
@@ -403,6 +409,90 @@ fn recovery_all_marks_are_reachable_and_named() {
   rec2.check().unwrap();
   seen |= rec2.marks();
 
+  // Stream marks (17..27).
+  let stream_limits = Limits::new()
+    .with_max_local_bidi_streams(4)
+    .with_max_local_uni_streams(4)
+    .with_max_peer_bidi_streams(4)
+    .with_max_peer_uni_streams(4)
+    .with_stream_window(4_096)
+    .with_connection_window(8_192)
+    .with_stream_update_threshold(64)
+    .with_connection_update_threshold(64)
+    .with_max_chunks(32)
+    .with_max_items(64)
+    .with_max_datagrams(8);
+  let mut st = Streams::<&'static [u8], std::alloc::Global>::with_reserved(
+    false,
+    stream_limits,
+    std::alloc::Global,
+  )
+  .unwrap();
+  st.peer_limits(PeerLimits {
+    initial_max_data: 8_192,
+    initial_max_stream_data_bidi_local: 4_096,
+    initial_max_stream_data_bidi_remote: 4_096,
+    initial_max_stream_data_uni: 4_096,
+    initial_max_streams_bidi: 4,
+    initial_max_streams_uni: 4,
+    max_datagram_frame_size: Some(1_200),
+  })
+  .unwrap();
+
+  // Peer skips stream 0 and sends FIN at offset 10 on stream 4 -> implicit_open + fin_before_last_bytes.
+  let id4 = StreamId::new(4).unwrap();
+  let mut needed = Needed::default();
+  st.make_room(&mut needed, id4, 10, 4).unwrap();
+  let sf = StreamFrame::new(4, 10, b"tail", true).unwrap();
+  st.receive(&sf, |p| p.octets.len()).unwrap();
+  st.check().unwrap();
+
+  // Peer resets implicitly opened stream 0 at final_size=100 -> reset_credits_window + flow_window_update_queued.
+  let id0 = StreamId::new(0).unwrap();
+  st.handle_reset_stream(&ResetStreamFrame::new(0, 7, 100).unwrap())
+    .unwrap();
+  assert!(st.reset(id0, 0));
+  let mut wire = [0u8; 256];
+  let mut ctrl_items: std::vec::Vec<Item> = std::vec::Vec::new();
+  let _ = st.write_control(&mut wire, |it| {
+    ctrl_items.push(it);
+    true
+  });
+  for it in ctrl_items {
+    st.settle(it, Fate::Acked);
+  }
+  while st.poll_event().is_some() {}
+  assert!(st.release(id0));
+  st.check().unwrap();
+
+  // Local send + Lost + write_again -> retransmit_written.
+  let local = st.open(StreamDir::Bidi).unwrap();
+  st.send(local, b"hello world".as_slice()).unwrap();
+  let mut data_items: std::vec::Vec<Item> = std::vec::Vec::new();
+  let n = st.write_new(Level::Data, &mut wire, |it| {
+    data_items.push(it);
+    true
+  });
+  assert!(n > 0 && !data_items.is_empty());
+  for it in &data_items {
+    st.settle(*it, Fate::Lost);
+  }
+  assert!(st.write_again(Level::Data, &mut wire, |_| true) > 0);
+  for it in data_items {
+    st.settle(it, Fate::Acked);
+  }
+
+  // Oversized datagram dropped after smaller max_empty_packet.
+  st.send_datagram(b"0123456789abcdef".as_slice(), 100)
+    .unwrap();
+  assert_eq!(st.write_datagram(&mut wire, 4), 0);
+
+  // CRYPTO discard and 0-RTT begin_again.
+  st.discard(Level::Initial);
+  st.begin_again();
+  st.check().unwrap();
+  seen |= st.marks();
+
   // Every single named mark in `MARKS` must have been exercised!
   for (bit, name) in MARKS.iter().enumerate() {
     assert_ne!(
@@ -411,6 +501,65 @@ fn recovery_all_marks_are_reachable_and_named() {
       "simulation mark bit {bit} ({name}) was never hit"
     );
   }
+}
+
+#[cfg(any(feature = "alloc", feature = "std"))]
+#[test]
+fn streams_digest_is_identical_across_lazy_and_reserved_capacities() {
+  let limits = Limits::new()
+    .with_max_local_bidi_streams(4)
+    .with_max_local_uni_streams(4)
+    .with_max_peer_bidi_streams(4)
+    .with_max_peer_uni_streams(4)
+    .with_stream_window(4_096)
+    .with_connection_window(8_192)
+    .with_max_chunks(32)
+    .with_max_items(64)
+    .with_max_datagrams(8);
+  let mut lazy =
+    Streams::<&'static [u8], std::alloc::Global>::new_in(true, limits, std::alloc::Global);
+  let mut reserved =
+    Streams::<&'static [u8], std::alloc::Global>::with_reserved(true, limits, std::alloc::Global)
+      .unwrap();
+  assert_eq!(lazy.digest(), reserved.digest());
+
+  let pl = PeerLimits {
+    initial_max_data: 8_192,
+    initial_max_stream_data_bidi_local: 4_096,
+    initial_max_stream_data_bidi_remote: 4_096,
+    initial_max_stream_data_uni: 4_096,
+    initial_max_streams_bidi: 4,
+    initial_max_streams_uni: 4,
+    max_datagram_frame_size: Some(1_200),
+  };
+  lazy.peer_limits(pl).unwrap();
+  reserved.peer_limits(pl).unwrap();
+  assert_eq!(lazy.digest(), reserved.digest());
+
+  let s_l = lazy.open(StreamDir::Bidi).unwrap();
+  let s_r = reserved.open(StreamDir::Bidi).unwrap();
+  assert_eq!(s_l, s_r);
+  lazy.send(s_l, b"deterministic payload".as_slice()).unwrap();
+  reserved
+    .send(s_r, b"deterministic payload".as_slice())
+    .unwrap();
+  let mut buf_l = [0u8; 256];
+  let mut buf_r = [0u8; 256];
+  let mut items_l = std::vec::Vec::new();
+  let mut items_r = std::vec::Vec::new();
+  let nl = lazy.write_new(Level::Data, &mut buf_l, |it| {
+    items_l.push(it);
+    true
+  });
+  let nr = reserved.write_new(Level::Data, &mut buf_r, |it| {
+    items_r.push(it);
+    true
+  });
+  assert_eq!(nl, nr);
+  assert_eq!(&buf_l[..nl], &buf_r[..nr]);
+  assert_eq!(lazy.digest(), reserved.digest());
+  lazy.check().unwrap();
+  reserved.check().unwrap();
 }
 
 #[test]

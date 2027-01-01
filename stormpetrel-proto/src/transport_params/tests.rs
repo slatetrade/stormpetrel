@@ -264,3 +264,21 @@ fn preferred_address_zeroes_ipv6_flowinfo_and_scope_id() {
   let decoded = decode(&buf[..n], EndpointRole::Server).unwrap();
   assert_eq!(decoded, params);
 }
+
+#[test]
+fn overflowing_param_length_reports_exact_truncation() {
+  // Parameter id 0x01 with value length 0xffff_ffff starting at offset 9: both
+  // 32-bit and 64-bit targets must report Truncated with the exact missing
+  // count.
+  let wire = [0x01, 0xc0, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff];
+  let expected = TransportParamsError::Truncated(TruncatedDetail::new(u32::MAX as usize));
+  assert_eq!(decode(&wire, EndpointRole::Client).unwrap_err(), expected);
+
+  let wire_plus_one = [0x01, 0xc0, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0x00];
+  let expected_minus_one =
+    TransportParamsError::Truncated(TruncatedDetail::new((u32::MAX - 1) as usize));
+  assert_eq!(
+    decode(&wire_plus_one, EndpointRole::Client).unwrap_err(),
+    expected_minus_one
+  );
+}

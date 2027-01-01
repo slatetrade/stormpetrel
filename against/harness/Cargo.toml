@@ -1,0 +1,18 @@
+[package]
+name = "against"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+stormpetrel-proto = { path = "../../stormpetrel-proto", features = ["std"] }
+line = { path = "../../line" }
+quinn_v011 = { package = "quinn-proto", version = "=0.11.19", default-features = false, features = ["rustls-ring", "bloom"] }
+quinn_main = { package = "quinn-proto", git = "https://github.com/quinn-rs/quinn", rev = "72f03d46210409be84d57368461779e8e5e80e9a", default-features = false, features = ["rustls", "ring", "bloom"] }
+s2n-quic-core = "0.94"
+s2n-codec = "0.94"
+bytes = "1"
+rustls = { version = "0.23", default-features = false, features = ["std", "ring"] }
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring"] }

@@ -15,7 +15,7 @@ use crate::{
     PARAM_RETRY_SOURCE_CONNECTION_ID, PARAM_STATELESS_RESET_TOKEN, PreferredAddress,
     TransportParameters, TransportParamsError,
   },
-  varint::{self, VarintError},
+  varint,
 };
 
 /// Maximum number of parameters emitted in one block: 18 known + 1 reserved.
@@ -54,22 +54,80 @@ struct ReservedParam {
 /// (including the deterministically generated RFC 9000 §18.1 reserved parameter
 /// derived from `seed`).
 ///
-/// The emitted reserved parameter identifier and value expose enough of the
-/// internal generator to recover `seed`, so `seed` must be a random value used
-/// for nothing else.
+/// The exact octets produced for a given `seed` may change from one version to
+/// the next. The emitted reserved parameter identifier and value expose enough
+/// of the internal generator to recover `seed`, so `seed` must be a random
+/// value used for nothing else.
 pub fn encoded_len(
   params: &TransportParameters,
   sender: EndpointRole,
   seed: u64,
 ) -> Result<usize, TransportParamsError> {
   validate_for_encode(params, sender)?;
-  let (slots, count, reserved) = plan_params(params, seed);
-  let mut total = 0usize;
-  for &slot in slots.get(..count).unwrap_or(&[]) {
-    let entry_len = slot_encoded_len(params, slot, &reserved);
-    total = total
-      .checked_add(entry_len)
-      .ok_or(TransportParamsError::Varint(VarintError::TooLarge))?;
+  let mut rng = seed;
+  let reserved = derive_reserved(&mut rng);
+  let mut total = varint::len_of(reserved.id)
+    .wrapping_add(1)
+    .wrapping_add(reserved.len);
+
+  if let Some(cid) = params.original_destination_connection_id {
+    total = total.wrapping_add(2usize.wrapping_add(cid.len()));
+  }
+  if params.max_idle_timeout != 0 {
+    total = total.wrapping_add(known_varint_param_len(params.max_idle_timeout));
+  }
+  if params.stateless_reset_token.is_some() {
+    total = total.wrapping_add(18);
+  }
+  if params.max_udp_payload_size != DEFAULT_MAX_UDP_PAYLOAD_SIZE {
+    total = total.wrapping_add(known_varint_param_len(params.max_udp_payload_size));
+  }
+  if params.initial_max_data != 0 {
+    total = total.wrapping_add(known_varint_param_len(params.initial_max_data));
+  }
+  if params.initial_max_stream_data_bidi_local != 0 {
+    total = total.wrapping_add(known_varint_param_len(
+      params.initial_max_stream_data_bidi_local,
+    ));
+  }
+  if params.initial_max_stream_data_bidi_remote != 0 {
+    total = total.wrapping_add(known_varint_param_len(
+      params.initial_max_stream_data_bidi_remote,
+    ));
+  }
+  if params.initial_max_stream_data_uni != 0 {
+    total = total.wrapping_add(known_varint_param_len(params.initial_max_stream_data_uni));
+  }
+  if params.initial_max_streams_bidi != 0 {
+    total = total.wrapping_add(known_varint_param_len(params.initial_max_streams_bidi));
+  }
+  if params.initial_max_streams_uni != 0 {
+    total = total.wrapping_add(known_varint_param_len(params.initial_max_streams_uni));
+  }
+  if params.ack_delay_exponent != DEFAULT_ACK_DELAY_EXPONENT {
+    total = total.wrapping_add(known_varint_param_len(u64::from(params.ack_delay_exponent)));
+  }
+  if params.max_ack_delay != DEFAULT_MAX_ACK_DELAY {
+    total = total.wrapping_add(known_varint_param_len(u64::from(params.max_ack_delay)));
+  }
+  if params.disable_active_migration {
+    total = total.wrapping_add(2);
+  }
+  if let Some(ref addr) = params.preferred_address {
+    // 1 (id) + 1 (len <= 61) + 41 (fixed fields) + cid.len()
+    total = total.wrapping_add(43usize.wrapping_add(addr.cid().len()));
+  }
+  if params.active_connection_id_limit != DEFAULT_ACTIVE_CONNECTION_ID_LIMIT {
+    total = total.wrapping_add(known_varint_param_len(params.active_connection_id_limit));
+  }
+  if let Some(cid) = params.initial_source_connection_id {
+    total = total.wrapping_add(2usize.wrapping_add(cid.len()));
+  }
+  if let Some(cid) = params.retry_source_connection_id {
+    total = total.wrapping_add(2usize.wrapping_add(cid.len()));
+  }
+  if let Some(dgram) = params.max_datagram_frame_size {
+    total = total.wrapping_add(known_varint_param_len(dgram));
   }
   Ok(total)
 }
@@ -81,9 +139,10 @@ pub fn encoded_len(
 /// (`31 * N + 27`). Writes nothing on error (including
 /// [`TransportParamsError::Buffer`]).
 ///
-/// The emitted reserved parameter identifier and value expose enough of the
-/// internal generator to recover `seed`, so `seed` must be a random value used
-/// for nothing else.
+/// The exact octets produced for a given `seed` may change from one version to
+/// the next. The emitted reserved parameter identifier and value expose enough
+/// of the internal generator to recover `seed`, so `seed` must be a random
+/// value used for nothing else.
 pub fn encode(
   params: &TransportParameters,
   sender: EndpointRole,
@@ -91,26 +150,135 @@ pub fn encode(
   out: &mut [u8],
 ) -> Result<usize, TransportParamsError> {
   validate_for_encode(params, sender)?;
-  let (slots, count, reserved) = plan_params(params, seed);
 
-  let mut needed = 0usize;
-  for &slot in slots.get(..count).unwrap_or(&[]) {
-    needed = needed
-      .checked_add(slot_encoded_len(params, slot, &reserved))
-      .ok_or(TransportParamsError::Varint(VarintError::TooLarge))?;
+  let mut slots = [ParamSlot::Reserved; MAX_EMITTED_PARAMS];
+  let mut slot_cur = slots.as_mut_slice();
+  let mut push = |slot: ParamSlot| {
+    if let Some((dst, rest)) = core::mem::take(&mut slot_cur).split_first_mut() {
+      *dst = slot;
+      slot_cur = rest;
+    }
+  };
+
+  let mut rng = seed;
+  let reserved = derive_reserved(&mut rng);
+  let mut needed = varint::len_of(reserved.id)
+    .wrapping_add(1)
+    .wrapping_add(reserved.len);
+
+  if let Some(cid) = params.original_destination_connection_id {
+    push(ParamSlot::OriginalDestinationCid);
+    needed = needed.wrapping_add(2usize.wrapping_add(cid.len()));
   }
-  if out.len() < needed {
+  if params.max_idle_timeout != 0 {
+    push(ParamSlot::MaxIdleTimeout);
+    needed = needed.wrapping_add(known_varint_param_len(params.max_idle_timeout));
+  }
+  if params.stateless_reset_token.is_some() {
+    push(ParamSlot::StatelessResetToken);
+    needed = needed.wrapping_add(18);
+  }
+  if params.max_udp_payload_size != DEFAULT_MAX_UDP_PAYLOAD_SIZE {
+    push(ParamSlot::MaxUdpPayloadSize);
+    needed = needed.wrapping_add(known_varint_param_len(params.max_udp_payload_size));
+  }
+  if params.initial_max_data != 0 {
+    push(ParamSlot::InitialMaxData);
+    needed = needed.wrapping_add(known_varint_param_len(params.initial_max_data));
+  }
+  if params.initial_max_stream_data_bidi_local != 0 {
+    push(ParamSlot::InitialMaxStreamDataBidiLocal);
+    needed = needed.wrapping_add(known_varint_param_len(
+      params.initial_max_stream_data_bidi_local,
+    ));
+  }
+  if params.initial_max_stream_data_bidi_remote != 0 {
+    push(ParamSlot::InitialMaxStreamDataBidiRemote);
+    needed = needed.wrapping_add(known_varint_param_len(
+      params.initial_max_stream_data_bidi_remote,
+    ));
+  }
+  if params.initial_max_stream_data_uni != 0 {
+    push(ParamSlot::InitialMaxStreamDataUni);
+    needed = needed.wrapping_add(known_varint_param_len(params.initial_max_stream_data_uni));
+  }
+  if params.initial_max_streams_bidi != 0 {
+    push(ParamSlot::InitialMaxStreamsBidi);
+    needed = needed.wrapping_add(known_varint_param_len(params.initial_max_streams_bidi));
+  }
+  if params.initial_max_streams_uni != 0 {
+    push(ParamSlot::InitialMaxStreamsUni);
+    needed = needed.wrapping_add(known_varint_param_len(params.initial_max_streams_uni));
+  }
+  if params.ack_delay_exponent != DEFAULT_ACK_DELAY_EXPONENT {
+    push(ParamSlot::AckDelayExponent);
+    needed = needed.wrapping_add(known_varint_param_len(u64::from(params.ack_delay_exponent)));
+  }
+  if params.max_ack_delay != DEFAULT_MAX_ACK_DELAY {
+    push(ParamSlot::MaxAckDelay);
+    needed = needed.wrapping_add(known_varint_param_len(u64::from(params.max_ack_delay)));
+  }
+  if params.disable_active_migration {
+    push(ParamSlot::DisableActiveMigration);
+    needed = needed.wrapping_add(2);
+  }
+  if let Some(ref addr) = params.preferred_address {
+    push(ParamSlot::PreferredAddress);
+    needed = needed.wrapping_add(43usize.wrapping_add(addr.cid().len()));
+  }
+  if params.active_connection_id_limit != DEFAULT_ACTIVE_CONNECTION_ID_LIMIT {
+    push(ParamSlot::ActiveConnectionIdLimit);
+    needed = needed.wrapping_add(known_varint_param_len(params.active_connection_id_limit));
+  }
+  if let Some(cid) = params.initial_source_connection_id {
+    push(ParamSlot::InitialSourceCid);
+    needed = needed.wrapping_add(2usize.wrapping_add(cid.len()));
+  }
+  if let Some(cid) = params.retry_source_connection_id {
+    push(ParamSlot::RetrySourceCid);
+    needed = needed.wrapping_add(2usize.wrapping_add(cid.len()));
+  }
+  if let Some(dgram) = params.max_datagram_frame_size {
+    push(ParamSlot::MaxDatagramFrameSize);
+    needed = needed.wrapping_add(known_varint_param_len(dgram));
+  }
+  push(ParamSlot::Reserved);
+  let count = MAX_EMITTED_PARAMS.saturating_sub(slot_cur.len());
+
+  let have = out.len();
+  let Some(mut cursor) = out.get_mut(..needed) else {
     return Err(TransportParamsError::Buffer(BufferTooSmallDetail::new(
-      needed,
-      out.len(),
+      needed, have,
     )));
+  };
+
+  // Fisher-Yates shuffle consuming four 16-bit draws per splitmix64 step.
+  let mut i = count.saturating_sub(1);
+  let mut entropy = 0u64;
+  let mut avail = 0u32;
+  while i > 0 {
+    if avail == 0 {
+      entropy = splitmix64(&mut rng);
+      avail = 4;
+    }
+    let r16 = (entropy & 0xffff) as u32;
+    entropy = entropy.wrapping_shr(16);
+    avail = avail.wrapping_sub(1);
+    let bound = (i as u32).wrapping_add(1);
+    let j = (r16.wrapping_mul(bound) >> 16) as usize;
+    if j < i
+      && let Some((head, tail)) = slots.split_at_mut_checked(i)
+      && let (Some(slot_j), Some(slot_i)) = (head.get_mut(j), tail.first_mut())
+    {
+      core::mem::swap(slot_i, slot_j);
+    }
+    i = i.wrapping_sub(1);
   }
 
-  let mut pos = 0usize;
   for &slot in slots.get(..count).unwrap_or(&[]) {
-    pos = write_slot(params, slot, &reserved, out, pos)?;
+    write_slot(params, slot, &reserved, &mut cursor);
   }
-  Ok(pos)
+  Ok(needed.saturating_sub(cursor.len()))
 }
 
 fn validate_for_encode(
@@ -146,112 +314,21 @@ fn validate_for_encode(
   Ok(())
 }
 
-/// Builds the active parameter list, derives the reserved parameter from `seed`,
-/// and shuffles the order deterministically via Fisher-Yates.
-fn plan_params(
-  params: &TransportParameters,
-  seed: u64,
-) -> ([ParamSlot; MAX_EMITTED_PARAMS], usize, ReservedParam) {
-  let mut slots = [ParamSlot::Reserved; MAX_EMITTED_PARAMS];
-  let mut count = 0usize;
-
-  let mut push = |slot: ParamSlot| {
-    if let Some(dst) = slots.get_mut(count) {
-      *dst = slot;
-      count = count.saturating_add(1);
-    }
-  };
-
-  if params.original_destination_connection_id.is_some() {
-    push(ParamSlot::OriginalDestinationCid);
-  }
-  if params.max_idle_timeout != 0 {
-    push(ParamSlot::MaxIdleTimeout);
-  }
-  if params.stateless_reset_token.is_some() {
-    push(ParamSlot::StatelessResetToken);
-  }
-  if params.max_udp_payload_size != DEFAULT_MAX_UDP_PAYLOAD_SIZE {
-    push(ParamSlot::MaxUdpPayloadSize);
-  }
-  if params.initial_max_data != 0 {
-    push(ParamSlot::InitialMaxData);
-  }
-  if params.initial_max_stream_data_bidi_local != 0 {
-    push(ParamSlot::InitialMaxStreamDataBidiLocal);
-  }
-  if params.initial_max_stream_data_bidi_remote != 0 {
-    push(ParamSlot::InitialMaxStreamDataBidiRemote);
-  }
-  if params.initial_max_stream_data_uni != 0 {
-    push(ParamSlot::InitialMaxStreamDataUni);
-  }
-  if params.initial_max_streams_bidi != 0 {
-    push(ParamSlot::InitialMaxStreamsBidi);
-  }
-  if params.initial_max_streams_uni != 0 {
-    push(ParamSlot::InitialMaxStreamsUni);
-  }
-  if params.ack_delay_exponent != DEFAULT_ACK_DELAY_EXPONENT {
-    push(ParamSlot::AckDelayExponent);
-  }
-  if params.max_ack_delay != DEFAULT_MAX_ACK_DELAY {
-    push(ParamSlot::MaxAckDelay);
-  }
-  if params.disable_active_migration {
-    push(ParamSlot::DisableActiveMigration);
-  }
-  if params.preferred_address.is_some() {
-    push(ParamSlot::PreferredAddress);
-  }
-  if params.active_connection_id_limit != DEFAULT_ACTIVE_CONNECTION_ID_LIMIT {
-    push(ParamSlot::ActiveConnectionIdLimit);
-  }
-  if params.initial_source_connection_id.is_some() {
-    push(ParamSlot::InitialSourceCid);
-  }
-  if params.retry_source_connection_id.is_some() {
-    push(ParamSlot::RetrySourceCid);
-  }
-  if params.max_datagram_frame_size.is_some() {
-    push(ParamSlot::MaxDatagramFrameSize);
-  }
-  push(ParamSlot::Reserved);
-
-  let mut rng = seed;
+#[inline]
+fn derive_reserved(rng: &mut u64) -> ReservedParam {
   // Derive one reserved identifier `31 * N + 27` (RFC 9000 §18.1) using a
-  // 25-bit N so the ID fits comfortably in <= 4 varint bytes and never collides
-  // with any defined parameter ID.
-  let n = splitmix64(&mut rng) & 0x01ff_ffff;
+  // 25-bit N so the ID fits in <= 4 varint bytes and never collides with any
+  // defined parameter ID.
+  let word = splitmix64(rng);
+  let n = word & 0x01ff_ffff;
   let reserved_id = n.wrapping_mul(31).wrapping_add(27);
-  let reserved_len = (splitmix64(&mut rng) & 0x07) as usize;
-  let reserved_value = splitmix64(&mut rng).to_be_bytes();
-  let reserved = ReservedParam {
+  let reserved_len = ((word >> 25) & 0x07) as usize;
+  let reserved_value = splitmix64(rng).to_be_bytes();
+  ReservedParam {
     id: reserved_id,
     len: reserved_len,
     value: reserved_value,
-  };
-
-  // Fisher-Yates shuffle without division or panicking indexing.
-  let mut i = count.saturating_sub(1);
-  while i > 0 {
-    let bound = (i as u64).wrapping_add(1);
-    let r = splitmix64(&mut rng);
-    let j = (u128::from(r).wrapping_mul(u128::from(bound)) >> 64) as usize;
-    if j < i
-      && let (Some(&a), Some(&b)) = (slots.get(i), slots.get(j))
-    {
-      if let Some(slot_i) = slots.get_mut(i) {
-        *slot_i = b;
-      }
-      if let Some(slot_j) = slots.get_mut(j) {
-        *slot_j = a;
-      }
-    }
-    i = i.saturating_sub(1);
   }
-
-  (slots, count, reserved)
 }
 
 #[inline]
@@ -263,271 +340,285 @@ fn splitmix64(state: &mut u64) -> u64 {
   z ^ (z >> 31)
 }
 
+/// Encoded byte length of a known varint parameter (`id <= 0x3f`, 1-byte
+/// length varint `1/2/4/8`, and canonical varint value).
 #[inline]
-fn varint_param_len(id: u64, value: u64) -> usize {
-  let val_width = varint::len_of(value);
-  varint::len_of(id)
-    .saturating_add(1) // val_width is 1, 2, 4, or 8 -> always a 1-byte length varint
-    .saturating_add(val_width)
+const fn known_varint_param_len(value: u64) -> usize {
+  2usize.wrapping_add(varint::len_of(value))
 }
 
 #[inline]
-fn bytes_param_len(id: u64, byte_len: usize) -> usize {
-  varint::len_of(id)
-    .saturating_add(varint::len_of(byte_len as u64))
-    .saturating_add(byte_len)
-}
-
-fn slot_encoded_len(
-  params: &TransportParameters,
-  slot: ParamSlot,
-  reserved: &ReservedParam,
-) -> usize {
-  match slot {
-    ParamSlot::OriginalDestinationCid => bytes_param_len(
-      PARAM_ORIGINAL_DESTINATION_CONNECTION_ID,
-      params
-        .original_destination_connection_id
-        .map_or(0, |c| c.len()),
-    ),
-    ParamSlot::MaxIdleTimeout => varint_param_len(PARAM_MAX_IDLE_TIMEOUT, params.max_idle_timeout),
-    ParamSlot::StatelessResetToken => bytes_param_len(PARAM_STATELESS_RESET_TOKEN, 16),
-    ParamSlot::MaxUdpPayloadSize => {
-      varint_param_len(PARAM_MAX_UDP_PAYLOAD_SIZE, params.max_udp_payload_size)
-    }
-    ParamSlot::InitialMaxData => varint_param_len(PARAM_INITIAL_MAX_DATA, params.initial_max_data),
-    ParamSlot::InitialMaxStreamDataBidiLocal => varint_param_len(
-      PARAM_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL,
-      params.initial_max_stream_data_bidi_local,
-    ),
-    ParamSlot::InitialMaxStreamDataBidiRemote => varint_param_len(
-      PARAM_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE,
-      params.initial_max_stream_data_bidi_remote,
-    ),
-    ParamSlot::InitialMaxStreamDataUni => varint_param_len(
-      PARAM_INITIAL_MAX_STREAM_DATA_UNI,
-      params.initial_max_stream_data_uni,
-    ),
-    ParamSlot::InitialMaxStreamsBidi => varint_param_len(
-      PARAM_INITIAL_MAX_STREAMS_BIDI,
-      params.initial_max_streams_bidi,
-    ),
-    ParamSlot::InitialMaxStreamsUni => varint_param_len(
-      PARAM_INITIAL_MAX_STREAMS_UNI,
-      params.initial_max_streams_uni,
-    ),
-    ParamSlot::AckDelayExponent => varint_param_len(
-      PARAM_ACK_DELAY_EXPONENT,
-      u64::from(params.ack_delay_exponent),
-    ),
-    ParamSlot::MaxAckDelay => {
-      varint_param_len(PARAM_MAX_ACK_DELAY, u64::from(params.max_ack_delay))
-    }
-    ParamSlot::DisableActiveMigration => bytes_param_len(PARAM_DISABLE_ACTIVE_MIGRATION, 0),
-    ParamSlot::PreferredAddress => {
-      let cid_len = params.preferred_address.map_or(0, |a| a.cid().len());
-      bytes_param_len(PARAM_PREFERRED_ADDRESS, 41usize.saturating_add(cid_len))
-    }
-    ParamSlot::ActiveConnectionIdLimit => varint_param_len(
-      PARAM_ACTIVE_CONNECTION_ID_LIMIT,
-      params.active_connection_id_limit,
-    ),
-    ParamSlot::InitialSourceCid => bytes_param_len(
-      PARAM_INITIAL_SOURCE_CONNECTION_ID,
-      params.initial_source_connection_id.map_or(0, |c| c.len()),
-    ),
-    ParamSlot::RetrySourceCid => bytes_param_len(
-      PARAM_RETRY_SOURCE_CONNECTION_ID,
-      params.retry_source_connection_id.map_or(0, |c| c.len()),
-    ),
-    ParamSlot::MaxDatagramFrameSize => varint_param_len(
-      PARAM_MAX_DATAGRAM_FRAME_SIZE,
-      params.max_datagram_frame_size.unwrap_or(0),
-    ),
-    ParamSlot::Reserved => bytes_param_len(reserved.id, reserved.len),
-  }
-}
-
 fn write_slot(
   params: &TransportParameters,
   slot: ParamSlot,
   reserved: &ReservedParam,
-  out: &mut [u8],
-  pos: usize,
-) -> Result<usize, TransportParamsError> {
+  cursor: &mut &mut [u8],
+) {
   match slot {
     ParamSlot::OriginalDestinationCid => {
       let cid = params
         .original_destination_connection_id
         .unwrap_or_default();
-      write_bytes_param(
-        out,
-        pos,
-        PARAM_ORIGINAL_DESTINATION_CONNECTION_ID,
+      put_known_bytes_param(
+        cursor,
+        PARAM_ORIGINAL_DESTINATION_CONNECTION_ID as u8,
         cid.as_bytes(),
-      )
+      );
     }
     ParamSlot::MaxIdleTimeout => {
-      write_varint_param(out, pos, PARAM_MAX_IDLE_TIMEOUT, params.max_idle_timeout)
+      put_varint_param(
+        cursor,
+        PARAM_MAX_IDLE_TIMEOUT as u8,
+        params.max_idle_timeout,
+      );
     }
     ParamSlot::StatelessResetToken => {
       let token = params.stateless_reset_token.unwrap_or([0u8; 16]);
-      write_bytes_param(out, pos, PARAM_STATELESS_RESET_TOKEN, &token)
+      put_known_bytes_param(cursor, PARAM_STATELESS_RESET_TOKEN as u8, &token);
     }
-    ParamSlot::MaxUdpPayloadSize => write_varint_param(
-      out,
-      pos,
-      PARAM_MAX_UDP_PAYLOAD_SIZE,
-      params.max_udp_payload_size,
-    ),
+    ParamSlot::MaxUdpPayloadSize => {
+      put_varint_param(
+        cursor,
+        PARAM_MAX_UDP_PAYLOAD_SIZE as u8,
+        params.max_udp_payload_size,
+      );
+    }
     ParamSlot::InitialMaxData => {
-      write_varint_param(out, pos, PARAM_INITIAL_MAX_DATA, params.initial_max_data)
+      put_varint_param(
+        cursor,
+        PARAM_INITIAL_MAX_DATA as u8,
+        params.initial_max_data,
+      );
     }
-    ParamSlot::InitialMaxStreamDataBidiLocal => write_varint_param(
-      out,
-      pos,
-      PARAM_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL,
-      params.initial_max_stream_data_bidi_local,
-    ),
-    ParamSlot::InitialMaxStreamDataBidiRemote => write_varint_param(
-      out,
-      pos,
-      PARAM_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE,
-      params.initial_max_stream_data_bidi_remote,
-    ),
-    ParamSlot::InitialMaxStreamDataUni => write_varint_param(
-      out,
-      pos,
-      PARAM_INITIAL_MAX_STREAM_DATA_UNI,
-      params.initial_max_stream_data_uni,
-    ),
-    ParamSlot::InitialMaxStreamsBidi => write_varint_param(
-      out,
-      pos,
-      PARAM_INITIAL_MAX_STREAMS_BIDI,
-      params.initial_max_streams_bidi,
-    ),
-    ParamSlot::InitialMaxStreamsUni => write_varint_param(
-      out,
-      pos,
-      PARAM_INITIAL_MAX_STREAMS_UNI,
-      params.initial_max_streams_uni,
-    ),
-    ParamSlot::AckDelayExponent => write_varint_param(
-      out,
-      pos,
-      PARAM_ACK_DELAY_EXPONENT,
-      u64::from(params.ack_delay_exponent),
-    ),
-    ParamSlot::MaxAckDelay => write_varint_param(
-      out,
-      pos,
-      PARAM_MAX_ACK_DELAY,
-      u64::from(params.max_ack_delay),
-    ),
+    ParamSlot::InitialMaxStreamDataBidiLocal => {
+      put_varint_param(
+        cursor,
+        PARAM_INITIAL_MAX_STREAM_DATA_BIDI_LOCAL as u8,
+        params.initial_max_stream_data_bidi_local,
+      );
+    }
+    ParamSlot::InitialMaxStreamDataBidiRemote => {
+      put_varint_param(
+        cursor,
+        PARAM_INITIAL_MAX_STREAM_DATA_BIDI_REMOTE as u8,
+        params.initial_max_stream_data_bidi_remote,
+      );
+    }
+    ParamSlot::InitialMaxStreamDataUni => {
+      put_varint_param(
+        cursor,
+        PARAM_INITIAL_MAX_STREAM_DATA_UNI as u8,
+        params.initial_max_stream_data_uni,
+      );
+    }
+    ParamSlot::InitialMaxStreamsBidi => {
+      put_varint_param(
+        cursor,
+        PARAM_INITIAL_MAX_STREAMS_BIDI as u8,
+        params.initial_max_streams_bidi,
+      );
+    }
+    ParamSlot::InitialMaxStreamsUni => {
+      put_varint_param(
+        cursor,
+        PARAM_INITIAL_MAX_STREAMS_UNI as u8,
+        params.initial_max_streams_uni,
+      );
+    }
+    ParamSlot::AckDelayExponent => {
+      put_varint_param(
+        cursor,
+        PARAM_ACK_DELAY_EXPONENT as u8,
+        u64::from(params.ack_delay_exponent),
+      );
+    }
+    ParamSlot::MaxAckDelay => {
+      put_varint_param(
+        cursor,
+        PARAM_MAX_ACK_DELAY as u8,
+        u64::from(params.max_ack_delay),
+      );
+    }
     ParamSlot::DisableActiveMigration => {
-      write_bytes_param(out, pos, PARAM_DISABLE_ACTIVE_MIGRATION, &[])
+      if let Some((dst, rest)) = core::mem::take(cursor).split_first_chunk_mut::<2>() {
+        *dst = [PARAM_DISABLE_ACTIVE_MIGRATION as u8, 0];
+        *cursor = rest;
+      }
     }
     ParamSlot::PreferredAddress => {
-      let Some(addr) = params.preferred_address else {
-        return Ok(pos);
-      };
-      write_preferred_address(out, pos, &addr)
+      if let Some(ref addr) = params.preferred_address {
+        put_preferred_address(cursor, addr);
+      }
     }
-    ParamSlot::ActiveConnectionIdLimit => write_varint_param(
-      out,
-      pos,
-      PARAM_ACTIVE_CONNECTION_ID_LIMIT,
-      params.active_connection_id_limit,
-    ),
+    ParamSlot::ActiveConnectionIdLimit => {
+      put_varint_param(
+        cursor,
+        PARAM_ACTIVE_CONNECTION_ID_LIMIT as u8,
+        params.active_connection_id_limit,
+      );
+    }
     ParamSlot::InitialSourceCid => {
       let cid = params.initial_source_connection_id.unwrap_or_default();
-      write_bytes_param(out, pos, PARAM_INITIAL_SOURCE_CONNECTION_ID, cid.as_bytes())
+      put_known_bytes_param(
+        cursor,
+        PARAM_INITIAL_SOURCE_CONNECTION_ID as u8,
+        cid.as_bytes(),
+      );
     }
     ParamSlot::RetrySourceCid => {
       let cid = params.retry_source_connection_id.unwrap_or_default();
-      write_bytes_param(out, pos, PARAM_RETRY_SOURCE_CONNECTION_ID, cid.as_bytes())
+      put_known_bytes_param(
+        cursor,
+        PARAM_RETRY_SOURCE_CONNECTION_ID as u8,
+        cid.as_bytes(),
+      );
     }
-    ParamSlot::MaxDatagramFrameSize => write_varint_param(
-      out,
-      pos,
-      PARAM_MAX_DATAGRAM_FRAME_SIZE,
-      params.max_datagram_frame_size.unwrap_or(0),
-    ),
+    ParamSlot::MaxDatagramFrameSize => {
+      put_varint_param(
+        cursor,
+        PARAM_MAX_DATAGRAM_FRAME_SIZE as u8,
+        params.max_datagram_frame_size.unwrap_or(0),
+      );
+    }
     ParamSlot::Reserved => {
-      let slice = reserved.value.get(..reserved.len).unwrap_or(&[]);
-      write_bytes_param(out, pos, reserved.id, slice)
+      put_reserved_param(cursor, reserved);
     }
   }
 }
 
-fn write_preferred_address(
-  out: &mut [u8],
-  pos: usize,
-  addr: &PreferredAddress,
-) -> Result<usize, TransportParamsError> {
-  let cid_len_u8 = u8::try_from(addr.cid().len())
-    .map_err(|_| TransportParamsError::InvalidValue(PARAM_PREFERRED_ADDRESS))?;
-  let body_len = 41usize.saturating_add(addr.cid().len()) as u64;
-  let mut pos = write_varint(out, pos, PARAM_PREFERRED_ADDRESS)?;
-  pos = write_varint(out, pos, body_len)?;
-  pos = write_slice(out, pos, &addr.ipv4().ip().octets())?;
-  pos = write_slice(out, pos, &addr.ipv4().port().to_be_bytes())?;
-  pos = write_slice(out, pos, &addr.ipv6().ip().octets())?;
-  pos = write_slice(out, pos, &addr.ipv6().port().to_be_bytes())?;
-  pos = write_slice(out, pos, &[cid_len_u8])?;
-  pos = write_slice(out, pos, addr.cid().as_bytes())?;
-  write_slice(out, pos, addr.stateless_reset_token())
-}
-
-fn write_varint_param(
-  out: &mut [u8],
-  pos: usize,
-  id: u64,
-  value: u64,
-) -> Result<usize, TransportParamsError> {
-  let val_len = varint::len_of(value) as u64;
-  let pos = write_varint(out, pos, id)?;
-  let pos = write_varint(out, pos, val_len)?;
-  write_varint(out, pos, value)
-}
-
-fn write_bytes_param(
-  out: &mut [u8],
-  pos: usize,
-  id: u64,
-  bytes: &[u8],
-) -> Result<usize, TransportParamsError> {
-  let len =
-    u64::try_from(bytes.len()).map_err(|_| TransportParamsError::Varint(VarintError::TooLarge))?;
-  let pos = write_varint(out, pos, id)?;
-  let pos = write_varint(out, pos, len)?;
-  write_slice(out, pos, bytes)
+#[inline]
+fn put_varint_param(cursor: &mut &mut [u8], id: u8, value: u64) {
+  if value <= 0x3f {
+    if let Some((dst, rest)) = core::mem::take(cursor).split_first_chunk_mut::<3>() {
+      *dst = [id, 1, value as u8];
+      *cursor = rest;
+    }
+  } else if value <= 0x3fff {
+    if let Some((dst, rest)) = core::mem::take(cursor).split_first_chunk_mut::<4>() {
+      let [v0, v1] = ((value as u16) | 0x4000).to_be_bytes();
+      *dst = [id, 2, v0, v1];
+      *cursor = rest;
+    }
+  } else if value <= 0x3fff_ffff {
+    if let Some((dst, rest)) = core::mem::take(cursor).split_first_chunk_mut::<6>() {
+      let [v0, v1, v2, v3] = ((value as u32) | 0x8000_0000).to_be_bytes();
+      *dst = [id, 4, v0, v1, v2, v3];
+      *cursor = rest;
+    }
+  } else if let Some((dst, rest)) = core::mem::take(cursor).split_first_chunk_mut::<10>() {
+    let [v0, v1, v2, v3, v4, v5, v6, v7] = (value | 0xc000_0000_0000_0000).to_be_bytes();
+    *dst = [id, 8, v0, v1, v2, v3, v4, v5, v6, v7];
+    *cursor = rest;
+  }
 }
 
 #[inline]
-fn write_varint(out: &mut [u8], pos: usize, value: u64) -> Result<usize, TransportParamsError> {
-  let have = out.len();
-  let dst = out.get_mut(pos..).ok_or_else(|| {
-    TransportParamsError::Buffer(BufferTooSmallDetail::new(
-      pos.saturating_add(varint::len_of(value)),
-      have,
-    ))
-  })?;
-  let n = varint::encode(value, dst)?;
-  Ok(pos.saturating_add(n))
+fn put_known_bytes_param(cursor: &mut &mut [u8], id: u8, bytes: &[u8]) {
+  let len = bytes.len();
+  if let Some((hdr, rest)) = core::mem::take(cursor).split_first_chunk_mut::<2>() {
+    *hdr = [id, len as u8];
+    if let Some((dst, tail)) = rest.split_at_mut_checked(len) {
+      dst.copy_from_slice(bytes);
+      *cursor = tail;
+    }
+  }
 }
 
 #[inline]
-fn write_slice(out: &mut [u8], pos: usize, src: &[u8]) -> Result<usize, TransportParamsError> {
-  let end = pos
-    .checked_add(src.len())
-    .ok_or(TransportParamsError::Varint(VarintError::TooLarge))?;
-  let have = out.len();
-  let dst = out
-    .get_mut(pos..)
-    .and_then(|rest| rest.get_mut(..src.len()))
-    .ok_or_else(|| TransportParamsError::Buffer(BufferTooSmallDetail::new(end, have)))?;
-  dst.copy_from_slice(src);
-  Ok(end)
+fn put_reserved_param(cursor: &mut &mut [u8], reserved: &ReservedParam) {
+  let id = reserved.id;
+  if id <= 0x3f {
+    if let Some((dst, rest)) = core::mem::take(cursor).split_first_chunk_mut::<2>() {
+      *dst = [id as u8, reserved.len as u8];
+      *cursor = rest;
+    }
+  } else if id <= 0x3fff {
+    if let Some((dst, rest)) = core::mem::take(cursor).split_first_chunk_mut::<3>() {
+      let [v0, v1] = ((id as u16) | 0x4000).to_be_bytes();
+      *dst = [v0, v1, reserved.len as u8];
+      *cursor = rest;
+    }
+  } else if id <= 0x3fff_ffff {
+    if let Some((dst, rest)) = core::mem::take(cursor).split_first_chunk_mut::<5>() {
+      let [v0, v1, v2, v3] = ((id as u32) | 0x8000_0000).to_be_bytes();
+      *dst = [v0, v1, v2, v3, reserved.len as u8];
+      *cursor = rest;
+    }
+  } else if let Some((dst, rest)) = core::mem::take(cursor).split_first_chunk_mut::<9>() {
+    let [v0, v1, v2, v3, v4, v5, v6, v7] = (id | 0xc000_0000_0000_0000).to_be_bytes();
+    *dst = [v0, v1, v2, v3, v4, v5, v6, v7, reserved.len as u8];
+    *cursor = rest;
+  }
+  if let Some(src) = reserved.value.get(..reserved.len)
+    && let Some((dst, tail)) = core::mem::take(cursor).split_at_mut_checked(src.len())
+  {
+    dst.copy_from_slice(src);
+    *cursor = tail;
+  }
+}
+
+#[cold]
+fn put_preferred_address(cursor: &mut &mut [u8], addr: &PreferredAddress) {
+  let cid = addr.cid();
+  let cid_bytes = cid.as_bytes();
+  let body_len = 41usize.wrapping_add(cid_bytes.len()) as u8;
+  let [a0, a1, a2, a3] = addr.ipv4().ip().octets();
+  let [p40, p41] = addr.ipv4().port().to_be_bytes();
+  let [
+    b0,
+    b1,
+    b2,
+    b3,
+    b4,
+    b5,
+    b6,
+    b7,
+    b8,
+    b9,
+    b10,
+    b11,
+    b12,
+    b13,
+    b14,
+    b15,
+  ] = addr.ipv6().ip().octets();
+  let [p60, p61] = addr.ipv6().port().to_be_bytes();
+  if let Some((hdr, rest)) = core::mem::take(cursor).split_first_chunk_mut::<27>() {
+    *hdr = [
+      PARAM_PREFERRED_ADDRESS as u8,
+      body_len,
+      a0,
+      a1,
+      a2,
+      a3,
+      p40,
+      p41,
+      b0,
+      b1,
+      b2,
+      b3,
+      b4,
+      b5,
+      b6,
+      b7,
+      b8,
+      b9,
+      b10,
+      b11,
+      b12,
+      b13,
+      b14,
+      b15,
+      p60,
+      p61,
+      cid_bytes.len() as u8,
+    ];
+    if let Some((dst_cid, rest)) = rest.split_at_mut_checked(cid_bytes.len()) {
+      dst_cid.copy_from_slice(cid_bytes);
+      if let Some((dst_tok, tail)) = rest.split_first_chunk_mut::<16>() {
+        *dst_tok = *addr.stateless_reset_token();
+        *cursor = tail;
+      }
+    }
+  }
 }

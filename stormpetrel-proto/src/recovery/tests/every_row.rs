@@ -2389,22 +2389,37 @@ fn sec4_row4_client_anti_deadlock_and_not_confirmed_until_flag() {
   let mut view = base_view(true, false);
   view.keys = [false, true, true];
   view.heard = ms(200);
-  // Client has nothing in flight/waiting in Initial/Handshake and no HS ACK yet,
-  // even if Data has packets in flight -> anti-deadlock probe (1 in Handshake).
-  let _ = rec.sent(ms(150), Space::Data, pkt(1200, true));
-  let due = rec.deadline(&view).unwrap();
+  // Client with nothing in flight in any space and no HS ACK yet -> pure
+  // anti-deadlock probe (1 in Handshake).
+  let due_empty = rec.deadline(&view).unwrap();
+  assert_eq!(
+    due_empty,
+    ms(200).saturating_add(Duration::from_millis(999))
+  );
+  let owed_empty = rec.handle_deadline(due_empty, &view, |_, _| {});
+  assert_eq!(owed_empty.get(Space::Initial), 0);
+  assert_eq!(owed_empty.get(Space::Handshake), 1);
+  assert_eq!(owed_empty.get(Space::Data), 0);
+
+  // With client early Data in flight and empty Initial/Handshake spaces,
+  // confirmation is still false (anti-deadlock clock stays anchored on heard)
+  // and the client probes both Handshake and Data ([0, 1, 1]).
+  let mut rec_data = new_rec(true, Limits::new());
+  let _ = rec_data.sent(ms(150), Space::Data, pkt(1200, true));
+  let due = rec_data.deadline(&view).unwrap();
   assert_eq!(due, ms(200).saturating_add(Duration::from_millis(999)));
-  let owed = rec.handle_deadline(due, &view, |_, _| {});
+  let owed = rec_data.handle_deadline(due, &view, |_, _| {});
   assert_eq!(owed.get(Space::Initial), 0);
   assert_eq!(owed.get(Space::Handshake), 1);
-  assert_eq!(owed.get(Space::Data), 0);
+  assert_eq!(owed.get(Space::Data), 1);
 
-  // Without Handshake keys, anti-deadlock probe goes to Initial.
+  // Without Handshake or Data keys, anti-deadlock probe goes to Initial alone.
   view.keys = [true, false, false];
-  let due2 = rec.deadline(&view).unwrap();
-  let owed2 = rec.handle_deadline(due2, &view, |_, _| {});
+  let due2 = rec_data.deadline(&view).unwrap();
+  let owed2 = rec_data.handle_deadline(due2, &view, |_, _| {});
   assert_eq!(owed2.get(Space::Initial), 1);
   assert_eq!(owed2.get(Space::Handshake), 0);
+  assert_eq!(owed2.get(Space::Data), 0);
 }
 
 #[test]

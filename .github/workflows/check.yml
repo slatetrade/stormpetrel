@@ -68,7 +68,7 @@ concurrency:
 
 jobs:
   check:
-    name: check ${{ inputs.os }} ${{ inputs.ref }} ${{ inputs.test }}${{ inputs.against && ' against' }}${{ inputs.tiers && ' tiers of ' }}${{ inputs.tiers }}
+    name: check ${{ inputs.os }} ${{ inputs.ref }} ${{ inputs.test }}${{ inputs.against && ' against' || '' }}${{ inputs.tiers && ' tiers of ' || '' }}${{ inputs.tiers }}
     if: ${{ !inputs.fuzz }}
     runs-on: ${{ inputs.os }}
     timeout-minutes: 45

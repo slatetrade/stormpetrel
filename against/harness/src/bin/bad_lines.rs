@@ -80,6 +80,7 @@ fn main() {
   }
 
   print_tables("quinn_0_11_19", "quinn_main", &results);
+  let _ = std::io::Write::flush(&mut std::io::stdout());
   eprintln!(
     "\n[bad-lines] completed all {} lines x {} loads for both builds in {:.2}s",
     ALL_LINES.len(),

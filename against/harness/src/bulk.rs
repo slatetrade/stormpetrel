@@ -944,7 +944,6 @@ pub struct CellSummary {
   pub many_p50_med: Option<Duration>,
   pub many_p50_max: Option<Duration>,
   pub many_max_med: Option<Duration>,
-  pub many_max_max: Option<Duration>,
   pub dgram_lat_p50_med: Option<Duration>,
   pub dgram_lat_p99_med: Option<Duration>,
   pub dgram_sent_med: u64,
@@ -968,16 +967,15 @@ impl CellSummary {
     let elapsed_med = median_dur(&mut elapsed);
     let elapsed_max = *elapsed.last().unwrap();
 
-    let (many_p50_med, many_p50_max, many_max_med, many_max_max) = if runs[0].many_p50.is_some() {
+    let (many_p50_med, many_p50_max, many_max_med) = if runs[0].many_p50.is_some() {
       let mut p50s: Vec<Duration> = runs.iter().map(|r| r.many_p50.unwrap()).collect();
       let mut maxs: Vec<Duration> = runs.iter().map(|r| r.many_max.unwrap()).collect();
       let p50_m = median_dur(&mut p50s);
       let p50_w = *p50s.last().unwrap();
       let max_m = median_dur(&mut maxs);
-      let max_w = *maxs.last().unwrap();
-      (Some(p50_m), Some(p50_w), Some(max_m), Some(max_w))
+      (Some(p50_m), Some(p50_w), Some(max_m))
     } else {
-      (None, None, None, None)
+      (None, None, None)
     };
 
     let dgram_lat_p50_med = {
@@ -1011,7 +1009,6 @@ impl CellSummary {
       many_p50_med,
       many_p50_max,
       many_max_med,
-      many_max_max,
       dgram_lat_p50_med,
       dgram_lat_p99_med,
       dgram_sent_med,
@@ -1105,20 +1102,20 @@ pub fn print_tables(
       }
       Load::Many => {
         println!(
-          "| Line | Seeds | {engine_a} total (med / worst) | {engine_a} stream p50 / p100 | {engine_b} total (med / worst) | {engine_b} stream p50 / p100 | {engine_a} counts | {engine_b} counts |"
+          "| Line | Seeds | {engine_a} total (med / worst) | {engine_a} stream p50 (med / worst) ; p100 | {engine_b} total (med / worst) | {engine_b} stream p50 (med / worst) ; p100 | {engine_a} counts | {engine_b} counts |"
         );
         println!("|---|---:|---:|---:|---:|---:|---|---|");
         for spec in ALL_LINES {
           let (a, b) = &results[&(load.name(), spec.name)];
           println!(
-            "| `{}` | {} | {} | {} / {} | {} | {} / {} | C/S {}/{} ({}/{}) line {}/{} snd {}/{} | C/S {}/{} ({}/{}) line {}/{} snd {}/{} |",
+            "| `{}` | {} | {} | {} ; {} | {} | {} ; {} | C/S {}/{} ({}/{}) line {}/{} snd {}/{} | C/S {}/{} ({}/{}) line {}/{} snd {}/{} |",
             spec.name,
             spec.seeds,
             fmt_med_max(a.elapsed_med, a.elapsed_max, a.seeds),
-            fmt_ms(a.many_p50_med.unwrap()),
+            fmt_med_max(a.many_p50_med.unwrap(), a.many_p50_max.unwrap(), a.seeds),
             fmt_ms(a.many_max_med.unwrap()),
             fmt_med_max(b.elapsed_med, b.elapsed_max, b.seeds),
-            fmt_ms(b.many_p50_med.unwrap()),
+            fmt_med_max(b.many_p50_med.unwrap(), b.many_p50_max.unwrap(), b.seeds),
             fmt_ms(b.many_max_med.unwrap()),
             a.c_tx_dgrams_med,
             a.s_tx_dgrams_med,
@@ -1141,7 +1138,7 @@ pub fn print_tables(
       }
       Load::Beside => {
         println!(
-          "| Line | Seeds | {engine_a} down (med / worst) | {engine_a} dgram p50 / p99 / lost(of) | {engine_b} down (med / worst) | {engine_b} dgram p50 / p99 / lost(of) | {engine_a} counts | {engine_b} counts |"
+          "| Line | Seeds | {engine_a} down (med / worst) | {engine_a} dgram p50 / p99 / lost med..max (of) | {engine_b} down (med / worst) | {engine_b} dgram p50 / p99 / lost med..max (of) | {engine_a} counts | {engine_b} counts |"
         );
         println!("|---|---:|---:|---:|---:|---:|---|---|");
         for spec in ALL_LINES {
@@ -1150,6 +1147,16 @@ pub fn print_tables(
           let a_p99 = a.dgram_lat_p99_med.map_or_else(|| "-".to_owned(), fmt_ms);
           let b_p50 = b.dgram_lat_p50_med.map_or_else(|| "-".to_owned(), fmt_ms);
           let b_p99 = b.dgram_lat_p99_med.map_or_else(|| "-".to_owned(), fmt_ms);
+          let a_lost = if a.seeds <= 1 {
+            format!("{}", a.dgram_lost_med)
+          } else {
+            format!("{}..{}", a.dgram_lost_med, a.dgram_lost_max)
+          };
+          let b_lost = if b.seeds <= 1 {
+            format!("{}", b.dgram_lost_med)
+          } else {
+            format!("{}..{}", b.dgram_lost_med, b.dgram_lost_max)
+          };
           println!(
             "| `{}` | {} | {} | {} / {} / {} ({}) | {} | {} / {} / {} ({}) | C/S {}/{} ({}/{}) line {}/{} snd {}/{} | C/S {}/{} ({}/{}) line {}/{} snd {}/{} |",
             spec.name,
@@ -1157,12 +1164,12 @@ pub fn print_tables(
             fmt_med_max(a.elapsed_med, a.elapsed_max, a.seeds),
             a_p50,
             a_p99,
-            a.dgram_lost_med,
+            a_lost,
             a.dgram_sent_med,
             fmt_med_max(b.elapsed_med, b.elapsed_max, b.seeds),
             b_p50,
             b_p99,
-            b.dgram_lost_med,
+            b_lost,
             b.dgram_sent_med,
             a.c_tx_dgrams_med,
             a.s_tx_dgrams_med,

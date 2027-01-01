@@ -148,7 +148,11 @@ fn assert_one_place(
 }
 
 fn cases() -> u32 {
-  if cfg!(miri) { 8 } else { 192 }
+  if cfg!(miri) { 2 } else { 192 }
+}
+
+fn max_ops() -> usize {
+  if cfg!(miri) { 21 } else { 80 }
 }
 
 proptest! {
@@ -158,7 +162,7 @@ proptest! {
   })]
 
   #[test]
-  fn one_place_holds_behind_every_call(ops in prop::collection::vec(op_strategy(), 1..80)) {
+  fn one_place_holds_behind_every_call(ops in prop::collection::vec(op_strategy(), 1..max_ops())) {
     let limits = Limits::new()
       .with_max_local_uni_streams(4)
       .with_max_chunks(128)

@@ -560,6 +560,13 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
 
   #[cfg(test)]
   #[inline]
+  pub(crate) fn ring_capacities(&self, space: Space) -> (usize, usize) {
+    let sp = self.space(space);
+    (sp.packets.capacity(), sp.items.capacity())
+  }
+
+  #[cfg(test)]
+  #[inline]
   pub(crate) const fn ssthresh(&self) -> u64 {
     self.congestion.ssthresh()
   }
@@ -1551,6 +1558,8 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       let sp = self.space_mut(space);
       sp.largest_acked = None;
       sp.skipped = None;
+      sp.packets.release();
+      sp.items.release();
       self.pto_count = 0;
     } else {
       self.quiet_marks.clear();

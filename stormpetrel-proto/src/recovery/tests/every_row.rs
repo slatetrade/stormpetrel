@@ -246,6 +246,41 @@ fn sec2_discard_initial_resets_pto_and_discard_data_keeps_numbers_and_pto() {
 }
 
 #[test]
+fn sec2_discard_releases_handshake_ring_memory_and_keeps_data() {
+  let mut lazy = Recovery::<u32>::new(true, Limits::new());
+  for (idx, space) in Space::ALL.into_iter().enumerate() {
+    assert!(lazy.item(space, idx as u32 + 1));
+    let _ = lazy.sent(ms(idx as u64 * 10), space, pkt(1200, true));
+    let (p_cap, i_cap) = lazy.ring_capacities(space);
+    assert!(p_cap > 0 && i_cap > 0, "{space:?} must allocate lazily");
+  }
+
+  lazy.discard(Space::Initial, |_, _| {});
+  assert_eq!(lazy.ring_capacities(Space::Initial), (0, 0));
+
+  lazy.discard(Space::Handshake, |_, _| {});
+  assert_eq!(lazy.ring_capacities(Space::Handshake), (0, 0));
+
+  let data_caps = lazy.ring_capacities(Space::Data);
+  lazy.discard(Space::Data, |_, _| {});
+  assert_eq!(lazy.ring_capacities(Space::Data), data_caps);
+  assert!(lazy.item(Space::Data, 99));
+  let _ = lazy.sent(ms(50), Space::Data, pkt(1200, true));
+  #[cfg(feature = "simulation")]
+  lazy.check().unwrap();
+
+  // Pre-reserved rings keep their backing storage after discard.
+  let mut reserved = new_rec(true, Limits::new());
+  let init_caps = reserved.ring_capacities(Space::Initial);
+  let hs_caps = reserved.ring_capacities(Space::Handshake);
+  assert!(init_caps.0 > 0 && init_caps.1 > 0);
+  reserved.discard(Space::Initial, |_, _| {});
+  reserved.discard(Space::Handshake, |_, _| {});
+  assert_eq!(reserved.ring_capacities(Space::Initial), init_caps);
+  assert_eq!(reserved.ring_capacities(Space::Handshake), hs_caps);
+}
+
+#[test]
 fn sec2_retry_settles_lost_resets_state_and_keeps_packet_numbers() {
   let mut rec = new_rec(true, Limits::new());
   assert!(rec.item(Space::Initial, 7));

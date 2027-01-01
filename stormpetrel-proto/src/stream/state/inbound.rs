@@ -132,6 +132,7 @@ impl<B, A: Allocator> Streams<B, A> {
     )
   }
 
+  #[inline]
   fn resolve_stream(
     &mut self,
     stream: StreamId,

@@ -49,6 +49,7 @@ impl Stored {
   }
 
   /// Copies `data` at `start` (`start + data.len() <= 4096`) and sets presence bits.
+  #[inline]
   pub(crate) fn write_slice(&mut self, start: usize, data: &[u8]) {
     let Some(end) = start.checked_add(data.len()) else {
       return;
@@ -93,6 +94,7 @@ impl Stored {
   }
 
   /// Length of the contiguous run of present octets from `start`, scanning whole 64-bit words.
+  #[inline]
   pub(crate) fn contiguous_from(&self, start: usize) -> usize {
     if start >= BLOCK_SIZE {
       return 0;
@@ -515,6 +517,7 @@ impl<A: Allocator> RecvPool<A> {
   }
 
   /// Stores `data` starting at `offset` (skipping `< state.ready`) and advances `state.ready`.
+  #[inline]
   pub(crate) fn store_slice(
     &mut self,
     state: &mut RecvState,
@@ -575,6 +578,7 @@ impl<A: Allocator> RecvPool<A> {
   }
 
   /// Advances `state.ready` across contiguous present octets word-by-word.
+  #[inline]
   pub(crate) fn advance_ready(&self, state: &mut RecvState, crypto: Option<Level>) {
     while state.stored_blocks > 0 && state.final_size.is_none_or(|fs| state.ready < fs) {
       let blk_idx = self.row_get(state, crypto, state.ready >> BLOCK_SHIFT);
@@ -600,6 +604,7 @@ impl<A: Allocator> RecvPool<A> {
   }
 
   /// Returns the first contiguous unread slice `[state.read .. ready_in_block)`.
+  #[inline]
   pub(crate) fn peek_ready(&self, state: &RecvState, crypto: Option<Level>) -> Option<&[u8]> {
     if state.read >= state.ready {
       return None;
@@ -617,6 +622,7 @@ impl<A: Allocator> RecvPool<A> {
   }
 
   /// Frees every stored block at or below `state.read`, returning the stream's row when empty.
+  #[inline]
   pub(crate) fn free_before_read(&mut self, state: &mut RecvState, crypto: Option<Level>) {
     let target_blk = state.read >> BLOCK_SHIFT;
     let is_crypto = crypto.is_some();

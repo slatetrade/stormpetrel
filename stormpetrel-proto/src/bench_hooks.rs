@@ -566,10 +566,22 @@ static BENCH_STREAM_16K: [u8; 16_384] = [0x5au8; 16_384];
 static BENCH_SMALL_64: [u8; 64] = [0x3cu8; 64];
 static BENCH_DGRAM_48: [u8; 48] = [0x6eu8; 48];
 
+/// Distinct buffer wrapper so packet benchmarks monomorphize [`Streams`]
+/// independently from the standalone stream benchmarks under `codegen-units = 1`.
+#[repr(transparent)]
+struct BenchPacketSlice(&'static [u8]);
+
+impl AsRef<[u8]> for BenchPacketSlice {
+  #[inline]
+  fn as_ref(&self) -> &[u8] {
+    self.0
+  }
+}
+
 /// Pre-reserved packet-layer send benchmark harness (`quic_packet_send_1000`
 /// and `quic_packet_small_frames_1000`).
 pub struct BenchPacketSend {
-  packets: Packets<Hollow, &'static [u8], Global>,
+  packets: Packets<Hollow, BenchPacketSlice, Global>,
   stream: StreamId,
   peer_id: ConnectionId,
   our_id: ConnectionId,
@@ -610,6 +622,9 @@ impl BenchPacketSend {
         max_datagram_frame_size: Some(1_200),
       })
       .ok()?;
+    packets
+      .recovery_mut()
+      .set_next_pn_for_bench(Space::Data, 40_000, Some(39_999));
     let stream = packets.streams_mut().open(StreamDir::Bidi).ok()?;
     let peer_id = ConnectionId::from_slice(&[0x22; 8]).ok()?;
     let our_id = ConnectionId::from_slice(&[0x11; 8]).ok()?;
@@ -619,8 +634,8 @@ impl BenchPacketSend {
       peer_id,
       our_id,
       now_ns: 1_000_000,
-      rx_pn: 0,
-      last_acked: None,
+      rx_pn: 40_000,
+      last_acked: Some(39_999),
       out: [0u8; 1_452],
     })
   }
@@ -678,7 +693,7 @@ impl BenchPacketSend {
         let _ = self
           .packets
           .streams_mut()
-          .send(self.stream, BENCH_STREAM_16K.as_slice());
+          .send(self.stream, BenchPacketSlice(BENCH_STREAM_16K.as_slice()));
       }
       self.now_ns = self.now_ns.saturating_add(1_000_000);
       let now = Time::from_nanos(self.now_ns);
@@ -734,11 +749,11 @@ impl BenchPacketSend {
       let _ = self
         .packets
         .streams_mut()
-        .send(self.stream, BENCH_SMALL_64.as_slice());
+        .send(self.stream, BenchPacketSlice(BENCH_SMALL_64.as_slice()));
       let _ = self
         .packets
         .streams_mut()
-        .send_datagram(BENCH_DGRAM_48.as_slice(), 1_200);
+        .send_datagram(BenchPacketSlice(BENCH_DGRAM_48.as_slice()), 1_200);
       let _ = self.packets.received_mut().insert(
         Space::Data,
         now,
@@ -773,7 +788,7 @@ impl BenchPacketSend {
 
 /// Pre-reserved packet-layer receive benchmark harness (`quic_packet_receive_1000`).
 pub struct BenchPacketRecv {
-  packets: Packets<Hollow, &'static [u8], Global>,
+  packets: Packets<Hollow, BenchPacketSlice, Global>,
   pkt: [u8; 1_452],
   next_pn: u64,
   next_offset: u64,
@@ -820,7 +835,7 @@ impl BenchPacketRecv {
     Some(Self {
       packets,
       pkt,
-      next_pn: 0,
+      next_pn: 40_000,
       next_offset: 0,
       now_ns: 1_000_000,
     })
@@ -935,7 +950,7 @@ impl BenchPacketRecv {
 
 /// Pre-reserved ACK-alone packet build/seal benchmark (`quic_packet_ack_alone_1000`).
 pub struct BenchPacketAckAlone {
-  packets: Packets<Hollow, &'static [u8], Global>,
+  packets: Packets<Hollow, BenchPacketSlice, Global>,
   peer_id: ConnectionId,
   our_id: ConnectionId,
   now_ns: u64,
@@ -956,6 +971,9 @@ impl BenchPacketAckAlone {
     packets.levels_mut().install_data(now, now, next, u64::MAX);
     packets.levels_mut().complete();
     packets.levels_mut().confirm();
+    packets
+      .recovery_mut()
+      .set_next_pn_for_bench(Space::Data, 40_000, None);
     let peer_id = ConnectionId::from_slice(&[0x22; 8]).ok()?;
     let our_id = ConnectionId::from_slice(&[0x11; 8]).ok()?;
     Some(Self {
@@ -963,7 +981,7 @@ impl BenchPacketAckAlone {
       peer_id,
       our_id,
       now_ns: 1_000_000,
-      rx_pn: 0,
+      rx_pn: 40_000,
       out: [0u8; 128],
     })
   }

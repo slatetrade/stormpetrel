@@ -88,7 +88,7 @@ pub const fn is_reserved_id(id: u64) -> bool {
   matches!(id.checked_rem(31), Some(27))
 }
 
-/// Which endpoint role sent (or is sending) a set of transport parameters.
+/// The role of an endpoint: whose transport parameters or whose keys these are.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, IsVariant)]
 pub enum EndpointRole {
   /// Client: forbidden from sending server-only parameters (RFC 9000 §18.2).

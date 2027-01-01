@@ -10,9 +10,11 @@
 //! this module or its per-struct mark words exist (zero bytes, zero
 //! instructions).
 
-#[cfg(any(feature = "alloc", feature = "std"))]
-use crate::time::Time;
 use core::time::Duration;
+
+use crate::time::Time;
+
+pub use crate::keys::plain::{Plain, PlainHeader, PlainPacket};
 
 /// An internal state invariant failed during a simulation `check()`.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, thiserror::Error)]
@@ -67,6 +69,13 @@ pub const MARKS: &[&str] = &[
   "stream.datagram_dropped_oversized",
   "stream.flow_window_update_queued",
   "stream.peer_streams_credit_queued",
+  "keys.changed_by_us",
+  "keys.changed_by_peer",
+  "keys.changed_by_both",
+  "keys.old_behind_new",
+  "keys.next_missing",
+  "keys.used_up",
+  "keys.too_many_failed",
 ];
 
 const _: () = assert!(MARKS.len() <= 128);
@@ -125,6 +134,20 @@ pub(crate) const MARK_STREAM_DATAGRAM_DROPPED_OVERSIZED: u128 = 1 << 24;
 pub(crate) const MARK_STREAM_FLOW_WINDOW_UPDATE_QUEUED: u128 = 1 << 25;
 #[allow(dead_code)]
 pub(crate) const MARK_STREAM_PEER_STREAMS_CREDIT_QUEUED: u128 = 1 << 26;
+#[allow(dead_code)]
+pub(crate) const MARK_KEYS_CHANGED_BY_US: u128 = 1 << 27;
+#[allow(dead_code)]
+pub(crate) const MARK_KEYS_CHANGED_BY_PEER: u128 = 1 << 28;
+#[allow(dead_code)]
+pub(crate) const MARK_KEYS_CHANGED_BY_BOTH: u128 = 1 << 29;
+#[allow(dead_code)]
+pub(crate) const MARK_KEYS_OLD_BEHIND_NEW: u128 = 1 << 30;
+#[allow(dead_code)]
+pub(crate) const MARK_KEYS_NEXT_MISSING: u128 = 1 << 31;
+#[allow(dead_code)]
+pub(crate) const MARK_KEYS_USED_UP: u128 = 1 << 32;
+#[allow(dead_code)]
+pub(crate) const MARK_KEYS_TOO_MANY_FAILED: u128 = 1 << 33;
 
 /// Architecture-independent 64-bit FNV-1a state digester.
 ///
@@ -199,13 +222,11 @@ impl Hasher {
     }
   }
 
-  #[cfg(any(feature = "alloc", feature = "std"))]
   #[inline]
   pub(crate) fn write_time(&mut self, t: Time) {
     self.write_u64(t.as_nanos());
   }
 
-  #[cfg(any(feature = "alloc", feature = "std"))]
   #[inline]
   pub(crate) fn write_opt_time(&mut self, t: Option<Time>) {
     match t {

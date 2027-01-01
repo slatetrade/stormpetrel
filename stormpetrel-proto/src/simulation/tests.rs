@@ -493,8 +493,13 @@ fn recovery_all_marks_are_reachable_and_named() {
   st.check().unwrap();
   seen |= st.marks();
 
-  // Every single named mark in `MARKS` must have been exercised!
-  for (bit, name) in MARKS.iter().enumerate() {
+  // Every named mark of these three in `MARKS` must have been exercised. The keys look after
+  // their own.
+  for (bit, name) in MARKS
+    .iter()
+    .enumerate()
+    .filter(|(_, name)| !name.starts_with("keys."))
+  {
     assert_ne!(
       seen & (1u128 << bit),
       0,

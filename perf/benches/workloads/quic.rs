@@ -24,11 +24,17 @@
 //!   at `hi`) written as `STREAM` frames and settled in packet order.
 //! - `quic_stream_send_1m_reverse_ack`: same `n` x 16 KiB chunks settled from
 //!   the last packet back to the first.
+//! - `quic_seal_1200`, `quic_open_1200`: `n` 1-RTT packets of 1,200 octets, over
+//!   keys that never look at the payload: a tag is a number, and a mask is the
+//!   sample. What is counted is everything around the cryptography: the header
+//!   written, the key chosen, the mask put on or taken off, the state kept.
 
 use std::hint::black_box;
 
 use stormpetrel_proto::{
-  __bench::{BenchFullRing, BenchReceived, BenchRecovery, BenchStreamRecv, BenchStreamSend},
+  __bench::{
+    BenchFullRing, BenchKeys, BenchReceived, BenchRecovery, BenchStreamRecv, BenchStreamSend,
+  },
   AckRange, ConnectionId, EncodedPacketNumber, Frame, PacketNumberLen, ShortHeader, StreamFrame,
   frame::{decode_frame, encode_ack},
   packet::decode_packet,
@@ -228,5 +234,39 @@ pub(super) fn stream_send_1m_reverse_ack(n: usize, region: &mut Region<'_>) {
 
   region(&mut || {
     black_box(bench.run_chunks(black_box(n), black_box(&STREAM_CHUNK_16K), true));
+  });
+}
+
+pub(super) fn seal_1200(n: usize, region: &mut Region<'_>) {
+  let mut keys = BenchKeys::new();
+  let mut packet = [0x5au8; 1_200];
+  assert_eq!(keys.seal(&mut packet), 9);
+
+  region(&mut || {
+    let mut acc = 0usize;
+    for _ in 0..n {
+      acc = acc.wrapping_add(keys.seal(black_box(&mut packet)));
+    }
+    black_box(acc);
+  });
+}
+
+pub(super) fn open_1200(n: usize, region: &mut Region<'_>) {
+  let mut keys = BenchKeys::new();
+  let mut packet = [0x5au8; 1_200];
+  let at = keys.seal(&mut packet);
+  // The mask covers nothing behind the number, so this much of a packet has to be put back.
+  let sealed: [u8; 16] = *packet.first_chunk().expect("a header");
+  assert_eq!(keys.open(at, &mut packet), 1_200 - 11 - 16);
+
+  region(&mut || {
+    let mut acc = 0usize;
+    for _ in 0..n {
+      if let Some(header) = packet.first_chunk_mut() {
+        *header = sealed;
+      }
+      acc = acc.wrapping_add(keys.open(black_box(at), black_box(&mut packet)));
+    }
+    black_box(acc);
   });
 }

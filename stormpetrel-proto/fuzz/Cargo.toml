@@ -53,5 +53,19 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "keys"
+path = "fuzz_targets/keys.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "token"
+path = "fuzz_targets/token.rs"
+test = false
+doc = false
+bench = false
+
 # Standalone: not a member of the stormpetrel workspace.
 [workspace]

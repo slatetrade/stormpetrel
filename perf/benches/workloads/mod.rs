@@ -8,6 +8,7 @@
 //! | wire | `quic_short_header`, `quic_stream_frame`, `quic_ack_1`, `quic_ack_8`, `quic_ack_64` | short header decode, STREAM frame decode, and ACK decode + range walk |
 //! | recovery | `quic_recovery_ack_1000`, `quic_recovery_full_ring_1000`, `quic_received_in_order` | 1,000-packet ACK/loss sweep, full-ring churn at bound, and in-order ACK generation |
 //! | streams | `quic_stream_in_order_take`, `quic_stream_gap_64k`, `quic_stream_send_1m_in_order`, `quic_stream_send_1m_reverse_ack` | stream reassembly and 1 MiB chunked send/ack hot paths |
+//! | keys | `quic_seal_1200`, `quic_open_1200` | 1-RTT packets of 1,200 octets sealed and opened, without the cryptography |
 
 #![allow(dead_code)]
 
@@ -27,6 +28,8 @@ pub enum Family {
   Recovery,
   /// Stream receive reassembly and chunked send/settlement hot paths.
   Streams,
+  /// Packet protection, less the cryptography.
+  Keys,
 }
 
 impl Family {
@@ -36,6 +39,7 @@ impl Family {
       Self::Wire => "wire",
       Self::Recovery => "recovery",
       Self::Streams => "streams",
+      Self::Keys => "keys",
     }
   }
 }
@@ -134,6 +138,20 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 32,
     hi: 64,
     run: quic::stream_send_1m_reverse_ack,
+  },
+  Workload {
+    name: "quic_seal_1200",
+    family: Family::Keys,
+    lo: 32,
+    hi: 64,
+    run: quic::seal_1200,
+  },
+  Workload {
+    name: "quic_open_1200",
+    family: Family::Keys,
+    lo: 32,
+    hi: 64,
+    run: quic::open_1200,
   },
 ];
 

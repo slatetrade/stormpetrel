@@ -175,6 +175,19 @@ impl<'a> ProtectedPacket<'a> {
     }
   }
 
+  /// Returns which of the four kinds it is that carry frames, each of which has keys of its own
+  /// (RFC 9001 §4.1.4), or `None` for a packet without header protection.
+  #[inline]
+  pub const fn packet_type(&self) -> Option<PacketType> {
+    match self {
+      Self::Initial(_) => Some(PacketType::Initial),
+      Self::ZeroRtt(_) => Some(PacketType::ZeroRtt),
+      Self::Handshake(_) => Some(PacketType::Handshake),
+      Self::Short(_) => Some(PacketType::OneRtt),
+      Self::Retry(_) | Self::VersionNegotiation(_) | Self::UnknownVersion(_) => None,
+    }
+  }
+
   /// Returns the byte offset within [`raw`](Self::raw) where the protected
   /// Packet Number field begins, or `None` for packets without header protection.
   #[inline]
@@ -742,7 +755,10 @@ impl<'a> UnprotectedHeader<'a> {
 }
 
 #[inline]
-fn extract_hp_sample(raw: &[u8], protected_offset: usize) -> Option<&[u8; HP_SAMPLE_LEN]> {
+pub(crate) fn extract_hp_sample(
+  raw: &[u8],
+  protected_offset: usize,
+) -> Option<&[u8; HP_SAMPLE_LEN]> {
   let start = protected_offset.checked_add(HP_SAMPLE_OFFSET)?;
   let end = start.checked_add(HP_SAMPLE_LEN)?;
   let slice = raw.get(start..end)?;

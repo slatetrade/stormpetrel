@@ -27,24 +27,26 @@ macro_rules! no_panic_shim {
 
 use core::{
   hint::black_box,
-  net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
+  net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
   time::Duration,
 };
 
 use stormpetrel_proto::{
   AckRange, BufferTooSmallDetail, CongestionAlgorithm, ConnectionCloseFrame, ConnectionId,
   CryptoFrame, DataBlockedFrame, DatagramFrame, EcnCounts, EncodedPacketNumber, EndpointRole,
-  Frame, InitialHeader, Limits, LongHeader, LongHeaderKind, MaxDataFrame, MaxStreamDataFrame,
-  MaxStreamsFrame, NewConnectionIdFrame, NewTokenFrame, PacketNumberLen, PacketType,
-  PathChallengeFrame, PathResponseFrame, PreferredAddress, ProtectedPacket, ResetStreamFrame,
-  RetireConnectionIdFrame, RetryHeader, ShortHeader, StopSendingFrame, StreamDataBlockedFrame,
-  StreamDir, StreamFrame, StreamsBlockedFrame, Time, TransportError, TransportParameters,
-  TruncatedDetail, VERSION_1, VersionNegotiationHeader,
+  Frame, InitialHeader, Limits, LongHeader, LongHeaderKind, MAX_TOKEN_LEN, MaxDataFrame,
+  MaxStreamDataFrame, MaxStreamsFrame, NewConnectionIdFrame, NewTokenFrame, PacketNumberLen,
+  PacketType, PathChallengeFrame, PathResponseFrame, PreferredAddress, ProtectedPacket,
+  ResetStreamFrame, RetireConnectionIdFrame, RetryHeader, ShortHeader, StopSendingFrame,
+  StreamDataBlockedFrame, StreamDir, StreamFrame, StreamsBlockedFrame, Time, TransportError,
+  TransportParameters, TruncatedDetail, VERSION_1, VersionNegotiationHeader,
   frame::{ack_encoded_len, decode_frame, decode_payload, encode_ack},
   no_panic_internals::{
-    NoPanicRecovery, NoPanicStreams, received_insert_and_write, recovery_handle_ack,
-    recovery_handle_deadline, recovery_lifecycle_ops, recovery_sent, streams_receive,
-    streams_settle, streams_write_control, streams_write_octets,
+    NoPanicKeys, NoPanicRecovery, NoPanicStreams, RESET_CHANCE, keys_move_on, keys_open, keys_seal,
+    received_insert_and_write, recovery_handle_ack, recovery_handle_deadline,
+    recovery_lifecycle_ops, recovery_sent, reset_write_and_find, retry_write_and_check,
+    streams_receive, streams_settle, streams_write_control, streams_write_octets, token_read,
+    token_write,
   },
   packet::{decode_datagram, decode_packet, decode_unprotected_long, decode_unprotected_short},
   packet_number, transport_params, varint,
@@ -943,6 +945,234 @@ fn streams_are_panic_free() {
       black_box(0),
       black_box(true),
     ) > 0
+  );
+}
+
+// ── packet protection, key updates, tokens, Retry & resets ───────────────────
+
+no_panic_shim! {
+  /// Shim over `Levels::seal`, `DataKeys::seal`, and `seal_packet`.
+  fn shim_keys_seal(
+    keys: &mut NoPanicKeys,
+    now_ns: u64,
+    is_short: bool,
+    is_close: bool,
+    number: u64,
+    packet: &mut [u8],
+  ) -> usize {
+    keys_seal(keys, now_ns, is_short, is_close, number, packet)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Levels::open`, `DataKeys::open`, and `DataKeys::acked`.
+  fn shim_keys_open(
+    keys: &mut NoPanicKeys,
+    now_ns: u64,
+    pto_ns: u64,
+    is_short: bool,
+    at: usize,
+    largest: Option<u64>,
+    packet: &mut [u8],
+  ) -> usize {
+    keys_open(keys, now_ns, pto_ns, is_short, at, largest, packet)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Levels::deadline`, `Levels::handle_deadline`, `DataKeys::want_change`,
+  /// `DataKeys::take_next_owed`, and `DataKeys::bring_next`.
+  fn shim_keys_move_on(keys: &mut NoPanicKeys, now_ns: u64, next: u64) -> usize {
+    keys_move_on(keys, now_ns, next)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `write_token`.
+  fn shim_token_write(
+    salt: [u8; 16],
+    ids: Option<(&[u8], &[u8])>,
+    to: SocketAddr,
+    date: u64,
+    out: &mut [u8; MAX_TOKEN_LEN],
+  ) -> usize {
+    token_write(salt, ids, to, date, out)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `read_token`.
+  fn shim_token_read(
+    token: &[u8],
+    from: SocketAddr,
+    id: &[u8],
+    date: u64,
+    age_secs: u64,
+  ) -> usize {
+    token_read(token, from, id, date, age_secs)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `write_retry` and `check_retry`.
+  fn shim_retry(first_id: &[u8], id: &[u8], token: &[u8], out: &mut [u8]) -> usize {
+    retry_write_and_check(first_id, id, token, out)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `write_reset`, `last_octets`, and `is_reset`.
+  fn shim_reset(
+    id: &[u8],
+    answered: usize,
+    chance: &[u8; RESET_CHANCE],
+    out: &mut [u8],
+  ) -> usize {
+    reset_write_and_find(id, answered, chance, out)
+  }
+}
+
+#[test]
+fn packet_protection_is_panic_free() {
+  // It opens what it has sealed itself, so its keys change from packet to packet.
+  let mut keys = NoPanicKeys::new(1);
+  for number in 0..4u64 {
+    let now_ns = number * 1_000_000_000;
+    for is_short in [true, false] {
+      let mut packet = [0u8; 64];
+      let at = if is_short { 1 } else { 9 };
+      assert_eq!(
+        shim_keys_seal(
+          black_box(&mut keys),
+          black_box(now_ns),
+          black_box(is_short),
+          black_box(false),
+          black_box(number),
+          black_box(packet.as_mut_slice()),
+        ),
+        at
+      );
+      assert_eq!(
+        shim_keys_open(
+          black_box(&mut keys),
+          black_box(now_ns),
+          black_box(1_000),
+          black_box(is_short),
+          black_box(at),
+          black_box(number.checked_sub(1)),
+          black_box(packet.as_mut_slice()),
+        ),
+        64 - at - 1 - 16
+      );
+    }
+    assert!(
+      shim_keys_move_on(
+        black_box(&mut keys),
+        black_box(now_ns),
+        black_box(number + 1)
+      ) > 0
+    );
+  }
+  // A number that was sealed already, and a packet without a sample.
+  assert_eq!(
+    shim_keys_seal(
+      black_box(&mut keys),
+      black_box(u64::MAX),
+      black_box(true),
+      black_box(true),
+      black_box(0),
+      black_box([0u8; 64].as_mut_slice()),
+    ),
+    1
+  );
+  assert_eq!(
+    shim_keys_open(
+      black_box(&mut keys),
+      black_box(u64::MAX),
+      black_box(u64::MAX),
+      black_box(true),
+      black_box(usize::MAX),
+      black_box(Some(u64::MAX)),
+      black_box([0u8; 40].as_mut_slice()),
+    ),
+    usize::MAX
+  );
+}
+
+#[test]
+fn tokens_retries_and_resets_are_panic_free() {
+  let home = SocketAddr::from(([192, 0, 2, 1], 443));
+  let (first_id, id) = ([1u8; 8], [2u8; 20]);
+  let mut token = [0u8; MAX_TOKEN_LEN];
+  let len = 89;
+  assert_eq!(
+    shim_token_write(
+      black_box([3; 16]),
+      black_box(Some((first_id.as_slice(), id.as_slice()))),
+      black_box(home),
+      black_box(1_000),
+      black_box(&mut token),
+    ),
+    len
+  );
+  assert_eq!(
+    shim_token_read(
+      black_box(&token[..len]),
+      black_box(home),
+      black_box(id.as_slice()),
+      black_box(1_001),
+      black_box(15),
+    ),
+    12
+  );
+  assert_eq!(
+    shim_token_read(
+      black_box([0u8; 300].as_slice()),
+      black_box(home),
+      black_box(id.as_slice()),
+      black_box(0),
+      black_box(u64::MAX),
+    ),
+    1
+  );
+
+  let mut out = [0u8; 256];
+  assert_eq!(
+    shim_retry(
+      black_box(first_id.as_slice()),
+      black_box(id.as_slice()),
+      black_box(&token[..len]),
+      black_box(out.as_mut_slice()),
+    ),
+    7 + 8 + 20 + len + 16 + 1
+  );
+  assert_eq!(
+    shim_retry(
+      black_box([].as_slice()),
+      black_box(id.as_slice()),
+      black_box([].as_slice()),
+      black_box([0u8; 4].as_mut_slice()),
+    ),
+    usize::MAX
+  );
+
+  assert_eq!(
+    shim_reset(
+      black_box(id.as_slice()),
+      black_box(1_200),
+      black_box(&[0xff; RESET_CHANCE]),
+      black_box(out.as_mut_slice()),
+    ),
+    62
+  );
+  assert_eq!(
+    shim_reset(
+      black_box([].as_slice()),
+      black_box(0),
+      black_box(&[0; RESET_CHANCE]),
+      black_box([].as_mut_slice()),
+    ),
+    1
   );
 }
 

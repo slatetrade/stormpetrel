@@ -1,12 +1,20 @@
-//! Benchmark hooks for private `recovery` and `received` modules (W12 perf).
+//! Benchmark hooks for private `recovery`, `received` and `keys` modules (W12 perf).
 //! Doc-hidden and exempt from semver.
 
 use core::time::Duration;
 use std::{alloc::Global, vec::Vec};
 
 use crate::{
+  cid::ConnectionId,
   frame::{AckFrame, AckRange, Frame, StreamDir, StreamFrame, decode_frame, encode_ack},
+  keys::{
+    hollow::{Hollow, HollowKeys},
+    levels::Levels,
+    protect::Purpose,
+  },
   limits::Limits,
+  packet::{PacketType, ShortHeader},
+  packet_number,
   received::{EcnCodepoint, Received, Space},
   recovery::{Fate, Recovery, Room, Sent},
   stream::{
@@ -404,5 +412,76 @@ impl BenchStreamSend {
       }
     }
     bytes_written
+  }
+}
+
+/// What sealing and opening a 1-RTT packet costs around the cryptography, which does next to
+/// nothing here.
+pub struct BenchKeys {
+  levels: Levels<Hollow>,
+  id: ConnectionId,
+  number: u64,
+}
+
+impl Default for BenchKeys {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl BenchKeys {
+  /// A connection behind its handshake.
+  pub fn new() -> Self {
+    let [now, next] = [HollowKeys::new(1), HollowKeys::new(2)];
+    let mut levels = Levels::new();
+    levels.install_data(now, now, next, u64::MAX);
+    levels.complete();
+    levels.confirm();
+    Self {
+      levels,
+      id: ConnectionId::from_slice(&[0x11; 8]).unwrap_or_default(),
+      number: 1_000,
+    }
+  }
+
+  /// Writes the header of the next packet into `packet`, and seals it. Returns where its number
+  /// begins, or 0 if it was refused.
+  #[inline]
+  pub fn seal(&mut self, packet: &mut [u8]) -> usize {
+    self.number = self.number.saturating_add(1);
+    let acked = self.number.saturating_sub(200);
+    let Ok(number) = packet_number::encode(self.number, Some(acked)) else {
+      return 0;
+    };
+    let Ok(written) = ShortHeader::new(self.id, false, false, number).encode(packet) else {
+      return 0;
+    };
+    let sealed = self.levels.seal(
+      Time::from_nanos(1),
+      PacketType::OneRtt,
+      Purpose::Traffic,
+      self.number,
+      &written,
+      packet,
+    );
+    match sealed {
+      Ok(()) => written.pn_offset(),
+      Err(_) => 0,
+    }
+  }
+
+  /// Opens the packet that was sealed last. Returns how long its payload is, or 0 if it was
+  /// refused.
+  #[inline]
+  pub fn open(&mut self, at: usize, packet: &mut [u8]) -> usize {
+    let opened = self.levels.open(
+      Time::from_nanos(1),
+      Duration::from_millis(1),
+      PacketType::OneRtt,
+      at,
+      self.number.checked_sub(1),
+      packet,
+    );
+    opened.map_or(0, |opened| opened.payload().len())
   }
 }

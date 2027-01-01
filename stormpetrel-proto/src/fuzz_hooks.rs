@@ -1,7 +1,10 @@
-//! Fuzz harness hooks for private `recovery` and `received` modules.
+//! Fuzz harness hooks for private `recovery`, `received` and `keys` modules.
 //! Gated behind `cfg(fuzzing)`, doc-hidden, and exempt from semver.
 
-use core::time::Duration;
+use core::{
+  net::{IpAddr, Ipv6Addr, SocketAddr},
+  time::Duration,
+};
 use std::{
   alloc::{Allocator, Global},
   collections::BTreeSet,
@@ -9,8 +12,19 @@ use std::{
 };
 
 use crate::{
+  cid::ConnectionId,
+  error::TransportError,
   frame::{AckRange, EcnCounts, Frame, StreamDir, decode_frame, decode_payload, encode_ack},
+  keys::{
+    Crypto, InvalidToken, KeyLimits, MAX_TOKEN_LEN, TAG_LEN, Token, TokenAges, TokenFor,
+    levels::Levels,
+    plain::{Plain, PlainPacket},
+    protect::{Purpose, Unopened},
+    read_token, write_token,
+  },
   limits::{CongestionAlgorithm, Limits},
+  packet::{InitialHeader, LongHeader, LongHeaderKind, PacketType, ShortHeader, decode_packet},
+  packet_number::{EncodedPacketNumber, PacketNumberLen},
   received::{EcnCodepoint, Received, Space},
   recovery::{Fate, Recovery, Room, Sent, View},
   stream::{
@@ -18,6 +32,7 @@ use crate::{
     types::{Item, Level, PeerLimits, Rank, StreamId},
   },
   time::Time,
+  transport_params::EndpointRole,
 };
 
 #[inline]
@@ -741,4 +756,511 @@ pub fn fuzz_stream_calls(data: &[u8]) -> Result<(), &'static str> {
     check_streams(&st)?;
   }
   Ok(())
+}
+
+const KEYS_ID: [u8; 4] = [0xc1, 0xc2, 0xc3, 0xc4];
+const KEYS_PTO: Duration = Duration::from_millis(20);
+
+/// One end of a connection of which there is nothing but the keys.
+struct KeysEnd {
+  levels: Levels<Plain>,
+  plain: Plain,
+  side: EndpointRole,
+  first_change: u64,
+  /// How far the handshake has come.
+  steps: u8,
+  /// The 1-RTT keys that the engine brings next.
+  coming: PlainPacket,
+  /// For each packet number space, the next number, and the largest one that has come.
+  next: [u64; 3],
+  largest: [Option<u64>; 3],
+}
+
+/// A packet that one end has sealed.
+#[derive(Clone)]
+struct KeysPacket {
+  to: usize,
+  kind: PacketType,
+  at: usize,
+  octets: Vec<u8>,
+  number: u64,
+  generation: u64,
+  /// The largest number that it acknowledges.
+  acks: Option<u64>,
+}
+
+const fn kind_of(b: u8) -> PacketType {
+  match b & 3 {
+    0 => PacketType::Initial,
+    1 => PacketType::ZeroRtt,
+    2 => PacketType::Handshake,
+    _ => PacketType::OneRtt,
+  }
+}
+
+const fn space_of_kind(kind: PacketType) -> usize {
+  match kind {
+    PacketType::Initial => 0,
+    PacketType::Handshake => 1,
+    PacketType::ZeroRtt | PacketType::OneRtt => 2,
+  }
+}
+
+impl KeysEnd {
+  fn new(plain: Plain, side: EndpointRole, first_change: u64) -> Self {
+    let mut levels = Levels::new();
+    let id = ConnectionId::from_slice(&KEYS_ID).unwrap_or_default();
+    let (headers, packets) = plain.initial(&id, side);
+    levels.install_initial(headers, packets);
+    let (headers, packets) = plain.keys(PacketType::ZeroRtt, side, 1);
+    levels.install_early(headers, packets);
+    let (headers, packets) = plain.keys(PacketType::Handshake, side, 2);
+    levels.install_handshake(headers, packets);
+    let (_, now) = plain.keys(PacketType::OneRtt, side, 3);
+    Self {
+      levels,
+      plain,
+      side,
+      first_change,
+      steps: 0,
+      coming: now.next_generation().next_generation(),
+      next: [0; 3],
+      largest: [None; 3],
+    }
+  }
+
+  /// The handshake goes on: there are 1-RTT keys, then it is complete, and then confirmed.
+  fn step(&mut self) {
+    match self.steps {
+      0 => {
+        let (headers, now) = self.plain.keys(PacketType::OneRtt, self.side, 3);
+        let next = now.next_generation();
+        self
+          .levels
+          .install_data(headers, now, next, self.first_change);
+      }
+      1 => self.levels.complete(),
+      _ => self.levels.confirm(),
+    }
+    self.steps = self.steps.saturating_add(1);
+  }
+
+  fn generation(&mut self) -> u64 {
+    self.levels.data().map_or(0, |data| data.generation())
+  }
+
+  /// `None`: there are no keys for it, or they are used up.
+  fn seal(
+    &mut self,
+    now: Time,
+    to: usize,
+    kind: PacketType,
+    reserved: u8,
+    filler: u8,
+  ) -> Result<Option<KeysPacket>, &'static str> {
+    let space = space_of_kind(kind);
+    let (number, acks) = match (self.next.get_mut(space), self.largest.get(space)) {
+      (Some(next), Some(largest)) => {
+        let number = *next;
+        *next = next.saturating_add(1);
+        (number, *largest)
+      }
+      _ => return Err("no such space"),
+    };
+    let payload = std::vec![filler; usize::from(filler)];
+    let len = payload.len().saturating_add(TAG_LEN);
+    let id = ConnectionId::from_slice(&KEYS_ID).unwrap_or_default();
+    // Four octets, so that a packet can be as late as it likes.
+    let encoded = EncodedPacketNumber::new(PacketNumberLen::Four, number as u32);
+    let mut octets = std::vec![0u8; len.saturating_add(40)];
+    let long = |kind| LongHeader::new(kind, id, id, len, encoded).with_reserved_bits(reserved);
+    let written = match kind {
+      PacketType::Initial => InitialHeader::new(id, id, &[], len, encoded)
+        .with_reserved_bits(reserved)
+        .encode(&mut octets),
+      PacketType::ZeroRtt => long(LongHeaderKind::ZeroRtt).encode(&mut octets),
+      PacketType::Handshake => long(LongHeaderKind::Handshake).encode(&mut octets),
+      PacketType::OneRtt => ShortHeader::new(id, false, false, encoded)
+        .with_reserved_bits(reserved)
+        .encode(&mut octets),
+    };
+    let Ok(written) = written else {
+      return Err("a header did not fit");
+    };
+    octets.truncate(written.len().saturating_add(len));
+    if let Some((_, behind)) = octets.split_at_mut_checked(written.len())
+      && let Some(room) = behind.get_mut(..payload.len())
+    {
+      room.copy_from_slice(&payload);
+    }
+    match self
+      .levels
+      .seal(now, kind, Purpose::Traffic, number, &written, &mut octets)
+    {
+      Ok(()) => {}
+      Err(TransportError::AeadLimitReached | TransportError::InternalError) => return Ok(None),
+      Err(_) => return Err("an error that sealing does not have"),
+    }
+    let generation = if kind.is_one_rtt() {
+      self.generation()
+    } else {
+      0
+    };
+    Ok(Some(KeysPacket {
+      to,
+      kind,
+      at: written.pn_offset(),
+      octets,
+      number,
+      generation,
+      acks,
+    }))
+  }
+
+  /// Opens a packet as it was sealed.
+  fn receive(
+    &mut self,
+    now: Time,
+    mut packet: KeysPacket,
+    reserved: u8,
+  ) -> Result<(), &'static str> {
+    let space = space_of_kind(packet.kind);
+    let largest = self.largest.get(space).copied().flatten();
+    let before = self.generation();
+    let opened = self.levels.open(
+      now,
+      KEYS_PTO,
+      packet.kind,
+      packet.at,
+      largest,
+      &mut packet.octets,
+    );
+    let opened = match opened {
+      Ok(opened) if reserved == 0 => opened,
+      Err(Unopened::Broken(TransportError::ProtocolViolation)) if reserved != 0 => return Ok(()),
+      Err(Unopened::NoKeys) => return Ok(()),
+      // It may be too old, or the next keys may not have come.
+      Err(Unopened::Refused) if packet.kind.is_one_rtt() && packet.generation != before => {
+        return Ok(());
+      }
+      _ => return Err("an honest packet was not opened, or a broken one was"),
+    };
+    if opened.number() != packet.number || opened.generation() != packet.generation {
+      return Err("a packet was opened as another one");
+    }
+    let filler = packet.octets.get(opened.payload()).unwrap_or(&[]);
+    if filler
+      .iter()
+      .any(|octet| usize::from(*octet) != filler.len())
+    {
+      return Err("a payload has changed");
+    }
+    if let Some(slot) = self.largest.get_mut(space) {
+      *slot = (*slot).max(Some(packet.number));
+    }
+    if let Some(acks) = packet.acks
+      && packet.kind.is_one_rtt()
+      && let Some(data) = self.levels.data()
+      && data
+        .acked(now, KEYS_PTO, acks, opened.generation())
+        .is_err()
+    {
+      return Err("an honest acknowledgement was refused");
+    }
+    Ok(())
+  }
+}
+
+/// Drives the keys of both ends of a connection from raw fuzz bytes: honest packets, in any order
+/// and more than once, damaged ones, and whole datagrams that the fuzzer has written.
+pub fn fuzz_keys(data: &[u8]) -> Result<(), &'static str> {
+  let mut cur = Cursor::new(data);
+  let Some(cfg) = cur.u8() else {
+    return Ok(());
+  };
+  let sealed = if (cfg & 1) != 0 { 64 } else { 1 << 23 };
+  let plain = Plain::new(0).with_limits(KeyLimits::new(sealed, u64::MAX));
+  let first_change = u64::from(cfg >> 2);
+  let mut ends = [EndpointRole::Client, EndpointRole::Server]
+    .map(|side| KeysEnd::new(plain, side, first_change));
+  if (cfg & 2) != 0 {
+    for end in &mut ends {
+      end.step();
+      end.step();
+      end.step();
+    }
+  }
+  let mut now_ns: u64 = 1_000_000;
+  let mut shelf: Vec<(KeysPacket, u8)> = Vec::new();
+
+  while let Some(op) = cur.u8() {
+    now_ns = now_ns.saturating_add(u64::from(op >> 5).saturating_mul(3_000_000));
+    let now = Time::from_nanos(now_ns);
+    let side = usize::from((op >> 4) & 1);
+    match op & 0x0f {
+      // One end seals a packet, which is delivered at once or later.
+      0..=5 => {
+        let Some(what) = cur.u8() else { break };
+        // Mostly 1-RTT, and seldom broken.
+        let kind = if what < 0x80 {
+          PacketType::OneRtt
+        } else {
+          kind_of(what)
+        };
+        let reserved = if (what & 0x7c) == 0x7c { 1 } else { 0 };
+        let Some(end) = ends.get_mut(side) else { break };
+        let to = side ^ 1;
+        let Some(packet) = end.seal(now, to, kind, reserved, what >> 2)? else {
+          continue;
+        };
+        if (what & 0x40) != 0 && shelf.len() < 64 {
+          shelf.push((packet, reserved));
+        } else if let Some(peer) = ends.get_mut(to) {
+          peer.receive(now, packet, reserved)?;
+          if reserved != 0 {
+            return Ok(());
+          }
+        }
+      }
+      6 | 7 => {
+        let Some(index) = cur.u8() else { break };
+        let index = usize::from(index);
+        let Some((packet, reserved)) = shelf.get(index).cloned() else {
+          continue;
+        };
+        if (op & 1) != 0 {
+          shelf.remove(index);
+        }
+        if let Some(peer) = ends.get_mut(packet.to) {
+          peer.receive(now, packet, reserved)?;
+          if reserved != 0 {
+            return Ok(());
+          }
+        }
+      }
+      // A damaged one, or one that comes back to whoever has sent it.
+      8 | 9 => {
+        let (Some(index), Some(bit)) = (cur.u8(), cur.u16()) else {
+          break;
+        };
+        let Some((mut packet, _)) = shelf.get(usize::from(index)).cloned() else {
+          continue;
+        };
+        if (op & 1) != 0 {
+          packet.to ^= 1;
+        } else {
+          let len = packet.octets.len();
+          let at = usize::from(bit >> 3).checked_rem(len).unwrap_or(0);
+          if let Some(octet) = packet.octets.get_mut(at) {
+            *octet ^= 1 << (bit & 7);
+          }
+        }
+        let Some(end) = ends.get_mut(packet.to) else {
+          break;
+        };
+        let before = end.generation();
+        let (kind, at) = (packet.kind, packet.at);
+        let opened = end
+          .levels
+          .open(now, KEYS_PTO, kind, at, None, &mut packet.octets);
+        if !matches!(opened, Err(Unopened::Refused | Unopened::NoKeys)) {
+          return Err("a damaged packet was believed");
+        }
+        if end.generation() != before {
+          return Err("a damaged packet has changed the keys");
+        }
+      }
+      // A datagram that the fuzzer has written. It may find the checksum, and break any rule then.
+      10 => {
+        let Some(len) = cur.u8() else { break };
+        let mut datagram: Vec<u8> = (0..len).map_while(|_| cur.u8()).collect();
+        let mut rest = datagram.as_mut_slice();
+        let Some(end) = ends.get_mut(side) else { break };
+        while let Ok((used, packet)) = decode_packet(rest, KEYS_ID.len()) {
+          let (kind, at) = (packet.packet_type(), packet.protected_offset());
+          let Some((this, behind)) = rest.split_at_mut_checked(used) else {
+            return Err("a packet is longer than its datagram");
+          };
+          rest = behind;
+          let (Some(kind), Some(at)) = (kind, at) else {
+            break;
+          };
+          let largest = end.largest.get(space_of_kind(kind)).copied().flatten();
+          match end.levels.open(now, KEYS_PTO, kind, at, largest, this) {
+            Ok(opened) if this.get(opened.payload()).is_none() => {
+              return Err("a payload lies outside its packet");
+            }
+            Ok(_) | Err(Unopened::Broken(_)) => return Ok(()),
+            Err(_) => {}
+          }
+        }
+      }
+      11 => {
+        if let Some(end) = ends.get_mut(side) {
+          end.levels.handle_deadline(now);
+          if end.levels.deadline().is_some_and(|until| until <= now) {
+            return Err("old keys have outlived their time");
+          }
+        }
+      }
+      12 => {
+        if let Some(end) = ends.get_mut(side) {
+          let coming = end.coming;
+          if let Some(data) = end.levels.data()
+            && data.take_next_owed()
+          {
+            if !data.bring_next(coming) {
+              return Err("a key was owed that was there");
+            }
+            end.coming = coming.next_generation();
+          }
+        }
+      }
+      13 => {
+        if let Some(data) = ends.get_mut(side).and_then(|end| end.levels.data()) {
+          data.want_change();
+        }
+      }
+      14 => {
+        if let Some(end) = ends.get_mut(side) {
+          end.step();
+        }
+      }
+      _ => {
+        // The 1-RTT keys stay as long as the connection.
+        let kind = match cur.u8() {
+          Some(b) if !kind_of(b).is_one_rtt() => kind_of(b),
+          Some(_) => continue,
+          None => break,
+        };
+        if let Some(end) = ends.get_mut(side) {
+          end.levels.forget(kind);
+        }
+      }
+    }
+
+    #[cfg(feature = "simulation")]
+    for end in &mut ends {
+      end.levels.check().map_err(|broken| broken.reason())?;
+      let _ = (end.levels.digest(), end.levels.marks());
+    }
+  }
+  Ok(())
+}
+
+/// What `body` says, read by its offsets.
+fn token_by_offsets(
+  body: &[u8],
+  salt: [u8; 16],
+  from: SocketAddr,
+  id: &ConnectionId,
+  date: u64,
+) -> Option<Result<Token, InvalidToken>> {
+  let kind = body.first()?;
+  let made = u64::from_be_bytes(body.get(1..9)?.try_into().ok()?);
+  let ip: [u8; 16] = body.get(9..25)?.try_into().ok()?;
+  let home = match from.ip() {
+    IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+    IpAddr::V6(ip) => ip,
+  };
+  let is_here = Ipv6Addr::from(ip) == home;
+  let holds = |age: u64| match date.checked_sub(made) {
+    Some(since) => since <= age,
+    None => made.checked_sub(date) <= Some(60),
+  };
+  match kind {
+    1 => {
+      let port = u16::from_be_bytes(body.get(25..27)?.try_into().ok()?);
+      let first_len = usize::from(*body.get(27)?);
+      let first_end = first_len.checked_add(28)?;
+      let first_id = ConnectionId::from_slice(body.get(28..first_end)?).ok()?;
+      let given_at = first_end.checked_add(1)?;
+      let given_end = usize::from(*body.get(first_end)?).checked_add(given_at)?;
+      let given = ConnectionId::from_slice(body.get(given_at..given_end)?).ok()?;
+      if given_end != body.len() {
+        return None;
+      }
+      let is_good = is_here && holds(15) && port == from.port() && given == *id;
+      Some(if is_good {
+        Ok(Token::Retry { first_id })
+      } else {
+        Err(InvalidToken)
+      })
+    }
+    2 if body.len() == 25 && is_here && holds(1_209_600) => Some(Ok(Token::Address { salt })),
+    _ => None,
+  }
+}
+
+/// Reads a token whose content the fuzzer has written and that is sealed as if it were ours, and
+/// the raw bytes as well, which nobody has sealed.
+pub fn fuzz_token(data: &[u8]) -> Result<(), &'static str> {
+  let mut cur = Cursor::new(data);
+  let (Some(how), Some(ahead)) = (cur.u8(), cur.u16()) else {
+    return Ok(());
+  };
+  let body = data.get(3..).unwrap_or(&[]);
+  let plain = Plain::new(1);
+  let salt = [how; 16];
+  let ages = TokenAges::new();
+
+  // The packet comes from where the token says, or from nearby.
+  let field = |from: usize| body.get(from..).unwrap_or(&[]);
+  let made = field(1)
+    .first_chunk()
+    .map_or(0, |at| u64::from_be_bytes(*at));
+  let ip = field(9)
+    .first_chunk()
+    .map_or(Ipv6Addr::LOCALHOST, |ip: &[u8; 16]| Ipv6Addr::from(*ip));
+  let port = field(25)
+    .first_chunk()
+    .map_or(0, |at| u16::from_be_bytes(*at));
+  let ip = match how & 3 {
+    0 | 1 => IpAddr::V6(ip),
+    2 => IpAddr::V6(ip).to_canonical(),
+    _ => IpAddr::V6(Ipv6Addr::LOCALHOST),
+  };
+  let from = SocketAddr::new(ip, port ^ u16::from((how & 0x1c) == 0x1c));
+  let date = if (how & 0x20) != 0 {
+    made.saturating_add(u64::from(ahead))
+  } else {
+    made.saturating_sub(u64::from(ahead))
+  };
+  let given = usize::from(field(27).first().copied().unwrap_or(0)).saturating_add(29);
+  let id = ConnectionId::from_slice(field(given)).unwrap_or_default();
+
+  let _ = read_token(&plain, data, from, &id, date, ages);
+
+  let mut token = salt.to_vec();
+  token.extend_from_slice(body);
+  token.extend_from_slice(&[0; TAG_LEN]);
+  let Some((_, sealed)) = token.split_at_mut_checked(salt.len()) else {
+    return Ok(());
+  };
+  if plain.seal_token(&salt, sealed).is_err() {
+    return Err("there was room for the tag");
+  }
+  let read = read_token(&plain, &token, from, &id, date, ages);
+  if token.len() > MAX_TOKEN_LEN {
+    return if read.is_none() {
+      Ok(())
+    } else {
+      Err("a token that is too long was read")
+    };
+  }
+  if read != token_by_offsets(body, salt, from, &id, date) {
+    return Err("two readers of a token do not agree");
+  }
+
+  // What was read can be written again, octet for octet.
+  let purpose = match read {
+    Some(Ok(Token::Retry { first_id })) => TokenFor::Retry { first_id, id },
+    Some(Ok(Token::Address { .. })) => TokenFor::Address,
+    _ => return Ok(()),
+  };
+  let mut again = [0u8; MAX_TOKEN_LEN];
+  match write_token(&plain, &salt, &purpose, from, made, &mut again) {
+    Ok(len) if again.get(..len) == Some(token.as_slice()) => Ok(()),
+    _ => Err("a token is written in another way than it is read"),
+  }
 }

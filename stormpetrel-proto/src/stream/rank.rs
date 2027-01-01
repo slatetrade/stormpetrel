@@ -93,6 +93,7 @@ impl RankRings {
   }
 
   /// Appends `place` to the back of its current rank ring if not already queued.
+  #[inline]
   pub(crate) fn enqueue<N: RankAccess>(&mut self, place: u32, nodes: &mut N) {
     let r = {
       let Some(node) = nodes.rank_links_mut(place) else {
@@ -136,6 +137,7 @@ impl RankRings {
   }
 
   /// Removes `place` from its rank ring if queued.
+  #[inline]
   pub(crate) fn remove<N: RankAccess>(&mut self, place: u32, nodes: &mut N) {
     let (r, prev, next) = {
       let Some(node) = nodes.rank_links_mut(place) else {
@@ -171,6 +173,7 @@ impl RankRings {
 
   /// Moves the front stream of `rank` behind the others (called when `turns` is
   /// `true` and the stream still has unsent data).
+  #[inline]
   pub(crate) fn rotate_front<N: RankAccess>(&mut self, rank: Rank, nodes: &mut N) {
     let r = usize::from(rank.get());
     let Some(head_slot) = self.heads.get_mut(r) else {

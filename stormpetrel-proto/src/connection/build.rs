@@ -201,8 +201,7 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
         }
         let wire_len = avail
           .saturating_sub(pn_offset)
-          .max(TWO_BYTE_VARINT_MIN)
-          .min(TWO_BYTE_VARINT_MAX);
+          .clamp(TWO_BYTE_VARINT_MIN, TWO_BYTE_VARINT_MAX);
         let payload_len = wire_len.saturating_sub(pn_len);
         InitialHeader::new(ask.to, ask.from, ask.token, payload_len, enc_pn)
           .with_version(self.version)
@@ -221,8 +220,7 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
         }
         let wire_len = avail
           .saturating_sub(pn_offset)
-          .max(TWO_BYTE_VARINT_MIN)
-          .min(TWO_BYTE_VARINT_MAX);
+          .clamp(TWO_BYTE_VARINT_MIN, TWO_BYTE_VARINT_MAX);
         let payload_len = wire_len.saturating_sub(pn_len);
         let lh_kind = if ask.kind == PacketType::ZeroRtt {
           LongHeaderKind::ZeroRtt
@@ -824,12 +822,13 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
         .saturating_add(MIN_PACKET_OVERHEAD.saturating_add(usize::from(self.our_id_len)))
         .saturating_sub(TAG_LEN);
       let need_end = min_hp_end.max(min_total_end);
-      if draft.end < need_end && need_end <= payload_limit {
-        if let Some(pad_slice) = out.get_mut(draft.end..need_end) {
-          pad_slice.fill(0x00);
-          draft.end = need_end;
-          draft.is_padded = true;
-        }
+      if draft.end < need_end
+        && need_end <= payload_limit
+        && let Some(pad_slice) = out.get_mut(draft.end..need_end)
+      {
+        pad_slice.fill(0x00);
+        draft.end = need_end;
+        draft.is_padded = true;
       }
     }
 

@@ -64,7 +64,9 @@ impl OwnedFrame {
       } => Frame::NewConnectionId(
         NewConnectionIdFrame::new(*seq, *retire, *cid, *token).expect("valid ncid"),
       ),
-      Self::RetireConnectionId(seq) => Frame::RetireConnectionId(RetireConnectionIdFrame::new(*seq)),
+      Self::RetireConnectionId(seq) => {
+        Frame::RetireConnectionId(RetireConnectionIdFrame::new(*seq).expect("valid seq"))
+      }
     }
   }
 }
@@ -366,7 +368,7 @@ pub(super) fn deliver_datagram(
                         deferred_close = Some((
                           cc.is_application(),
                           cc.error_code(),
-                          cc.reason_phrase().to_vec(),
+                          cc.reason().to_vec(),
                         ));
                       }
                     }

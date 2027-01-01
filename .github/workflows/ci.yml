@@ -32,6 +32,7 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
       - run: cargo fmt --manifest-path stormpetrel-proto/fuzz/Cargo.toml -- --check
+      - run: cargo fmt --manifest-path against/Cargo.toml --all -- --check
 
   unsafe-check:
     runs-on: ubuntu-latest
@@ -145,6 +146,8 @@ jobs:
       - run: cargo test -p stormpetrel-proto --all-features
         if: ${{ !cancelled() }}
       - run: cargo test -p stormpetrel --all-features
+        if: ${{ !cancelled() }}
+      - run: cargo test -p line
         if: ${{ !cancelled() }}
       - run: cargo run -p stormpetrel --example dissect_datagram
         if: ${{ !cancelled() }}
@@ -367,6 +370,37 @@ jobs:
             cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -max_total_time=120
             echo "::endgroup::"
           done
+
+  against:
+    name: against quinn-proto (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RUSTFLAGS: ''
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install valgrind
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends valgrind
+          valgrind --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: against-ubuntu-24.04
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: against
+      - name: Run against benchmark suite, determinism proof and gate
+        run: python3 against/run.py --jobs 4
+      - name: Upload against readings and report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: against-readings-ubuntu-24.04
+          path: |
+            against/target/against-readings.json
+            against/target/against-report.md
+          if-no-files-found: warn
 
   advisories:
     runs-on: ubuntu-latest

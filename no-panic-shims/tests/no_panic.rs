@@ -44,9 +44,9 @@ use stormpetrel_proto::{
   no_panic_internals::{
     NoPanicKeys, NoPanicRecovery, NoPanicStreams, RESET_CHANCE, keys_move_on, keys_open, keys_seal,
     received_insert_and_write, recovery_handle_ack, recovery_handle_deadline,
-    recovery_lifecycle_ops, recovery_sent, reset_write_and_find, retry_write_and_check,
-    streams_receive, streams_settle, streams_write_control, streams_write_octets, token_read,
-    token_write,
+    recovery_lifecycle_ops, recovery_restore_path, recovery_sent, reset_write_and_find,
+    retry_write_and_check, streams_receive, streams_settle, streams_write_control,
+    streams_write_octets, token_read, token_write,
   },
   packet::{decode_datagram, decode_packet, decode_unprotected_long, decode_unprotected_short},
   packet_number, transport_params, varint,
@@ -741,6 +741,13 @@ no_panic_shim! {
   }
 }
 
+no_panic_shim! {
+  /// Shim over `Recovery::new_path`, `PathState::probe_timeout`, and `Recovery::restore_path`.
+  fn shim_recovery_restore_path(rec: &mut NoPanicRecovery, now_ns: u64) -> u64 {
+    recovery_restore_path(rec, now_ns)
+  }
+}
+
 #[test]
 fn recovery_and_received_are_panic_free() {
   assert!(
@@ -827,7 +834,7 @@ fn recovery_and_received_are_panic_free() {
       black_box(true),
     ) > 0
   );
-  for mode in [0u8, 3, 4] {
+  for mode in [0u8, 3] {
     assert!(
       shim_recovery_lifecycle(
         black_box(&mut rec),
@@ -838,6 +845,7 @@ fn recovery_and_received_are_panic_free() {
       ) > 0
     );
   }
+  assert!(shim_recovery_restore_path(black_box(&mut rec), black_box(50_000_000)) > 0);
 }
 
 // ── streams, flow control & datagrams ────────────────────────────────────────

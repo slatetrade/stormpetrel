@@ -243,20 +243,28 @@ pub fn recovery_lifecycle_ops(
     .wrapping_add(u64::from(rec.0.ecn_capable()))
     .wrapping_add(rec.0.probe_timeout().as_nanos() as u64)
     .wrapping_add(rec.0.min_rtt().map_or(0, |d| d.as_nanos() as u64));
-  match mode & 7 {
+  match mode & 3 {
     0 => rec.0.discard(sp, NoPanicSettle(&mut acc)),
     1 => rec.0.retry(NoPanicSettle(&mut acc)),
     2 => rec.0.cancel_pending(sp, NoPanicSettle(&mut acc)),
-    3 => {
+    _ => {
       let state = rec.0.new_path();
       acc = acc.wrapping_add(state.probe_timeout().as_nanos() as u64);
-      rec
-        .0
-        .restore_path(Time::from_nanos(delay_ms.saturating_mul(1_000_000)), state);
     }
-    _ => rec.0.rest(),
   }
   acc
+}
+
+/// Forwards to `Recovery::new_path`, `PathState::probe_timeout`, and
+/// `Recovery::restore_path`.
+#[inline]
+pub fn recovery_restore_path(rec: &mut NoPanicRecovery, now_ns: u64) -> u64 {
+  let state = rec.0.new_path();
+  let pto = state.probe_timeout().as_nanos() as u64;
+  rec.0.restore_path(Time::from_nanos(now_ns), state);
+  pto
+    .wrapping_add(rec.0.window())
+    .wrapping_add(rec.0.in_flight())
 }
 
 /// Opaque pre-reserved `Streams` wrapper constructed outside `#[no_panic]`

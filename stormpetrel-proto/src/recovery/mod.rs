@@ -938,7 +938,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     }
 
     // 4. ECN validation (RFC 9000 §13.4.2), only when largest_acked rose.
-    if raised_largest && self.ecn_capable {
+    if raised_largest {
       self.process_ecn(
         now,
         space,
@@ -1082,7 +1082,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     newest_acked_current_path: Option<Time>,
   ) {
     let Some(counts) = ecn else {
-      if newly_acked_marked > 0 {
+      if self.ecn_capable && newly_acked_marked > 0 {
         self.ecn_capable = false;
         #[cfg(feature = "simulation")]
         {
@@ -1093,7 +1093,11 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     };
     let sp = self.space_mut(space);
     let prev = sp.counted;
-    if counts.ect1() > 0
+    sp.counted = counts;
+    if !self.ecn_capable {
+      return;
+    }
+    if counts.ect1() > prev.ect1()
       || counts.ect0() < prev.ect0()
       || counts.ect1() < prev.ect1()
       || counts.ecn_ce() < prev.ecn_ce()
@@ -1116,7 +1120,6 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       }
       return;
     }
-    sp.counted = counts;
     if newly_acked_marked > 0 {
       self.ecn_validated = true;
     }
@@ -1444,6 +1447,9 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
         }
       }
       sp.quiet = None;
+      if sp.loss_at.is_some() {
+        sp.loss_at = self.last_now;
+      }
     }
     self.reset_path_state();
   }

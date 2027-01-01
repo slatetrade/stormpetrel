@@ -257,6 +257,143 @@ fn sec2_new_path_resets_pto_count_and_backoff() {
   assert_eq!(rec.deadline(&view), Some(ms(51_024)));
 }
 
+#[test]
+fn sec2_new_path_expires_running_loss_timer_at_once() {
+  let mut rec = new_rec(true, Limits::new());
+  // Establish a slow 2,000 ms old path (`loss_delay` = 2,250 ms).
+  let p0 = rec.sent(ms(0), Space::Data, pkt(1200, true));
+  let b0 = encode_ack_buf(&[(p0, p0)], None);
+  rec
+    .handle_ack(
+      ms(2_000),
+      Space::Data,
+      &decode_ack_buf(&b0),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+
+  // Send p1 (carrying item 10) at 5,500 ms and p2 at 6,000 ms; ACK p2 at 7,000 ms.
+  // p1 is 1,500 ms old (< old loss_delay ~2,109 ms), so loss_at is in the future.
+  assert!(rec.item(Space::Data, 10));
+  let _p1 = rec.sent(ms(5_500), Space::Data, pkt(1200, true));
+  let p2 = rec.sent(ms(6_000), Space::Data, pkt(1200, true));
+  let b2 = encode_ack_buf(&[(p2, p2)], None);
+  rec
+    .handle_ack(
+      ms(7_000),
+      Space::Data,
+      &decode_ack_buf(&b2),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+
+  let mut view = base_view(true, true);
+  view.keys = [false, false, true];
+  let old_dl = rec.deadline(&view).expect("loss timer armed");
+  assert!(old_dl > ms(7_000));
+
+  // Switching path lets the running loss timer expire immediately at last_now
+  // so old-path packets settle without waiting on the old path's RTT.
+  rec.new_path();
+  assert_eq!(rec.deadline(&view), Some(ms(7_000)));
+  let mut log = Vec::new();
+  let owed = rec.handle_deadline(ms(7_000), &view, collect_fates(&mut log));
+  assert_eq!(owed, Owed::NONE);
+  assert_eq!(log, [(10, Fate::Lost)]);
+}
+
+#[test]
+fn sec2_new_path_ecn_tracks_counted_while_disabled_and_ect1_delta() {
+  let mut ecn_pkt = pkt(1200, true);
+  ecn_pkt.ecn = true;
+
+  // 1. ECT(1) on the old path fails ECN there, but a constant cumulative ECT(1)
+  //    count on the new path does not disable ECN on the new path.
+  let mut r1 = new_rec(true, Limits::new());
+  let p0 = r1.sent(ms(0), Space::Data, ecn_pkt);
+  let b0 = encode_ack_buf(&[(p0, p0)], Some(EcnCounts::new(0, 1, 0).unwrap()));
+  r1.handle_ack(
+    ms(20),
+    Space::Data,
+    &decode_ack_buf(&b0),
+    Duration::ZERO,
+    true,
+    |_, _| {},
+  )
+  .unwrap();
+  assert!(!r1.ecn_capable());
+
+  r1.new_path();
+  assert!(r1.ecn_capable());
+  let p1 = r1.sent(ms(50), Space::Data, ecn_pkt);
+  let b1 = encode_ack_buf(&[(p1, p1)], Some(EcnCounts::new(1, 1, 0).unwrap()));
+  r1.handle_ack(
+    ms(70),
+    Space::Data,
+    &decode_ack_buf(&b1),
+    Duration::ZERO,
+    true,
+    |_, _| {},
+  )
+  .unwrap();
+  assert!(r1.ecn_capable());
+
+  // 2. CE counts received while ECN was disabled on the old path are still
+  //    tracked in `counted`, so migrating to a clean new path does not fire a
+  //    spurious congestion event on the first new-path ACK.
+  let mut r2 = new_rec(
+    true,
+    Limits::new().with_congestion(CongestionAlgorithm::NewReno),
+  );
+  let q0 = r2.sent(ms(0), Space::Data, ecn_pkt);
+  let a0 = encode_ack_buf(&[(q0, q0)], None);
+  r2.handle_ack(
+    ms(20),
+    Space::Data,
+    &decode_ack_buf(&a0),
+    Duration::ZERO,
+    true,
+    |_, _| {},
+  )
+  .unwrap();
+  assert!(!r2.ecn_capable());
+
+  // While disabled on path 1, peer reports cumulative ect0=1, ce=2.
+  let q1 = r2.sent(ms(30), Space::Data, pkt(1200, true));
+  let a1 = encode_ack_buf(&[(q1, q1)], Some(EcnCounts::new(1, 0, 2).unwrap()));
+  r2.handle_ack(
+    ms(50),
+    Space::Data,
+    &decode_ack_buf(&a1),
+    Duration::ZERO,
+    true,
+    |_, _| {},
+  )
+  .unwrap();
+  assert!(!r2.ecn_capable());
+
+  // Switch to path 2: first ECN-marked packet gets ect0=2, ce=2 (delta +1 ect0, +0 ce).
+  r2.new_path();
+  let w_new = r2.window();
+  let q2 = r2.sent(ms(100), Space::Data, ecn_pkt);
+  let a2 = encode_ack_buf(&[(q2, q2)], Some(EcnCounts::new(2, 0, 2).unwrap()));
+  r2.handle_ack(
+    ms(120),
+    Space::Data,
+    &decode_ack_buf(&a2),
+    Duration::ZERO,
+    true,
+    |_, _| {},
+  )
+  .unwrap();
+  assert!(r2.ecn_capable());
+  assert_eq!(r2.window(), w_new + 1200);
+}
+
 // ---- Section 3: ACK handling (points 1–7) ----
 
 #[test]

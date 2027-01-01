@@ -14,7 +14,7 @@ use crate::{
     Needed, Streams,
     types::{
       Consumed, CryptoError, DatagramError, Item, Level, OpenError, SendError, StreamEvent,
-      StreamId,
+      StreamId, WhenFull,
     },
   },
   time::Time,
@@ -1150,7 +1150,7 @@ fn datagrams_validation_and_drop_when_mtu_shrinks() {
 
   // Not agreed before peer_limits.
   assert!(matches!(
-    s.send_datagram(vec![1, 2, 3], 1_200),
+    s.send_datagram(vec![1, 2, 3], 1_200, WhenFull::Refuse),
     Err((_, DatagramError::NotAgreed))
   ));
 
@@ -1158,19 +1158,21 @@ fn datagrams_validation_and_drop_when_mtu_shrinks() {
     .unwrap();
   // Too long for peer limit or empty packet.
   assert!(matches!(
-    s.send_datagram(vec![0u8; 500], 1_200),
+    s.send_datagram(vec![0u8; 500], 1_200, WhenFull::Refuse),
     Err((_, DatagramError::TooLong))
   ));
   assert!(matches!(
-    s.send_datagram(vec![0u8; 200], 100),
+    s.send_datagram(vec![0u8; 200], 100, WhenFull::Refuse),
     Err((_, DatagramError::TooLong))
   ));
 
   // Queue two datagrams: 300 bytes then 50 bytes; third hits Full.
-  s.send_datagram(vec![0xaa; 300], 1_200).unwrap();
-  s.send_datagram(vec![0xbb; 50], 1_200).unwrap();
+  s.send_datagram(vec![0xaa; 300], 1_200, WhenFull::Refuse)
+    .unwrap();
+  s.send_datagram(vec![0xbb; 50], 1_200, WhenFull::Refuse)
+    .unwrap();
   assert!(matches!(
-    s.send_datagram(vec![0xcc; 10], 1_200),
+    s.send_datagram(vec![0xcc; 10], 1_200, WhenFull::Refuse),
     Err((_, DatagramError::Full))
   ));
 

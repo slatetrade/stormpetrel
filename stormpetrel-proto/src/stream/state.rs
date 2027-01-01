@@ -10,14 +10,17 @@ use crate::{
   block::Reserved,
   error::{NoMemory, TransportError},
   frame::{
-    Frame, MAX_STREAMS_LIMIT, MaxDataFrame, MaxStreamDataFrame, MaxStreamsFrame, ResetStreamFrame,
-    StopSendingFrame, StreamDir,
+    DataBlockedFrame, Frame, MAX_STREAMS_LIMIT, MaxDataFrame, MaxStreamDataFrame, MaxStreamsFrame,
+    ResetStreamFrame, StopSendingFrame, StreamDataBlockedFrame, StreamDir, StreamsBlockedFrame,
   },
   limits::{HANDSHAKE_MAX_ITEMS, Limits},
   recovery::Fate,
   stream::{
-    control::{CTRL_RESET, CTRL_STOP, CTRL_STREAM_WINDOW, ControlRing, control_ring_memory},
-    datagram::{DatagramQueue, datagram_queue_memory},
+    control::{
+      CTRL_RESET, CTRL_STOP, CTRL_STREAM_DATA_BLOCKED, CTRL_STREAM_WINDOW, ControlRing,
+      control_ring_memory,
+    },
+    datagram::{DatagramQueue, datagram_queue_memory, largest_datagram_for},
     rank::{RankAccess, RankLinks, RankRings},
     recv::{RecvPool, RecvState, recv_pool_memory},
     send::{ChunkPool, WaitQueues, chunk_pool_memory, wait_queues_memory},
@@ -35,7 +38,9 @@ use crate::{
 use crate::simulation::{
   MARK_STREAM_CRYPTO_DISCARDED, MARK_STREAM_EARLY_DATA_BEGIN_AGAIN,
   MARK_STREAM_FLOW_WINDOW_UPDATE_QUEUED, MARK_STREAM_PEER_STREAMS_CREDIT_QUEUED,
-  MARK_STREAM_RECLAIMED,
+  MARK_STREAM_RECLAIMED, MARK_STREAMS_PLUS_BLOCKED_DROPPED_STALE,
+  MARK_STREAMS_PLUS_BLOCKED_FORCED_WINDOW, MARK_STREAMS_PLUS_BLOCKED_QUEUED,
+  MARK_STREAMS_PLUS_REST_RELEASED,
 };
 
 const EVT_OPENED: u8 = 1 << 0;
@@ -47,13 +52,16 @@ const EVT_RESET: u8 = 1 << 4;
 const CONN_EVT_ROOM: u8 = 1 << 0;
 const CONN_EVT_STREAMS_BIDI: u8 = 1 << 1;
 const CONN_EVT_STREAMS_UNI: u8 = 1 << 2;
+const CONN_EVT_DATAGRAM_ROOM: u8 = 1 << 3;
 const MAX_COALESCED_PICKS: usize = 32;
+const NO_BLOCKED_LIMIT: u64 = u64::MAX;
 
 /// Per-stream state stored inline in one of the four [`StreamStore`] tables.
 #[derive(Debug, Copy, Clone)]
 pub(crate) struct StreamEntry {
   attached: Option<u32>,
   peer_max_data: u64,
+  blocked_at: u64,
   queued_end: u64,
   sent_end: u64,
   open_octets: u64,
@@ -89,6 +97,7 @@ impl StreamEntry {
     Self {
       attached: None,
       peer_max_data,
+      blocked_at: NO_BLOCKED_LIMIT,
       queued_end: 0,
       sent_end: 0,
       open_octets: 0,
@@ -159,6 +168,7 @@ struct CryptoStream {
   unsent_tail: u32,
   recv: RecvState,
   discarded: bool,
+  recv_ended: bool,
 }
 
 impl CryptoStream {
@@ -172,6 +182,7 @@ impl CryptoStream {
       unsent_tail: NONE,
       recv: RecvState::new(),
       discarded: false,
+      recv_ended: false,
     }
   }
 }
@@ -279,8 +290,13 @@ pub(crate) struct Streams<B, A: Allocator = Global> {
   peer_limits_applied: bool,
   peer_max_data: u64,
   peer_max_streams: ByDir<u64>,
+  data_blocked_at: u64,
+  streams_blocked_at: ByDir<u64>,
   conn_send_used: u64,
   live_data_items: usize,
+  open_sends: usize,
+  live_end_items: u32,
+  live_conn_ctrl_items: u32,
   next_local_seq: ByDir<u64>,
   next_peer_seq: ByDir<u64>,
   peer_max_open: ByDir<u64>,
@@ -291,6 +307,7 @@ pub(crate) struct Streams<B, A: Allocator = Global> {
   conn_recv_consumed: u64,
   want_conn_room: bool,
   want_mem_room: bool,
+  want_datagram_room: bool,
   want_local_streams: ByDir<bool>,
   conn_events: u8,
   event_head: u32,
@@ -330,8 +347,13 @@ impl<B, A: Allocator + Clone> Streams<B, A> {
       peer_limits_applied: false,
       peer_max_data: 0,
       peer_max_streams: ByDir::new(0, 0),
+      data_blocked_at: NO_BLOCKED_LIMIT,
+      streams_blocked_at: ByDir::new(NO_BLOCKED_LIMIT, NO_BLOCKED_LIMIT),
       conn_send_used: 0,
       live_data_items: 0,
+      open_sends: 0,
+      live_end_items: 0,
+      live_conn_ctrl_items: 0,
       next_local_seq: ByDir::new(0, 0),
       next_peer_seq: ByDir::new(0, 0),
       peer_max_open: peer_open,
@@ -342,6 +364,7 @@ impl<B, A: Allocator + Clone> Streams<B, A> {
       conn_recv_consumed: 0,
       want_conn_room: false,
       want_mem_room: false,
+      want_datagram_room: false,
       want_local_streams: ByDir::new(false, false),
       conn_events: 0,
       event_head: NONE,
@@ -407,6 +430,71 @@ impl<B, A: Allocator> Streams<B, A> {
   #[inline]
   pub(crate) const fn dropped_datagrams(&self) -> u64 {
     self.datagrams.dropped()
+  }
+
+  #[inline]
+  pub(crate) const fn sent_datagrams(&self) -> u64 {
+    self.datagrams.sent()
+  }
+
+  #[inline]
+  pub(crate) const fn open_sends(&self) -> usize {
+    self.open_sends
+  }
+
+  #[inline]
+  pub(crate) fn largest_datagram(&self, max_empty_packet: usize) -> Option<usize> {
+    if !self.peer_limits_applied {
+      return None;
+    }
+    largest_datagram_for(self.peer_initial.max_datagram_frame_size, max_empty_packet)
+  }
+
+  /// Releases backing memory of every empty non-reserved pool.
+  ///
+  /// The control ring is only released when no stream lives and no
+  /// connection-level control item is in flight; each level's waiting ring is
+  /// only released when nothing for that level is in flight.
+  pub(crate) fn rest(&mut self) {
+    let mut released = false;
+    if self.chunks.rest() {
+      released = true;
+    }
+    if self.crypto.get(Level::Initial).live_items == 0 && self.wait.release_level(Level::Initial) {
+      released = true;
+    }
+    if self.crypto.get(Level::Handshake).live_items == 0
+      && self.wait.release_level(Level::Handshake)
+    {
+      released = true;
+    }
+    if self.live_data_items == 0
+      && self.live_end_items == 0
+      && self.crypto.get(Level::Data).live_items == 0
+      && self.wait.release_level(Level::Data)
+    {
+      released = true;
+    }
+    if self.live_streams() == 0 && self.live_conn_ctrl_items == 0 && self.control.rest() {
+      released = true;
+    }
+    if self.datagrams.rest() {
+      released = true;
+    }
+    if self.recv_pool.rest() {
+      released = true;
+    }
+    for st in &mut self.stores.by_kind {
+      if st.rest() {
+        released = true;
+      }
+    }
+    #[cfg(feature = "simulation")]
+    if released {
+      self.marks |= MARK_STREAMS_PLUS_REST_RELEASED;
+    }
+    #[cfg(not(feature = "simulation"))]
+    let _ = released;
   }
 
   #[inline]
@@ -539,6 +627,7 @@ impl<B, A: Allocator> Streams<B, A> {
       (CONN_EVT_ROOM, StreamEvent::Room),
       (CONN_EVT_STREAMS_BIDI, StreamEvent::Streams(StreamDir::Bidi)),
       (CONN_EVT_STREAMS_UNI, StreamEvent::Streams(StreamDir::Uni)),
+      (CONN_EVT_DATAGRAM_ROOM, StreamEvent::DatagramRoom),
     ] {
       if (self.conn_events & bit) != 0 {
         self.conn_events &= !bit;
@@ -797,18 +886,28 @@ impl<B, A: Allocator> Streams<B, A> {
     self.peer_limits_applied = false;
     self.peer_max_data = 0;
     self.peer_max_streams = ByDir::new(0, 0);
+    self.data_blocked_at = NO_BLOCKED_LIMIT;
+    self.streams_blocked_at = ByDir::new(NO_BLOCKED_LIMIT, NO_BLOCKED_LIMIT);
     self.conn_send_used = 0;
     self.live_data_items = 0;
+    self.open_sends = 0;
+    self.live_end_items = 0;
+    self.live_conn_ctrl_items = 0;
     self.next_local_seq = ByDir::new(0, 0);
     self.next_peer_seq = ByDir::new(0, 0);
-    self.peer_max_open = peer_open;
     self.peer_gone = ByDir::new(0, 0);
+    debug_assert!(
+      *self.peer_max_open.get(StreamDir::Bidi) <= *peer_open.get(StreamDir::Bidi)
+        && *self.peer_max_open.get(StreamDir::Uni) <= *peer_open.get(StreamDir::Uni),
+      "peer_max_open must never exceed transport parameter initial limits"
+    );
     self.peer_advertised_streams = peer_open;
     self.conn_recv_max_data = self.limits.connection_window();
     self.conn_recv_highest = 0;
     self.conn_recv_consumed = 0;
     self.want_conn_room = false;
     self.want_mem_room = false;
+    self.want_datagram_room = false;
     self.want_local_streams = ByDir::new(false, false);
     self.conn_events = 0;
     self.event_head = NONE;
@@ -836,6 +935,7 @@ impl<B, A: Allocator> Streams<B, A> {
     let seq = *self.next_local_seq.get(dir);
     if seq >= *self.peer_max_streams.get(dir) || seq > MAX_STREAM_INDEX {
       *self.want_local_streams.get_mut(dir) = true;
+      self.queue_streams_blocked(dir);
       return Err(OpenError::PeerLimit);
     }
     let kind = if dir.is_bidi() {
@@ -875,6 +975,7 @@ impl<B, A: Allocator> Streams<B, A> {
       return Err(OpenError::NoMemory);
     }
     *self.next_local_seq.get_mut(dir) = seq.saturating_add(1);
+    self.open_sends = self.open_sends.saturating_add(1);
     Ok(id)
   }
 
@@ -959,6 +1060,75 @@ impl<B, A: Allocator> Streams<B, A> {
 
   // ── Outbound Flow Control, Finish, Reset & Stop ────────────────────────────
 
+  pub(super) fn queue_stream_data_blocked(&mut self, place: u32) {
+    let Some((_, s)) = self.stores.get(place) else {
+      return;
+    };
+    let limit = s.peer_max_data;
+    if s.blocked_at == limit {
+      return;
+    }
+    if (s.ctrl_queued & CTRL_STREAM_DATA_BLOCKED) != 0 {
+      if let Some((_, s)) = self.stores.get_mut(place) {
+        s.blocked_at = limit;
+      }
+      return;
+    }
+    let _ = self.control.ensure_places(1);
+    if let Some((_, s)) = self.stores.get_mut(place)
+      && self.control.push_stream(
+        &mut s.ctrl_queued,
+        CTRL_STREAM_DATA_BLOCKED,
+        Item::StreamDataBlocked(place),
+      )
+    {
+      s.blocked_at = limit;
+      s.refs = s.refs.saturating_add(1);
+      #[cfg(feature = "simulation")]
+      {
+        self.marks |= MARK_STREAMS_PLUS_BLOCKED_QUEUED;
+      }
+    }
+  }
+
+  pub(super) fn queue_data_blocked(&mut self) {
+    let limit = self.peer_max_data;
+    if self.data_blocked_at == limit {
+      return;
+    }
+    if self.control.is_data_blocked_queued() {
+      self.data_blocked_at = limit;
+      return;
+    }
+    let _ = self.control.ensure_places(1);
+    if self.control.push_data_blocked() {
+      self.data_blocked_at = limit;
+      #[cfg(feature = "simulation")]
+      {
+        self.marks |= MARK_STREAMS_PLUS_BLOCKED_QUEUED;
+      }
+    }
+  }
+
+  fn queue_streams_blocked(&mut self, dir: StreamDir) {
+    let limit = *self.peer_max_streams.get(dir);
+    if *self.streams_blocked_at.get(dir) == limit {
+      return;
+    }
+    if self.control.is_streams_blocked_queued(dir) {
+      *self.streams_blocked_at.get_mut(dir) = limit;
+      return;
+    }
+    let _ = self.control.ensure_places(1);
+    if self.control.push_streams_blocked(dir) {
+      *self.streams_blocked_at.get_mut(dir) = limit;
+      #[cfg(feature = "simulation")]
+      {
+        self.marks |= MARK_STREAMS_PLUS_BLOCKED_QUEUED;
+      }
+    }
+  }
+
   pub(crate) fn send_room(&mut self, stream: StreamId) -> SendRoom {
     let Some(place) = self.stores.find(stream, self.is_client) else {
       return SendRoom::closed();
@@ -985,9 +1155,11 @@ impl<B, A: Allocator> Streams<B, A> {
     }
     if by_stream == 0 {
       s.want_stream_room = true;
+      self.queue_stream_data_blocked(place);
       SendRoom::blocked(Held::Stream)
     } else if by_conn == 0 {
       self.want_conn_room = true;
+      self.queue_data_blocked();
       SendRoom::blocked(Held::Connection)
     } else {
       self.want_mem_room = true;
@@ -1167,6 +1339,26 @@ impl<B, A: Allocator> Streams<B, A> {
 
   // ── Control Frame Writing (Non-Allocating) ─────────────────────────────────
 
+  pub(super) fn force_update_conn_window(&mut self) {
+    let cap = self.limits.connection_window();
+    let target = self.conn_recv_consumed.saturating_add(cap).min(varint::MAX);
+    let pending = target.saturating_sub(self.conn_recv_max_data);
+    if pending == 0 {
+      return;
+    }
+    let queued = self.control.is_window_queued()
+      || self.control.push_window()
+      || (self.control.ensure_places(1).is_ok() && self.control.push_window());
+    if queued {
+      self.conn_recv_max_data = target;
+      #[cfg(feature = "simulation")]
+      {
+        self.marks |=
+          MARK_STREAM_FLOW_WINDOW_UPDATE_QUEUED | MARK_STREAMS_PLUS_BLOCKED_FORCED_WINDOW;
+      }
+    }
+  }
+
   fn drop_stream_ctrl(&mut self, place: u32, bit: u8) {
     let _ = self.control.pop();
     if let Some((_, s)) = self.stores.get_mut(place) {
@@ -1245,6 +1437,63 @@ impl<B, A: Allocator> Streams<B, A> {
             }
           }
         }
+        Item::StreamDataBlocked(p) => {
+          let Some((id, s)) = self.stores.get(p) else {
+            self.drop_stream_ctrl(p, CTRL_STREAM_DATA_BLOCKED);
+            continue;
+          };
+          if !s.can_accept_send() || s.blocked_at != s.peer_max_data {
+            #[cfg(feature = "simulation")]
+            if s.blocked_at != s.peer_max_data {
+              self.marks |= MARK_STREAMS_PLUS_BLOCKED_DROPPED_STALE;
+            }
+            self.drop_stream_ctrl(p, CTRL_STREAM_DATA_BLOCKED);
+            continue;
+          }
+          let Ok(f) = StreamDataBlockedFrame::new(id.get(), s.peer_max_data) else {
+            self.drop_stream_ctrl(p, CTRL_STREAM_DATA_BLOCKED);
+            continue;
+          };
+          (
+            Frame::StreamDataBlocked(f),
+            Some((p, CTRL_STREAM_DATA_BLOCKED)),
+          )
+        }
+        Item::DataBlocked => {
+          if self.data_blocked_at != self.peer_max_data {
+            #[cfg(feature = "simulation")]
+            {
+              self.marks |= MARK_STREAMS_PLUS_BLOCKED_DROPPED_STALE;
+            }
+            let _ = self.control.pop();
+            continue;
+          }
+          match DataBlockedFrame::new(self.peer_max_data) {
+            Ok(f) => (Frame::DataBlocked(f), None),
+            Err(_) => {
+              let _ = self.control.pop();
+              continue;
+            }
+          }
+        }
+        Item::StreamsBlocked(dir) => {
+          let cur_limit = *self.peer_max_streams.get(dir);
+          if *self.streams_blocked_at.get(dir) != cur_limit {
+            #[cfg(feature = "simulation")]
+            {
+              self.marks |= MARK_STREAMS_PLUS_BLOCKED_DROPPED_STALE;
+            }
+            let _ = self.control.pop();
+            continue;
+          }
+          match StreamsBlockedFrame::new(dir, cur_limit) {
+            Ok(f) => (Frame::StreamsBlocked(f), None),
+            Err(_) => {
+              let _ = self.control.pop();
+              continue;
+            }
+          }
+        }
         Item::Octets { .. } | Item::End(_) => {
           let _ = self.control.pop();
           continue;
@@ -1257,10 +1506,12 @@ impl<B, A: Allocator> Streams<B, A> {
         break;
       }
       let _ = self.control.pop();
-      if let Some((place, bit)) = clear
-        && let Some((_, s)) = self.stores.get_mut(place)
-      {
-        s.ctrl_queued &= !bit;
+      if let Some((place, bit)) = clear {
+        if let Some((_, s)) = self.stores.get_mut(place) {
+          s.ctrl_queued &= !bit;
+        }
+      } else {
+        self.live_conn_ctrl_items = self.live_conn_ctrl_items.saturating_add(1);
       }
       if let Some(dst) = out.get_mut(pos..)
         && let Ok(n) = frame.encode(dst)
@@ -1277,8 +1528,9 @@ impl<B, A: Allocator> Streams<B, A> {
     let mut drop_ref = fate == Fate::Acked;
     if let Some((_, s)) = self.stores.get_mut(place) {
       if fate == Fate::Acked {
-        if end_send {
+        if end_send && !s.send_ended {
           s.send_ended = true;
+          self.open_sends = self.open_sends.saturating_sub(1);
         }
       } else {
         let keep = match item {
@@ -1287,6 +1539,7 @@ impl<B, A: Allocator> Streams<B, A> {
           Item::StreamWindow(_) => {
             !s.recv_ended && !s.stopped_locally && s.recv.final_size.is_none()
           }
+          Item::StreamDataBlocked(_) => s.can_accept_send() && s.blocked_at == s.peer_max_data,
           _ => false,
         };
         if !keep || !self.control.push_stream(&mut s.ctrl_queued, bit, item) {
@@ -1350,6 +1603,7 @@ impl<B, A: Allocator> Streams<B, A> {
           debug_assert!(waits, "an item has a place before it is made");
           return;
         }
+        self.live_end_items = self.live_end_items.saturating_sub(1);
         let mut finished = false;
         if let Some((_, s)) = self.stores.get_mut(place) {
           s.refs = s.refs.saturating_sub(1);
@@ -1357,6 +1611,7 @@ impl<B, A: Allocator> Streams<B, A> {
             s.end_acked = true;
             if s.open_octets == 0 {
               s.send_ended = true;
+              self.open_sends = self.open_sends.saturating_sub(1);
               finished = true;
             }
           }
@@ -1369,13 +1624,35 @@ impl<B, A: Allocator> Streams<B, A> {
       Item::Reset(p) => self.settle_stream_ctrl(p, fate, CTRL_RESET, item, true),
       Item::Stop(p) => self.settle_stream_ctrl(p, fate, CTRL_STOP, item, false),
       Item::StreamWindow(p) => self.settle_stream_ctrl(p, fate, CTRL_STREAM_WINDOW, item, false),
-      Item::Window if fate == Fate::Lost => {
-        let _ = self.control.push_window();
+      Item::StreamDataBlocked(p) => {
+        self.settle_stream_ctrl(p, fate, CTRL_STREAM_DATA_BLOCKED, item, false)
       }
-      Item::Streams(dir) if fate == Fate::Lost => {
-        let _ = self.control.push_streams(dir);
+      Item::Window => {
+        self.live_conn_ctrl_items = self.live_conn_ctrl_items.saturating_sub(1);
+        if fate == Fate::Lost {
+          let _ = self.control.push_window();
+        }
       }
-      Item::Window | Item::Streams(_) => {}
+      Item::Streams(dir) => {
+        self.live_conn_ctrl_items = self.live_conn_ctrl_items.saturating_sub(1);
+        if fate == Fate::Lost {
+          let _ = self.control.push_streams(dir);
+        }
+      }
+      Item::DataBlocked => {
+        self.live_conn_ctrl_items = self.live_conn_ctrl_items.saturating_sub(1);
+        if fate == Fate::Lost && self.data_blocked_at == self.peer_max_data {
+          let _ = self.control.push_data_blocked();
+        }
+      }
+      Item::StreamsBlocked(dir) => {
+        self.live_conn_ctrl_items = self.live_conn_ctrl_items.saturating_sub(1);
+        if fate == Fate::Lost
+          && *self.streams_blocked_at.get(dir) == *self.peer_max_streams.get(dir)
+        {
+          let _ = self.control.push_streams_blocked(dir);
+        }
+      }
     }
   }
 
@@ -1394,6 +1671,7 @@ impl<B, A: Allocator> Streams<B, A> {
         .saturating_sub(1u32.saturating_add(u32::from(chunk_freed)));
       if !s.send_ended && s.reset_code.is_none() && s.end_acked && s.open_octets == 0 {
         s.send_ended = true;
+        self.open_sends = self.open_sends.saturating_sub(1);
         finished = true;
       }
     }

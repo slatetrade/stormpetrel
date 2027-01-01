@@ -16,7 +16,7 @@ use crate::{
   recovery::{Fate, Recovery, Room, Sent, View},
   stream::{
     Needed, Streams,
-    types::{Item, Level, PeerLimits, StreamId},
+    types::{Item, Level, PeerLimits, StreamId, WhenFull},
   },
 };
 
@@ -483,7 +483,7 @@ fn recovery_all_marks_are_reachable_and_named() {
   }
 
   // Oversized datagram dropped after smaller max_empty_packet.
-  st.send_datagram(b"0123456789abcdef".as_slice(), 100)
+  st.send_datagram(b"0123456789abcdef".as_slice(), 100, WhenFull::Refuse)
     .unwrap();
   assert_eq!(st.write_datagram(&mut wire, 4), 0);
 

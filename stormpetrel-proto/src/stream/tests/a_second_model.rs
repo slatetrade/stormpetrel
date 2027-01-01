@@ -13,14 +13,17 @@ use std::{
 use crate::{
   Held, TransportError,
   frame::{
-    MaxDataFrame, MaxStreamDataFrame, MaxStreamsFrame, ResetStreamFrame, StopSendingFrame,
-    StreamDataBlockedFrame, StreamDir, StreamFrame,
+    DataBlockedFrame, Frame, MaxDataFrame, MaxStreamDataFrame, MaxStreamsFrame, ResetStreamFrame,
+    StopSendingFrame, StreamDataBlockedFrame, StreamDir, StreamFrame, decode_payload,
   },
   limits::Limits,
   recovery::Fate,
   stream::{
-    Streams,
-    types::{Item, Level, OpenError, PeerLimits, SendError, StreamEvent, StreamId},
+    Needed, Streams,
+    datagram::datagram_frame_len,
+    types::{
+      DatagramError, Item, Level, OpenError, PeerLimits, SendError, StreamEvent, StreamId, WhenFull,
+    },
   },
 };
 
@@ -39,6 +42,7 @@ fn check_real(real: &Streams<Vec<u8>, Global>, seed: u64, ctx: &str) {
 struct ModelStream {
   can_send: bool,
   peer_max_data: u64,
+  blocked_at: u64,
   queued_end: u64,
   finish_called: bool,
   reset_code: Option<u64>,
@@ -62,6 +66,7 @@ impl ModelStream {
     Self {
       can_send,
       peer_max_data,
+      blocked_at: u64::MAX,
       queued_end: 0,
       finish_called: false,
       reset_code: None,
@@ -98,6 +103,8 @@ struct SecondModel {
   peer_initial: PeerLimits,
   peer_max_data: u64,
   peer_max_streams: [u64; 2],
+  data_blocked_at: u64,
+  streams_blocked_at: [u64; 2],
   conn_send_used: u64,
   next_local_seq: [u64; 2],
   next_peer_seq: [u64; 2],
@@ -107,6 +114,10 @@ struct SecondModel {
   conn_recv_highest: u64,
   conn_recv_consumed: u64,
   want_local_streams: [bool; 2],
+  want_datagram_room: bool,
+  datagrams: VecDeque<Vec<u8>>,
+  sent_datagrams: u64,
+  dropped_datagrams: u64,
   streams: BTreeMap<StreamId, ModelStream>,
   events: VecDeque<StreamEvent>,
 }
@@ -119,6 +130,8 @@ impl SecondModel {
       peer_initial: pl,
       peer_max_data: pl.initial_max_data,
       peer_max_streams: [pl.initial_max_streams_bidi, pl.initial_max_streams_uni],
+      data_blocked_at: u64::MAX,
+      streams_blocked_at: [u64::MAX, u64::MAX],
       conn_send_used: 0,
       next_local_seq: [0, 0],
       next_peer_seq: [0, 0],
@@ -131,9 +144,17 @@ impl SecondModel {
       conn_recv_highest: 0,
       conn_recv_consumed: 0,
       want_local_streams: [false, false],
+      want_datagram_room: false,
+      datagrams: VecDeque::new(),
+      sent_datagrams: 0,
+      dropped_datagrams: 0,
       streams: BTreeMap::new(),
       events: VecDeque::new(),
     }
+  }
+
+  fn open_sends(&self) -> usize {
+    self.streams.values().filter(|s| !s.send_ended).count()
   }
 
   fn is_local(&self, id: StreamId) -> bool {
@@ -147,7 +168,7 @@ impl SecondModel {
       | StreamEvent::Stopped { stream, .. }
       | StreamEvent::Reset { stream, .. }
       | StreamEvent::StreamRoom { stream, .. } => stream == id,
-      StreamEvent::Room | StreamEvent::Streams(_) => false,
+      StreamEvent::Room | StreamEvent::Streams(_) | StreamEvent::DatagramRoom => false,
     })
   }
 
@@ -194,6 +215,7 @@ impl SecondModel {
     let seq = self.next_local_seq[d];
     if seq >= self.peer_max_streams[d] {
       self.want_local_streams[d] = true;
+      self.streams_blocked_at[d] = self.peer_max_streams[d];
       return Err(OpenError::PeerLimit);
     }
     let cap = if dir.is_bidi() {
@@ -317,6 +339,110 @@ impl SecondModel {
     if pending >= thr {
       s.recv_max_data = target;
     }
+  }
+
+  fn force_credit_conn(&mut self, reported_limit: u64) {
+    if reported_limit != self.conn_recv_max_data {
+      return;
+    }
+    let cap = self.limits.connection_window();
+    let target = self
+      .conn_recv_consumed
+      .saturating_add(cap)
+      .min(crate::varint::MAX);
+    if target > self.conn_recv_max_data {
+      self.conn_recv_max_data = target;
+    }
+  }
+
+  fn force_credit_stream(&mut self, id: StreamId, reported_limit: u64) {
+    let Some(s) = self.streams.get_mut(&id) else {
+      return;
+    };
+    if s.recv_ended || s.stopped_locally || s.final_size.is_some() {
+      return;
+    }
+    if reported_limit != s.recv_max_data {
+      return;
+    }
+    let target = s
+      .read
+      .saturating_add(self.limits.stream_window())
+      .min(crate::varint::MAX);
+    if target > s.recv_max_data {
+      s.recv_max_data = target;
+    }
+  }
+
+  fn send_datagram(
+    &mut self,
+    data: Vec<u8>,
+    max_empty_packet: usize,
+    when_full: WhenFull,
+  ) -> Result<(), DatagramError> {
+    let Some(peer_limit) = self.peer_initial.max_datagram_frame_size else {
+      return Err(DatagramError::NotAgreed);
+    };
+    if peer_limit == 0 {
+      return Err(DatagramError::NotAgreed);
+    }
+    let Some(frame_len) = datagram_frame_len(data.len()) else {
+      return Err(DatagramError::TooLong);
+    };
+    if (frame_len as u64) > peer_limit || frame_len > max_empty_packet {
+      return Err(DatagramError::TooLong);
+    }
+    let cap = self.limits.max_datagrams();
+    if cap == 0 {
+      self.want_datagram_room = true;
+      return Err(DatagramError::Full);
+    }
+    if self.datagrams.len() >= cap {
+      match when_full {
+        WhenFull::Refuse => {
+          self.want_datagram_room = true;
+          return Err(DatagramError::Full);
+        }
+        WhenFull::DropOldest => {
+          let _ = self.datagrams.pop_front();
+          self.dropped_datagrams += 1;
+        }
+      }
+    }
+    self.datagrams.push_back(data);
+    Ok(())
+  }
+
+  fn write_datagram(&mut self, room: usize, max_empty_packet: usize) -> usize {
+    let len_before = self.datagrams.len();
+    let mut pos = 0usize;
+    while let Some(front) = self.datagrams.front() {
+      let Some(frame_len) = datagram_frame_len(front.len()) else {
+        self.datagrams.pop_front();
+        self.dropped_datagrams += 1;
+        continue;
+      };
+      let over_peer = self
+        .peer_initial
+        .max_datagram_frame_size
+        .is_none_or(|l| l == 0 || (frame_len as u64) > l);
+      if over_peer || frame_len > max_empty_packet {
+        self.datagrams.pop_front();
+        self.dropped_datagrams += 1;
+        continue;
+      }
+      if frame_len > room.saturating_sub(pos) {
+        break;
+      }
+      self.datagrams.pop_front();
+      self.sent_datagrams += 1;
+      pos += frame_len;
+    }
+    if self.datagrams.len() < len_before && self.want_datagram_room {
+      self.want_datagram_room = false;
+      self.events.push_back(StreamEvent::DatagramRoom);
+    }
+    pos
   }
 
   fn receive(
@@ -485,7 +611,7 @@ impl SecondModel {
       | StreamEvent::Stopped { stream, .. }
       | StreamEvent::Reset { stream, .. }
       | StreamEvent::StreamRoom { stream, .. } => stream != id,
-      StreamEvent::Room | StreamEvent::Streams(_) => true,
+      StreamEvent::Room | StreamEvent::Streams(_) | StreamEvent::DatagramRoom => true,
     });
     true
   }
@@ -527,9 +653,11 @@ impl SecondModel {
       return Ok(());
     }
     if s.queued_end + len > s.peer_max_data {
+      s.blocked_at = s.peer_max_data;
       return Err(SendError::Held(Held::Stream));
     }
     if self.conn_send_used + len > self.peer_max_data {
+      self.data_blocked_at = self.peer_max_data;
       return Err(SendError::Held(Held::Connection));
     }
     if live_chunks >= self.limits.max_chunks() || held_octets + len > self.limits.max_send_octets()
@@ -558,11 +686,17 @@ fn matches_second_model_across_random_operations() {
       .with_stream_window(4_096)
       .with_max_send_octets(8_192)
       .with_max_chunks(64)
+      .with_max_datagrams(3)
       .with_stream_update_threshold(512)
       .with_connection_update_threshold(1_024);
-    let pl = peer_limits_for(6_000, 3_000, 4, 4, None);
+    let pl = peer_limits_for(6_000, 3_000, 4, 4, Some(300));
 
-    let mut real: Streams<Vec<u8>, Global> = Streams::with_reserved(true, limits, Global).unwrap();
+    let reserved = seed % 2 == 0;
+    let mut real: Streams<Vec<u8>, Global> = if reserved {
+      Streams::with_reserved(true, limits, Global).unwrap()
+    } else {
+      Streams::new_in(true, limits, Global)
+    };
     real.peer_limits(pl).unwrap();
     check_real(&real, seed, "peer_limits");
     let mut model = SecondModel::new(true, limits, pl);
@@ -579,7 +713,22 @@ fn matches_second_model_across_random_operations() {
       .collect();
 
     for _ in 0..steps {
-      match rng.usize(10) {
+      // Randomly exercise `rest()` between steps: digest must stay identical and
+      // all subsequent operations must continue seamlessly.
+      if rng.pct(20) {
+        #[cfg(feature = "simulation")]
+        let before = real.digest();
+        real.rest();
+        check_real(&real, seed, "rest");
+        #[cfg(feature = "simulation")]
+        assert_eq!(
+          real.digest(),
+          before,
+          "seed {seed}: rest() must not change digest()"
+        );
+      }
+
+      match rng.usize(12) {
         0 => {
           let dir = if rng.pct(50) {
             StreamDir::Bidi
@@ -625,6 +774,8 @@ fn matches_second_model_across_random_operations() {
             .map(|i| ((offset as u8).wrapping_add(i as u8)).wrapping_mul(17))
             .collect();
           let sf = StreamFrame::new(id.get(), offset, &payload, fin).unwrap();
+          let mut needed = Needed::default();
+          real.make_room(&mut needed, id, offset, len).unwrap();
           let budget = match rng.usize(3) {
             0 => 0,
             1 => 1 + rng.usize(300),
@@ -726,6 +877,8 @@ fn matches_second_model_across_random_operations() {
         4 => {
           let id = peer_candidates[rng.usize(peer_candidates.len())];
           let fs = rng.usize(5_000) as u64;
+          let mut needed = Needed::default();
+          real.make_room_peer_stream(&mut needed, id).unwrap();
           let rf = ResetStreamFrame::new(id.get(), 7, fs).unwrap();
           let r = real.handle_reset_stream(&rf);
           check_real(&real, seed, "handle_reset_stream");
@@ -743,11 +896,33 @@ fn matches_second_model_across_random_operations() {
         }
         6 => {
           let id = peer_candidates[rng.usize(peer_candidates.len())];
-          let r =
-            real.handle_stream_data_blocked(&StreamDataBlockedFrame::new(id.get(), 0).unwrap());
+          let mut needed = Needed::default();
+          real.make_room_peer_stream(&mut needed, id).unwrap();
+          let s_limit = if rng.pct(50) {
+            model.streams.get(&id).map_or(0, |ms| ms.recv_max_data)
+          } else {
+            model
+              .streams
+              .get(&id)
+              .map_or(0, |ms| ms.recv_max_data.saturating_sub(1))
+          };
+          let r = real
+            .handle_stream_data_blocked(&StreamDataBlockedFrame::new(id.get(), s_limit).unwrap());
           check_real(&real, seed, "handle_stream_data_blocked");
-          let m = model.resolve(id, false, true).map(|_| ());
+          let m = model.resolve(id, false, true).map(|exists| {
+            if exists {
+              model.force_credit_stream(id, s_limit);
+            }
+          });
           assert_eq!(r, m, "seed {seed}: STREAM_DATA_BLOCKED({id}) mismatch");
+          let c_limit = if rng.pct(50) {
+            model.conn_recv_max_data
+          } else {
+            model.conn_recv_max_data.saturating_sub(1)
+          };
+          real.handle_data_blocked(&DataBlockedFrame::new(c_limit).unwrap());
+          model.force_credit_conn(c_limit);
+          check_real(&real, seed, "handle_data_blocked");
           let extra = 6_000 + (rng.usize(4_000) as u64);
           real.handle_max_data(&MaxDataFrame::new(extra).unwrap());
           check_real(&real, seed, "handle_max_data");
@@ -772,10 +947,68 @@ fn matches_second_model_across_random_operations() {
             true
           });
           check_real(&real, seed, "write_new");
+          let mut ctrl = [0u8; 256];
+          let cn = real.write_control(&mut ctrl, |it| {
+            in_flight.push(it);
+            true
+          });
+          if cn > 0 {
+            for res in decode_payload(&ctrl[..cn]).unwrap() {
+              match res.unwrap() {
+                Frame::DataBlocked(db) => {
+                  assert_eq!(
+                    db.max_data(),
+                    model.data_blocked_at,
+                    "seed {seed}: DATA_BLOCKED limit != model.data_blocked_at"
+                  );
+                  assert_eq!(
+                    db.max_data(),
+                    model.peer_max_data,
+                    "seed {seed}: DATA_BLOCKED emitted stale limit"
+                  );
+                }
+                Frame::StreamDataBlocked(sdb) => {
+                  let sid = StreamId::new(sdb.stream_id()).unwrap();
+                  let ms = model.streams.get(&sid).expect("blocked stream live");
+                  assert_eq!(
+                    sdb.max_stream_data(),
+                    ms.blocked_at,
+                    "seed {seed}: STREAM_DATA_BLOCKED limit != model.blocked_at"
+                  );
+                  assert_eq!(
+                    sdb.max_stream_data(),
+                    ms.peer_max_data,
+                    "seed {seed}: STREAM_DATA_BLOCKED emitted stale limit"
+                  );
+                }
+                Frame::StreamsBlocked(sb) => {
+                  let d = if sb.dir().is_bidi() { 0 } else { 1 };
+                  assert_eq!(
+                    sb.max_streams(),
+                    model.streams_blocked_at[d],
+                    "seed {seed}: STREAMS_BLOCKED limit != model.streams_blocked_at"
+                  );
+                  assert_eq!(
+                    sb.max_streams(),
+                    model.peer_max_streams[d],
+                    "seed {seed}: STREAMS_BLOCKED emitted stale limit"
+                  );
+                }
+                _ => {}
+              }
+            }
+          }
+          check_real(&real, seed, "write_control");
           if let Some(it) = in_flight.pop() {
             let fate = if rng.pct(70) { Fate::Acked } else { Fate::Lost };
             real.settle(it, fate);
             check_real(&real, seed, "settle");
+          }
+          for &pid in &peer_candidates {
+            model.maybe_reclaim(pid, real.inspect_stream(pid).is_some());
+          }
+          for &lid in &local_ids {
+            model.maybe_reclaim(lid, real.inspect_stream(lid).is_some());
           }
         }
         8 => {
@@ -785,6 +1018,33 @@ fn matches_second_model_across_random_operations() {
           let m = model.release(id);
           assert_eq!(r, m, "seed {seed}: release({id}) mismatch");
           model.maybe_reclaim(id, real.inspect_stream(id).is_some());
+        }
+        9 => {
+          let len = rng.usize(320);
+          let mtu = 50 + rng.usize(300);
+          let policy = if rng.pct(50) {
+            WhenFull::Refuse
+          } else {
+            WhenFull::DropOldest
+          };
+          let r = real
+            .send_datagram(vec![0x77; len], mtu, policy)
+            .map_err(|(_, e)| e);
+          let m = model.send_datagram(vec![0x77; len], mtu, policy);
+          assert_eq!(
+            r, m,
+            "seed {seed}: send_datagram(len={len}, mtu={mtu}, {policy:?}) mismatch"
+          );
+          check_real(&real, seed, "send_datagram");
+        }
+        10 => {
+          let room = rng.usize(350);
+          let mtu = 50 + rng.usize(300);
+          let mut out = vec![0u8; room];
+          let rn = real.write_datagram(&mut out, mtu);
+          let mn = model.write_datagram(room, mtu);
+          assert_eq!(rn, mn, "seed {seed}: write_datagram len mismatch");
+          check_real(&real, seed, "write_datagram");
         }
         _ => {
           // Drain all events from both and check exact per-stream and
@@ -808,7 +1068,9 @@ fn matches_second_model_across_random_operations() {
                 | StreamEvent::Reset { stream, .. } => {
                   by_stream.entry(stream).or_default().push(e);
                 }
-                StreamEvent::Room | StreamEvent::Streams(_) => conn.push(e),
+                StreamEvent::Room | StreamEvent::Streams(_) | StreamEvent::DatagramRoom => {
+                  conn.push(e);
+                }
               }
             }
             (conn, by_stream)
@@ -820,6 +1082,9 @@ fn matches_second_model_across_random_operations() {
           );
           for &pid in &peer_candidates {
             model.maybe_reclaim(pid, real.inspect_stream(pid).is_some());
+          }
+          for &lid in &local_ids {
+            model.maybe_reclaim(lid, real.inspect_stream(lid).is_some());
           }
           assert_eq!(
             real.conn_recv_highest(),
@@ -849,6 +1114,21 @@ fn matches_second_model_across_random_operations() {
           check_real(&real, seed, "poll_and_stop_sending");
         }
       }
+      assert_eq!(
+        real.open_sends(),
+        model.open_sends(),
+        "seed {seed}: open_sends mismatch"
+      );
+      assert_eq!(
+        real.sent_datagrams(),
+        model.sent_datagrams,
+        "seed {seed}: sent_datagrams mismatch"
+      );
+      assert_eq!(
+        real.dropped_datagrams(),
+        model.dropped_datagrams,
+        "seed {seed}: dropped_datagrams mismatch"
+      );
     }
   }
 }

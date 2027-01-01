@@ -3,6 +3,7 @@ mod a_second_model;
 mod every_row;
 mod one_place;
 mod ranks;
+mod streams_plus;
 mod what_a_peer_can_hold;
 
 use std::{alloc::Global, vec::Vec};

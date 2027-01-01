@@ -39,7 +39,7 @@ use crate::{
   recovery::{Fate, Recovery, Room, Sent, View},
   stream::{
     Needed, Streams,
-    types::{Item, Level, PeerLimits, Rank, StreamId},
+    types::{Item, Level, PeerLimits, Rank, StreamId, WhenFull},
   },
   time::Time,
   transport_params::EndpointRole,
@@ -694,7 +694,13 @@ pub fn fuzz_stream_calls(data: &[u8]) -> Result<(), &'static str> {
       8 => {
         let Some(b) = cur.u8() else { break };
         let len = usize::from(b).saturating_add(1);
-        let _ = st.send_datagram(std::vec![b; len], 1_200);
+        let policy = if (op & 0x10) == 0 {
+          WhenFull::Refuse
+        } else {
+          WhenFull::DropOldest
+        };
+        let _ = st.largest_datagram(1_200);
+        let _ = st.send_datagram(std::vec![b; len], 1_200, policy);
       }
       9 | 10 => {
         let Some(b) = cur.u8() else { break };
@@ -753,12 +759,18 @@ pub fn fuzz_stream_calls(data: &[u8]) -> Result<(), &'static str> {
       14 => {
         let Some(b) = cur.u8() else { break };
         let lvl = level_of(b);
-        // Mirror connection order: settle all in-flight items first, then discard.
-        for it in in_flight.drain(..) {
-          st.settle(it, Fate::Acked);
-          check_streams(&st)?;
+        if (b & 0x80) != 0 {
+          let _ = st.end_crypto(lvl);
+        } else if (b & 0x40) != 0 {
+          st.rest();
+        } else {
+          // Mirror connection order: settle all in-flight items first, then discard.
+          for it in in_flight.drain(..) {
+            st.settle(it, Fate::Acked);
+            check_streams(&st)?;
+          }
+          st.discard(lvl);
         }
-        st.discard(lvl);
       }
       _ => {
         // Mirror connection order: settle all in-flight items first, then begin_again.

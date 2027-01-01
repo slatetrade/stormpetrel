@@ -12,17 +12,20 @@ use crate::{
       max_stream_payload, stream_frame_len,
     },
     types::{
-      CryptoError, DatagramError, Held, Item, Level, NONE, SendError, StreamId, crypto_level,
-      crypto_place,
+      CryptoError, DatagramError, Held, Item, Level, NONE, SendError, StreamId, WhenFull,
+      crypto_level, crypto_place,
     },
   },
   varint,
 };
 
 #[cfg(feature = "simulation")]
-use crate::simulation::{MARK_STREAM_DATAGRAM_DROPPED_OVERSIZED, MARK_STREAM_RETRANSMIT_WRITTEN};
+use crate::simulation::{
+  MARK_STREAM_DATAGRAM_DROPPED_OVERSIZED, MARK_STREAM_RETRANSMIT_WRITTEN,
+  MARK_STREAMS_PLUS_DATAGRAM_DROP_OLDEST,
+};
 
-use super::{MAX_COALESCED_PICKS, Streams};
+use super::{CONN_EVT_DATAGRAM_ROOM, MAX_COALESCED_PICKS, Streams};
 
 impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
   /// The places that the queue of Data needs so that everything that lives could wait there at
@@ -64,9 +67,11 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
       .checked_add(len_u64)
       .filter(|&e| e <= varint::MAX && e <= peer_max)
     else {
+      self.queue_stream_data_blocked(place);
       return Err((octets, SendError::Held(Held::Stream)));
     };
     if self.conn_send_used.saturating_add(len_u64) > self.peer_max_data {
+      self.queue_data_blocked();
       return Err((octets, SendError::Held(Held::Connection)));
     }
     if self.chunks.stream_chunks_used() >= self.limits.max_chunks()
@@ -146,15 +151,33 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
     &mut self,
     octets: B,
     max_empty_packet: usize,
+    when_full: WhenFull,
   ) -> Result<(), (B, DatagramError)> {
-    self.datagrams.push(
+    match self.datagrams.push(
       octets,
       self.peer_initial.max_datagram_frame_size,
       max_empty_packet,
-    )
+      when_full,
+    ) {
+      Ok(evicted) => {
+        #[cfg(feature = "simulation")]
+        if evicted {
+          self.marks |= MARK_STREAMS_PLUS_DATAGRAM_DROP_OLDEST;
+        }
+        #[cfg(not(feature = "simulation"))]
+        let _ = evicted;
+        Ok(())
+      }
+      Err((b, DatagramError::Full)) => {
+        self.want_datagram_room = true;
+        Err((b, DatagramError::Full))
+      }
+      Err(e) => Err(e),
+    }
   }
 
   pub(crate) fn write_datagram(&mut self, out: &mut [u8], max_empty_packet: usize) -> usize {
+    let len_before = self.datagrams.len();
     #[cfg(feature = "simulation")]
     let before = self.datagrams.dropped();
     let written = self.datagrams.write(
@@ -165,6 +188,10 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
     #[cfg(feature = "simulation")]
     if self.datagrams.dropped() > before {
       self.marks |= MARK_STREAM_DATAGRAM_DROPPED_OVERSIZED;
+    }
+    if self.datagrams.len() < len_before && self.want_datagram_room {
+      self.want_datagram_room = false;
+      self.conn_events |= CONN_EVT_DATAGRAM_ROOM;
     }
     written
   }
@@ -241,10 +268,12 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
         Item::End(place) => {
           let Some((id, s)) = self.stores.get(place) else {
             let _ = self.wait.pop(level);
+            self.live_end_items = self.live_end_items.saturating_sub(1);
             continue;
           };
           if s.reset_code.is_some() || s.send_ended {
             let _ = self.wait.pop(level);
+            self.live_end_items = self.live_end_items.saturating_sub(1);
             if let Some((_, s)) = self.stores.get_mut(place) {
               s.refs = s.refs.saturating_sub(1);
             }
@@ -406,6 +435,7 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
           if stream_frame_len(id.get(), s_copy.sent_end, 0) > rem || !item(Item::End(place)) {
             break;
           }
+          self.live_end_items = self.live_end_items.saturating_add(1);
           if let Some((_, s)) = self.stores.get_mut(place) {
             s.end_sent = true;
             s.refs = s.refs.saturating_add(1);
@@ -446,6 +476,7 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
       if !refused && cur == NONE && s_copy.finish_called && !s_copy.end_sent {
         if item(Item::End(place)) {
           fin = true;
+          self.live_end_items = self.live_end_items.saturating_add(1);
         } else {
           refused = true;
         }

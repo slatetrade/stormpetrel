@@ -375,6 +375,20 @@ impl<S: Copy, A: Allocator> StreamStore<S, A> {
     self.cursor = Cursor::new();
   }
 
+  /// Releases backing slot and list blocks when the store holds no live
+  /// streams, resetting free-list and fresh cursors. Pre-reserved storage stays
+  /// allocated. Returns `true` if backing memory was freed.
+  pub(crate) fn rest(&mut self) -> bool {
+    if !self.is_empty() {
+      return false;
+    }
+    let before = self.slots.len().saturating_add(self.list.len());
+    self.slots.release();
+    self.list.release();
+    self.cursor = Cursor::new();
+    self.slots.len().saturating_add(self.list.len()) < before
+  }
+
   #[cfg(test)]
   pub(crate) fn list_len(&self) -> usize {
     self.list.len()

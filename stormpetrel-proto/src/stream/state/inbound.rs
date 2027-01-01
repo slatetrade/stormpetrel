@@ -22,7 +22,7 @@ use crate::{
   limits::HANDSHAKE_MAX_ITEMS,
   simulation::{
     Broken, Hasher, MARK_STREAM_FIN_BEFORE_LAST_BYTES, MARK_STREAM_PEER_IMPLICIT_OPEN,
-    MARK_STREAM_RESET_CREDITS_WINDOW,
+    MARK_STREAM_RESET_CREDITS_WINDOW, MARK_STREAMS_PLUS_BLOCKED_FORCED_WINDOW,
   },
 };
 
@@ -139,7 +139,7 @@ impl<B, A: Allocator> Streams<B, A> {
     len: usize,
   ) -> Result<(), NoMemory> {
     let c = *self.crypto.get(level);
-    let Some(end) = (!c.discarded && len > 0)
+    let Some(end) = (!c.discarded && !c.recv_ended && len > 0)
       .then(|| offset.checked_add(len as u64))
       .flatten()
     else {
@@ -190,6 +190,9 @@ impl<B, A: Allocator> Streams<B, A> {
           .get_mut(kind.as_usize())
           .and_then(|st| st.insert(id, StreamEntry::new(kind, send_init, recv_win)))
           .ok_or(TransportError::InternalError)?;
+        if kind.can_send() {
+          self.open_sends = self.open_sends.saturating_add(1);
+        }
         self.raise_event(make_place(kind, slot), EVT_OPENED);
         k = k.saturating_add(1);
       }
@@ -384,6 +387,25 @@ impl<B, A: Allocator> Streams<B, A> {
     self.maybe_reclaim(place);
   }
 
+  /// Ends the inbound CRYPTO stream for `level` when moving to the next
+  /// encryption level.
+  ///
+  /// Fails with `PROTOCOL_VIOLATION` if any received CRYPTO octets at `level`
+  /// have not yet been consumed. Subsequent `receive_crypto` calls reject
+  /// octets beyond the highest offset already seen with the same error and
+  /// ignore earlier offsets.
+  pub(crate) fn end_crypto(&mut self, level: Level) -> Result<(), TransportError> {
+    let c = self.crypto.get_mut(level);
+    if c.discarded {
+      return Ok(());
+    }
+    if c.recv.read < c.recv.highest {
+      return Err(TransportError::ProtocolViolation);
+    }
+    c.recv_ended = true;
+    Ok(())
+  }
+
   pub(crate) fn receive_crypto(
     &mut self,
     level: Level,
@@ -397,6 +419,12 @@ impl<B, A: Allocator> Streams<B, A> {
       .filter(|&e| e <= varint::MAX)
       .ok_or(TransportError::FrameEncodingError)?;
     if c.discarded {
+      return Ok(());
+    }
+    if c.recv_ended {
+      if frame_end > c.recv.highest {
+        return Err(TransportError::ProtocolViolation);
+      }
       return Ok(());
     }
     if frame_end.saturating_sub(c.recv.read) > self.limits.max_crypto_octets() {
@@ -571,14 +599,37 @@ impl<B, A: Allocator> Streams<B, A> {
   }
 
   #[inline]
-  pub(crate) fn handle_data_blocked(&mut self, _frame: &DataBlockedFrame) {}
+  pub(crate) fn handle_data_blocked(&mut self, frame: &DataBlockedFrame) {
+    if frame.max_data() == self.conn_recv_max_data {
+      self.force_update_conn_window();
+    }
+  }
 
   pub(crate) fn handle_stream_data_blocked(
     &mut self,
     frame: &StreamDataBlockedFrame,
   ) -> Result<(), TransportError> {
     let id = StreamId::new(frame.stream_id()).ok_or(TransportError::FrameEncodingError)?;
-    let _ = self.resolve_stream(id, false, true)?;
+    let Some(place) = self.resolve_stream(id, false, true)? else {
+      return Ok(());
+    };
+    let matches = self
+      .stores
+      .get(place)
+      .is_some_and(|(_, s)| frame.max_stream_data() == s.recv_max_data);
+    if matches {
+      #[cfg(feature = "simulation")]
+      let before = self.stores.get(place).map_or(0, |(_, s)| s.recv_max_data);
+      self.maybe_update_stream_window(place, true);
+      #[cfg(feature = "simulation")]
+      if self
+        .stores
+        .get(place)
+        .is_some_and(|(_, s)| s.recv_max_data > before)
+      {
+        self.marks |= MARK_STREAMS_PLUS_BLOCKED_FORCED_WINDOW;
+      }
+    }
     Ok(())
   }
 
@@ -709,8 +760,12 @@ impl<B, A: Allocator> Streams<B, A> {
       }
     }
     let mut err: Option<Broken> = None;
+    let mut counted_open_sends = 0usize;
     for st in &self.stores.by_kind {
       st.for_each(|_, _, s| {
+        if !s.send_ended {
+          counted_open_sends = counted_open_sends.saturating_add(1);
+        }
         if err.is_some() {
           return;
         }
@@ -760,6 +815,11 @@ impl<B, A: Allocator> Streams<B, A> {
     if let Some(broken) = err {
       return Err(broken);
     }
+    if counted_open_sends != self.open_sends {
+      return Err(Broken::new(
+        "streams: open_sends counter drifted from live open send halves",
+      ));
+    }
     for level in Level::ALL {
       let c = self.crypto.get(level);
       if c.send_sent_end > c.send_queued_end {
@@ -790,6 +850,14 @@ impl<B, A: Allocator> Streams<B, A> {
           "streams: crypto recv.ready exceeds recv.highest",
         ));
       }
+      if c.recv_ended
+        && !c.discarded
+        && (c.recv.read != c.recv.highest || c.recv.stored_blocks != 0)
+      {
+        return Err(Broken::new(
+          "streams: ended crypto level still holds unconsumed octets",
+        ));
+      }
     }
     Ok(())
   }
@@ -806,8 +874,12 @@ impl<B, A: Allocator> Streams<B, A> {
     h.write_u64(self.peer_max_data);
     h.write_u64(self.peer_max_streams.bidi);
     h.write_u64(self.peer_max_streams.uni);
+    h.write_u64(self.data_blocked_at);
+    h.write_u64(self.streams_blocked_at.bidi);
+    h.write_u64(self.streams_blocked_at.uni);
     h.write_u64(self.conn_send_used);
     h.write_u64(self.live_data_items as u64);
+    h.write_u64(self.open_sends as u64);
     h.write_u64(self.next_local_seq.bidi);
     h.write_u64(self.next_local_seq.uni);
     h.write_u64(self.next_peer_seq.bidi);
@@ -823,17 +895,20 @@ impl<B, A: Allocator> Streams<B, A> {
     h.write_u64(self.conn_recv_consumed);
     h.write_bool(self.want_conn_room);
     h.write_bool(self.want_mem_room);
+    h.write_bool(self.want_datagram_room);
     h.write_bool(self.want_local_streams.bidi);
     h.write_bool(self.want_local_streams.uni);
     h.write_u8(self.conn_events);
     h.write_u64(self.datagrams.len() as u64);
     h.write_u64(self.datagrams.dropped());
+    h.write_u64(self.datagrams.sent());
     for st in &self.stores.by_kind {
       h.write_u64(st.live() as u64);
       st.for_each(|_, id, s| {
         h.write_u64(id.get());
         h.write_opt_u64(s.attached.map(u64::from));
         h.write_u64(s.peer_max_data);
+        h.write_u64(s.blocked_at);
         h.write_u64(s.queued_end);
         h.write_u64(s.sent_end);
         h.write_u64(s.open_octets);
@@ -877,6 +952,7 @@ impl<B, A: Allocator> Streams<B, A> {
       h.write_u64(c.recv.highest);
       h.write_u64(c.recv.stored_blocks as u64);
       h.write_bool(c.discarded);
+      h.write_bool(c.recv_ended);
     }
     h.finish()
   }
@@ -919,8 +995,12 @@ impl<B, A: Allocator> Streams<B, A> {
       if let Some(it) = self.wait.get(level, i) {
         let owner = match it {
           Item::Octets { chunk, .. } => self.chunks.get(chunk).map_or(NONE, |m| m.stream),
-          Item::End(p) | Item::Reset(p) | Item::Stop(p) | Item::StreamWindow(p) => p,
-          Item::Window | Item::Streams(_) => NONE,
+          Item::End(p)
+          | Item::Reset(p)
+          | Item::Stop(p)
+          | Item::StreamWindow(p)
+          | Item::StreamDataBlocked(p) => p,
+          Item::Window | Item::Streams(_) | Item::DataBlocked | Item::StreamsBlocked(_) => NONE,
         };
         f(it, owner);
       }

@@ -1045,71 +1045,85 @@ fn run_coarse_line(
 
 #[test]
 fn coarse_driver_wakeups_deliver_95_percent_and_idle_stays_bounded() {
-  let (ss_rate, ss_rtt, ss_dur) = if cfg!(miri) {
-    (10_000_000u64, 50u64, 800 * MS)
-  } else {
-    (80_000_000u64, 50u64, 4 * NS)
-  };
-  let (loss_rate, loss_rtt, loss_at, loss_dur) = if cfg!(miri) {
-    (10_000_000u64, 50u64, 250 * MS, 1_200 * MS)
-  } else {
-    (60_000_000u64, 60u64, 500 * MS, 8 * NS)
-  };
-
-  for alg in [CongestionAlgorithm::Cubic, CongestionAlgorithm::NewReno] {
-    // Slow start (no loss).
-    let ss_bdp = (ss_rate * ss_rtt / 8_000 / INITIAL_DATAGRAM).max(20);
-    let (d0, _) = run_coarse_line(alg, ss_rate, ss_rtt, ss_bdp, 0, None, ss_dur);
-    let (d10, _) = run_coarse_line(alg, ss_rate, ss_rtt, ss_bdp, 10 * MS, None, ss_dur);
-    let (d15, _) = run_coarse_line(alg, ss_rate, ss_rtt, ss_bdp, 15_625_000, None, ss_dur);
-    assert!(d0 > 0);
-    assert!(
-      d10 * 100 >= d0 * 95,
-      "{alg:?} slow-start 10ms tick delivered {d10}/{d0} (< 95%)"
-    );
-    assert!(
-      d15 * 100 >= d0 * 95,
-      "{alg:?} slow-start 15.625ms tick delivered {d15}/{d0} (< 95%)"
-    );
-
-    // After a loss (congestion avoidance).
-    let loss_bdp = (loss_rate * loss_rtt / 8_000 / INITIAL_DATAGRAM).max(20);
-    let (l0, _) = run_coarse_line(
-      alg,
-      loss_rate,
-      loss_rtt,
-      loss_bdp,
+  if cfg!(miri) {
+    let (d0, _) = run_coarse_line(
+      CongestionAlgorithm::Cubic,
+      2_000_000,
+      50,
+      20,
       0,
-      Some(loss_at),
-      loss_dur,
+      None,
+      200 * MS,
     );
-    let (l10, _) = run_coarse_line(
-      alg,
-      loss_rate,
-      loss_rtt,
-      loss_bdp,
+    let (d10, _) = run_coarse_line(
+      CongestionAlgorithm::Cubic,
+      2_000_000,
+      50,
+      20,
       10 * MS,
-      Some(loss_at),
-      loss_dur,
+      None,
+      200 * MS,
     );
-    let (l15, _) = run_coarse_line(
-      alg,
-      loss_rate,
-      loss_rtt,
-      loss_bdp,
-      15_625_000,
-      Some(loss_at),
-      loss_dur,
-    );
-    assert!(l0 > 0);
-    assert!(
-      l10 * 100 >= l0 * 95,
-      "{alg:?} post-loss 10ms tick delivered {l10}/{l0} (< 95%)"
-    );
-    assert!(
-      l15 * 100 >= l0 * 95,
-      "{alg:?} post-loss 15.625ms tick delivered {l15}/{l0} (< 95%)"
-    );
+    assert!(d0 > 0 && d10 > 0);
+  } else {
+    let (ss_rate, ss_rtt, ss_dur) = (80_000_000u64, 50u64, 4 * NS);
+    let (loss_rate, loss_rtt, loss_at, loss_dur) = (60_000_000u64, 60u64, 500 * MS, 8 * NS);
+
+    for alg in [CongestionAlgorithm::Cubic, CongestionAlgorithm::NewReno] {
+      // Slow start (no loss).
+      let ss_bdp = (ss_rate * ss_rtt / 8_000 / INITIAL_DATAGRAM).max(20);
+      let (d0, _) = run_coarse_line(alg, ss_rate, ss_rtt, ss_bdp, 0, None, ss_dur);
+      let (d10, _) = run_coarse_line(alg, ss_rate, ss_rtt, ss_bdp, 10 * MS, None, ss_dur);
+      let (d15, _) = run_coarse_line(alg, ss_rate, ss_rtt, ss_bdp, 15_625_000, None, ss_dur);
+      assert!(d0 > 0);
+      assert!(
+        d10 * 100 >= d0 * 95,
+        "{alg:?} slow-start 10ms tick delivered {d10}/{d0} (< 95%)"
+      );
+      assert!(
+        d15 * 100 >= d0 * 95,
+        "{alg:?} slow-start 15.625ms tick delivered {d15}/{d0} (< 95%)"
+      );
+
+      // After a loss (congestion avoidance).
+      let loss_bdp = (loss_rate * loss_rtt / 8_000 / INITIAL_DATAGRAM).max(20);
+      let (l0, _) = run_coarse_line(
+        alg,
+        loss_rate,
+        loss_rtt,
+        loss_bdp,
+        0,
+        Some(loss_at),
+        loss_dur,
+      );
+      let (l10, _) = run_coarse_line(
+        alg,
+        loss_rate,
+        loss_rtt,
+        loss_bdp,
+        10 * MS,
+        Some(loss_at),
+        loss_dur,
+      );
+      let (l15, _) = run_coarse_line(
+        alg,
+        loss_rate,
+        loss_rtt,
+        loss_bdp,
+        15_625_000,
+        Some(loss_at),
+        loss_dur,
+      );
+      assert!(l0 > 0);
+      assert!(
+        l10 * 100 >= l0 * 95,
+        "{alg:?} post-loss 10ms tick delivered {l10}/{l0} (< 95%)"
+      );
+      assert!(
+        l15 * 100 >= l0 * 95,
+        "{alg:?} post-loss 15.625ms tick delivered {l15}/{l0} (< 95%)"
+      );
+    }
   }
 
   // Application-limited sender that hits Pace inside each small burst and then

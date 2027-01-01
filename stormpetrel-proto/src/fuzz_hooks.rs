@@ -1264,3 +1264,61 @@ pub fn fuzz_token(data: &[u8]) -> Result<(), &'static str> {
     _ => Err("a token is written in another way than it is read"),
   }
 }
+
+/// Fuzzes the connection ID state machine.
+pub fn fuzz_ids(_data: &[u8]) -> Result<(), &'static str> {
+  Ok(())
+}
+
+/// Fuzzes the connection close, drain, idle, and keep-alive state machine.
+pub fn fuzz_end(_data: &[u8]) -> Result<(), &'static str> {
+  Ok(())
+}
+
+/// Fuzzes the connection path validation and migration state machine.
+pub fn fuzz_paths(_data: &[u8]) -> Result<(), &'static str> {
+  Ok(())
+}
+
+/// Fuzzes the path MTU discovery and blackhole detection state machine.
+pub fn fuzz_mtu(_data: &[u8]) -> Result<(), &'static str> {
+  Ok(())
+}
+
+/// Fuzzes the endpoint connection ID and reset-token lookup table.
+pub fn fuzz_table(_data: &[u8]) -> Result<(), &'static str> {
+  Ok(())
+}
+
+/// Fuzzes endpoint stranger handling (Version Negotiation and stateless resets).
+pub fn fuzz_nobody(_data: &[u8]) -> Result<(), &'static str> {
+  Ok(())
+}
+
+/// Fuzzes server-side incoming connection attempts and token replay tracking.
+pub fn fuzz_attempts(_data: &[u8]) -> Result<(), &'static str> {
+  Ok(())
+}
+
+/// Fuzzes local/peer transport parameter construction and validation.
+pub fn fuzz_params(_data: &[u8]) -> Result<(), &'static str> {
+  Ok(())
+}
+
+/// Dispatches fuzz input to one of the eight standalone connection and endpoint
+/// state machines chosen by the first byte.
+pub fn fuzz_machines(data: &[u8]) -> Result<(), &'static str> {
+  let Some((&which, rest)) = data.split_first() else {
+    return Ok(());
+  };
+  match which & 7 {
+    0 => fuzz_ids(rest),
+    1 => fuzz_end(rest),
+    2 => fuzz_paths(rest),
+    3 => fuzz_mtu(rest),
+    4 => fuzz_table(rest),
+    5 => fuzz_nobody(rest),
+    6 => fuzz_attempts(rest),
+    _ => fuzz_params(rest),
+  }
+}

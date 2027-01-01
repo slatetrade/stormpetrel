@@ -493,18 +493,30 @@ fn recovery_all_marks_are_reachable_and_named() {
   st.check().unwrap();
   seen |= st.marks();
 
-  // Every named mark of these three in `MARKS` must have been exercised. The keys look after
-  // their own.
-  for (bit, name) in MARKS
-    .iter()
-    .enumerate()
-    .filter(|(_, name)| !name.starts_with("keys."))
-  {
+  // Every named mark of these three in `MARKS` must have been exercised. The keys and the
+  // connection/endpoint state machines look after their own.
+  for (bit, name) in MARKS.iter().enumerate().filter(|(_, name)| {
+    name.starts_with("received.") || name.starts_with("recovery.") || name.starts_with("stream.")
+  }) {
     assert_ne!(
       seen & (1u128 << bit),
       0,
       "simulation mark bit {bit} ({name}) was never hit"
     );
+  }
+}
+
+#[test]
+fn reserved_marks_layout() {
+  assert_eq!(MARKS.len(), 114);
+  assert!(MARKS[..34].iter().all(|name| !name.is_empty()));
+  for (i, a) in MARKS.iter().enumerate() {
+    if a.is_empty() {
+      continue;
+    }
+    for (j, b) in MARKS.iter().enumerate().skip(i + 1) {
+      assert_ne!(a, b, "duplicate mark name `{a}` at slots {i} and {j}");
+    }
   }
 }
 

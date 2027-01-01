@@ -67,5 +67,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "machines"
+path = "fuzz_targets/machines.rs"
+test = false
+doc = false
+bench = false
+
 # Standalone: not a member of the stormpetrel workspace.
 [workspace]

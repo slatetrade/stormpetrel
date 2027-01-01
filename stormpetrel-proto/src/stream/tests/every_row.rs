@@ -2472,7 +2472,6 @@ fn recv_pool_reuses_empty_rows_and_free_all_wraps_from_row_head() {
   // out-of-order reassembly across the reused row.
   let mut need2 = crate::stream::Needed::default();
   s.make_room(&mut need2, s1, 4_096, 300).unwrap();
-  s.make_room(&mut need2, s1, 0, 4_096).unwrap();
   s.receive(
     &StreamFrame::new(s1.get(), 4_096, &[0x77; 300], true).unwrap(),
     |_| 0,
@@ -2480,6 +2479,8 @@ fn recv_pool_reuses_empty_rows_and_free_all_wraps_from_row_head() {
   .unwrap();
   assert_eq!(s.live_rows(), 1);
   assert_eq!(s.recv_rows_capacity(), 1);
+  let mut need3 = crate::stream::Needed::default();
+  s.make_room(&mut need3, s1, 0, 4_096).unwrap();
   let mut got = Vec::new();
   let mut ended = false;
   s.receive(

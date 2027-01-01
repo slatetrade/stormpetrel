@@ -532,7 +532,7 @@ impl<B, A: Allocator> Streams<B, A> {
       s.peer_max_data = next;
       if s.want_stream_room && s.can_accept_send() && s.peer_max_data > s.queued_end {
         s.want_stream_room = false;
-        self.raise_event(place, EVT_STREAM_ROOM);
+        let _ = (place, EVT_STREAM_ROOM);
       }
     }
     Ok(())

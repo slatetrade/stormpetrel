@@ -1,0 +1,19 @@
+[package]
+name = "stormpetrel-proto-main"
+version = "0.0.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+readme = "README.md"
+
+[features]
+default = ["std"]
+std = ["thiserror/default"]
+alloc = []
+
+[dependencies]
+thiserror = { version = "2", default-features = false }
+derive_more = { version = "2", default-features = false, features = ["display", "from", "is_variant", "try_unwrap", "unwrap"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "allow", check-cfg = ['cfg(coverage)', 'cfg(fuzzing)', 'cfg(docsrs)'] }

@@ -10,6 +10,7 @@ cargo-fuzz = true
 [dependencies]
 libfuzzer-sys = "0.4"
 stormpetrel-proto = { path = "..", features = ["std"] }
+stormpetrel-proto-main = { path = "main-proto", features = ["std"] }
 
 [[bin]]
 name = "datagram"
@@ -28,6 +29,34 @@ bench = false
 [[bin]]
 name = "transport_params"
 path = "fuzz_targets/transport_params.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "diff_packet"
+path = "fuzz_targets/diff_packet.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "diff_datagram"
+path = "fuzz_targets/diff_datagram.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "diff_payload"
+path = "fuzz_targets/diff_payload.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "diff_transport_params"
+path = "fuzz_targets/diff_transport_params.rs"
 test = false
 doc = false
 bench = false

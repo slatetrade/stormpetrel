@@ -1,16 +1,14 @@
 //! Independent `BTreeMap` + `f64` reference model of RFC 9002 Appendices A
 //! and B compared against `Recovery` (NewReno) over 10,000 random histories.
 //!
-//! Five deliberate divergences from verbatim Appendices A and B are documented
+//! Four deliberate divergences from verbatim Appendices A and B are documented
 //! inline where this implementation makes a different choice:
 //! 1. No ACK delay is subtracted in Initial (`Space::Initial`).
-//! 2. ACK-only packets have no record in `sent_packets`; only the most recent
-//!    one is kept in `quiet` for RTT sampling until acknowledged.
-//! 3. Persistent congestion inspects a single space and only behind an ACK
+//! 2. Persistent congestion inspects a single space and only behind an ACK
 //!    (never on a loss-timer expiry).
-//! 4. When a ring is full before a probe, oldest packets are given up as lost
+//! 3. When a ring is full before a probe, oldest packets are given up as lost
 //!    without notifying congestion control.
-//! 5. Before handshake confirmation, the PTO clock accounts for waiting
+//! 4. Before handshake confirmation, the PTO clock accounts for waiting
 //!    Initial/Handshake frames and client anti-deadlock.
 
 use core::time::Duration;
@@ -44,9 +42,44 @@ struct ModelSpace {
   largest_acked: Option<u64>,
   last_eliciting: Option<f64>,
   loss_at: Option<f64>,
-  // Divergence #2: ACK-only packets are not inserted into `sent`; only the last
-  // one is retained in `quiet` for RTT sampling until acknowledged.
   quiet: Option<(u64, f64)>,
+}
+
+struct ModelQuietMarks {
+  marks: std::collections::VecDeque<(u64, f64)>,
+}
+
+impl ModelQuietMarks {
+  fn new() -> Self {
+    Self {
+      marks: std::collections::VecDeque::with_capacity(16),
+    }
+  }
+
+  fn clear(&mut self) {
+    self.marks.clear();
+  }
+
+  fn note(&mut self, number: u64, now_ns: f64, spacing_ns: f64) {
+    if let Some(&(_, at)) = self.marks.back()
+      && now_ns - at < spacing_ns
+    {
+      return;
+    }
+    if self.marks.len() == 16 {
+      self.marks.pop_front();
+    }
+    self.marks.push_back((number, now_ns));
+  }
+
+  fn when(&self, number: u64) -> Option<f64> {
+    for &(num, at) in self.marks.iter().rev() {
+      if num <= number {
+        return Some(at);
+      }
+    }
+    self.marks.front().map(|&(_, at)| at)
+  }
 }
 
 impl ModelSpace {
@@ -69,6 +102,7 @@ impl ModelSpace {
 struct Rfc9002Model {
   client: bool,
   spaces: [ModelSpace; 3],
+  quiet_marks: ModelQuietMarks,
   d: f64,
   max_ack_delay_ns: f64,
   has_rtt: bool,
@@ -98,6 +132,7 @@ impl Rfc9002Model {
     Self {
       client,
       spaces: [ModelSpace::new(), ModelSpace::new(), ModelSpace::new()],
+      quiet_marks: ModelQuietMarks::new(),
       d,
       max_ack_delay_ns: 25.0 * (MS as f64),
       has_rtt: false,
@@ -124,13 +159,16 @@ impl Rfc9002Model {
   }
 
   fn sent(&mut self, now_ns: f64, space: Space, info: Sent, has_item: bool) -> u64 {
+    let spacing = self.latest_rtt.max(self.smoothed_rtt) / 8.0;
     let sp = &mut self.spaces[space.index()];
     let num = sp.next;
     sp.next += 1;
     let in_flight = info.eliciting || info.padded;
     if !in_flight && !has_item {
-      // Divergence #2: ACK-only packet goes into `quiet`, not `sent`.
       sp.quiet = Some((num, now_ns));
+      if space == Space::Data {
+        self.quiet_marks.note(num, now_ns, spacing);
+      }
       return num;
     }
     sp.sent.insert(
@@ -314,7 +352,7 @@ impl Rfc9002Model {
 
     let acked_keys: Vec<u64> = sp.sent.keys().copied().filter(|&n| in_ranges(n)).collect();
     let quiet_hit = sp.quiet.filter(|&(qn, _)| in_ranges(qn));
-    if acked_keys.is_empty() && !raised {
+    if acked_keys.is_empty() && quiet_hit.is_none() && !raised {
       return Vec::new();
     }
     sp.largest_acked = Some(sp.largest_acked.map_or(ack_largest, |p| p.max(ack_largest)));
@@ -329,15 +367,17 @@ impl Rfc9002Model {
       newly_acked.push(p);
     }
 
-    let largest_sent = newly_acked
-      .iter()
-      .find(|p| p.number == ack_largest)
-      .map(|p| p.sent_ns)
-      .or_else(|| {
-        quiet_hit
-          .filter(|&(qn, _)| qn == ack_largest)
-          .map(|(_, t)| t)
-      });
+    let largest_sent = match newly_acked.iter().find(|p| p.number == ack_largest) {
+      Some(p) => (!p.path_probe).then_some(p.sent_ns),
+      None => quiet_hit
+        .filter(|&(qn, _)| qn == ack_largest)
+        .map(|(_, t)| t)
+        .or_else(|| {
+          (raised && space == Space::Data)
+            .then(|| self.quiet_marks.when(ack_largest))
+            .flatten()
+        }),
+    };
     let any_eliciting = newly_acked.iter().any(|p| p.eliciting);
     if let Some(sent_ns) = largest_sent
       && any_eliciting
@@ -483,6 +523,8 @@ impl Rfc9002Model {
     if space != Space::Data {
       sp.largest_acked = None;
       self.pto_count = 0;
+    } else {
+      self.quiet_marks.clear();
     }
   }
 }

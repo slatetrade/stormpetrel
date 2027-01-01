@@ -22,7 +22,7 @@ use crate::{
 };
 
 use super::{
-  super::{Recovery, Sent, View},
+  super::{Recovery, Room, Sent, View},
   MS, decode_ack_buf, encode_ack_buf, ranges_from_numbers,
 };
 
@@ -176,16 +176,31 @@ fn verify_sequence(client: bool, alg: CongestionAlgorithm, reserved: bool, ops: 
         if in_flight {
           if items == 0 {
             // Normal callers check `room()` before sending a 0-item in-flight packet.
-            let _ = rec.room(Time::from_nanos(now_ns), sp, confirmed);
+            if matches!(
+              rec.room(Time::from_nanos(now_ns), sp, confirmed),
+              Room::Full
+            ) {
+              continue;
+            }
           } else {
+            let mut accepted = 0u8;
             for _ in 0..items {
               let id = next_item_id;
               if rec.item(sp, id) {
                 next_item_id += 1;
+                accepted += 1;
                 assert!(live_items.insert(id));
               } else {
                 break;
               }
+            }
+            if accepted == 0
+              && matches!(
+                rec.room(Time::from_nanos(now_ns), sp, confirmed),
+                Room::Full
+              )
+            {
+              continue;
             }
           }
         }

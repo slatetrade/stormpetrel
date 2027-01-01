@@ -257,6 +257,143 @@ fn sec2_new_path_resets_pto_count_and_backoff() {
   assert_eq!(rec.deadline(&view), Some(ms(51_024)));
 }
 
+#[test]
+fn sec2_new_path_expires_running_loss_timer_at_once() {
+  let mut rec = new_rec(true, Limits::new());
+  // Establish a slow 2,000 ms old path (`loss_delay` = 2,250 ms).
+  let p0 = rec.sent(ms(0), Space::Data, pkt(1200, true));
+  let b0 = encode_ack_buf(&[(p0, p0)], None);
+  rec
+    .handle_ack(
+      ms(2_000),
+      Space::Data,
+      &decode_ack_buf(&b0),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+
+  // Send p1 (carrying item 10) at 5,500 ms and p2 at 6,000 ms; ACK p2 at 7,000 ms.
+  // p1 is 1,500 ms old (< old loss_delay ~2,109 ms), so loss_at is in the future.
+  assert!(rec.item(Space::Data, 10));
+  let _p1 = rec.sent(ms(5_500), Space::Data, pkt(1200, true));
+  let p2 = rec.sent(ms(6_000), Space::Data, pkt(1200, true));
+  let b2 = encode_ack_buf(&[(p2, p2)], None);
+  rec
+    .handle_ack(
+      ms(7_000),
+      Space::Data,
+      &decode_ack_buf(&b2),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+
+  let mut view = base_view(true, true);
+  view.keys = [false, false, true];
+  let old_dl = rec.deadline(&view).expect("loss timer armed");
+  assert!(old_dl > ms(7_000));
+
+  // Switching path lets the running loss timer expire immediately at last_now
+  // so old-path packets settle without waiting on the old path's RTT.
+  rec.new_path();
+  assert_eq!(rec.deadline(&view), Some(ms(7_000)));
+  let mut log = Vec::new();
+  let owed = rec.handle_deadline(ms(7_000), &view, collect_fates(&mut log));
+  assert_eq!(owed, Owed::NONE);
+  assert_eq!(log, [(10, Fate::Lost)]);
+}
+
+#[test]
+fn sec2_new_path_ecn_tracks_counted_while_disabled_and_ect1_delta() {
+  let mut ecn_pkt = pkt(1200, true);
+  ecn_pkt.ecn = true;
+
+  // 1. ECT(1) on the old path fails ECN there, but a constant cumulative ECT(1)
+  //    count on the new path does not disable ECN on the new path.
+  let mut r1 = new_rec(true, Limits::new());
+  let p0 = r1.sent(ms(0), Space::Data, ecn_pkt);
+  let b0 = encode_ack_buf(&[(p0, p0)], Some(EcnCounts::new(0, 1, 0).unwrap()));
+  r1.handle_ack(
+    ms(20),
+    Space::Data,
+    &decode_ack_buf(&b0),
+    Duration::ZERO,
+    true,
+    |_, _| {},
+  )
+  .unwrap();
+  assert!(!r1.ecn_capable());
+
+  r1.new_path();
+  assert!(r1.ecn_capable());
+  let p1 = r1.sent(ms(50), Space::Data, ecn_pkt);
+  let b1 = encode_ack_buf(&[(p1, p1)], Some(EcnCounts::new(1, 1, 0).unwrap()));
+  r1.handle_ack(
+    ms(70),
+    Space::Data,
+    &decode_ack_buf(&b1),
+    Duration::ZERO,
+    true,
+    |_, _| {},
+  )
+  .unwrap();
+  assert!(r1.ecn_capable());
+
+  // 2. CE counts received while ECN was disabled on the old path are still
+  //    tracked in `counted`, so migrating to a clean new path does not fire a
+  //    spurious congestion event on the first new-path ACK.
+  let mut r2 = new_rec(
+    true,
+    Limits::new().with_congestion(CongestionAlgorithm::NewReno),
+  );
+  let q0 = r2.sent(ms(0), Space::Data, ecn_pkt);
+  let a0 = encode_ack_buf(&[(q0, q0)], None);
+  r2.handle_ack(
+    ms(20),
+    Space::Data,
+    &decode_ack_buf(&a0),
+    Duration::ZERO,
+    true,
+    |_, _| {},
+  )
+  .unwrap();
+  assert!(!r2.ecn_capable());
+
+  // While disabled on path 1, peer reports cumulative ect0=1, ce=2.
+  let q1 = r2.sent(ms(30), Space::Data, pkt(1200, true));
+  let a1 = encode_ack_buf(&[(q1, q1)], Some(EcnCounts::new(1, 0, 2).unwrap()));
+  r2.handle_ack(
+    ms(50),
+    Space::Data,
+    &decode_ack_buf(&a1),
+    Duration::ZERO,
+    true,
+    |_, _| {},
+  )
+  .unwrap();
+  assert!(!r2.ecn_capable());
+
+  // Switch to path 2: first ECN-marked packet gets ect0=2, ce=2 (delta +1 ect0, +0 ce).
+  r2.new_path();
+  let w_new = r2.window();
+  let q2 = r2.sent(ms(100), Space::Data, ecn_pkt);
+  let a2 = encode_ack_buf(&[(q2, q2)], Some(EcnCounts::new(2, 0, 2).unwrap()));
+  r2.handle_ack(
+    ms(120),
+    Space::Data,
+    &decode_ack_buf(&a2),
+    Duration::ZERO,
+    true,
+    |_, _| {},
+  )
+  .unwrap();
+  assert!(r2.ecn_capable());
+  assert_eq!(r2.window(), w_new + 1200);
+}
+
 // ---- Section 3: ACK handling (points 1–7) ----
 
 #[test]
@@ -367,6 +504,69 @@ fn sec3_point2_duplicate_ack_acknowledging_nothing_changes_nothing() {
 }
 
 #[test]
+fn sec3_point2_ack_of_quiet_packet_alone_resets_pto_and_clears_quiet() {
+  let mut rec = new_rec(false, Limits::new());
+  let _ = rec.sent(ms(0), Space::Data, pkt(1200, true)); // pn 0
+  let _ = rec.sent(ms(10), Space::Data, pkt(40, false)); // pn 1 (quiet)
+  let _ = rec.sent(ms(20), Space::Data, pkt(1200, true)); // pn 2
+
+  // First ACK covers pn 2 only: largest_acked rises to 2 while quiet (pn 1) stays open.
+  let b2 = encode_ack_buf(&[(2, 2)], None);
+  rec
+    .handle_ack(
+      ms(40),
+      Space::Data,
+      &decode_ack_buf(&b2),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  // Fire loss timer for pn 0 and then send pn 3 so PTO fires once (pto_count == 1).
+  let mut view = base_view(false, true);
+  view.keys = [false, false, true];
+  let _ = rec.sent(ms(50), Space::Data, pkt(1200, true)); // pn 3
+  let loss_due = rec.deadline(&view).unwrap();
+  let _ = rec.handle_deadline(loss_due, &view, |_, _| {});
+  let pto_due = rec.deadline(&view).unwrap();
+  let _ = rec.handle_deadline(pto_due, &view, |_, _| {});
+  assert_eq!(rec.pto_count(), 1);
+
+  // ACK covering 1..=2 newly acknowledges quiet (pn 1) without raising largest_acked
+  // and without acknowledging any tracked record: must not return early, so
+  // pto_count resets to 0 and quiet is cleared.
+  let b12 = encode_ack_buf(&[(1, 2)], None);
+  rec
+    .handle_ack(
+      pto_due.saturating_add(Duration::from_millis(5)),
+      Space::Data,
+      &decode_ack_buf(&b12),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  assert_eq!(rec.pto_count(), 0);
+
+  // Fire PTO again; repeating the exact same ACK 1..=2 now acknowledges nothing
+  // (quiet was already cleared), so pto_count stays at 1.
+  let pto_due2 = rec.deadline(&view).unwrap();
+  let _ = rec.handle_deadline(pto_due2, &view, |_, _| {});
+  assert_eq!(rec.pto_count(), 1);
+  rec
+    .handle_ack(
+      pto_due2.saturating_add(Duration::from_millis(5)),
+      Space::Data,
+      &decode_ack_buf(&b12),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  assert_eq!(rec.pto_count(), 1);
+}
+
+#[test]
 fn sec3_point3_rtt_ignored_when_largest_not_newly_acked() {
   let mut rec = new_rec(true, Limits::new());
   let _ = rec.sent(ms(10), Space::Data, pkt(1200, true)); // pn 0
@@ -401,6 +601,55 @@ fn sec3_point3_rtt_ignored_when_largest_not_newly_acked() {
     .unwrap();
   assert_eq!(rec.rtt(), Duration::from_millis(50));
   assert_eq!(rec.latest_rtt(), Duration::from_millis(50));
+}
+
+#[test]
+fn sec3_point3_path_probe_ack_does_not_move_rtt_estimate() {
+  let mut rec = new_rec(true, Limits::new());
+  for i in 0..4u64 {
+    let sent_at = ms(i * 20);
+    let pn = rec.sent(sent_at, Space::Data, pkt(1200, true));
+    let b = encode_ack_buf(&[(pn, pn)], None);
+    rec
+      .handle_ack(
+        ms(i * 20 + 10),
+        Space::Data,
+        &decode_ack_buf(&b),
+        Duration::ZERO,
+        true,
+        |_, _| {},
+      )
+      .unwrap();
+  }
+  let srtt_before = rec.rtt();
+  let var_before = rec.rtt_var();
+  let latest_before = rec.latest_rtt();
+  let min_before = rec.min_rtt();
+  assert_eq!(srtt_before, Duration::from_millis(10));
+
+  let mut probe = pkt(1200, true);
+  probe.path_probe = true;
+  let probe_pn = rec.sent(ms(100), Space::Data, probe);
+  assert_eq!(rec.in_flight(), 1200);
+
+  // ACK arrives 200 ms later naming the path probe as largest_acked:
+  // in-flight octets drop to 0, while the current path's RTT estimate does not move.
+  let b_probe = encode_ack_buf(&[(probe_pn, probe_pn)], None);
+  rec
+    .handle_ack(
+      ms(300),
+      Space::Data,
+      &decode_ack_buf(&b_probe),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  assert_eq!(rec.in_flight(), 0);
+  assert_eq!(rec.rtt(), srtt_before);
+  assert_eq!(rec.rtt_var(), var_before);
+  assert_eq!(rec.latest_rtt(), latest_before);
+  assert_eq!(rec.min_rtt(), min_before);
 }
 
 #[test]
@@ -1354,6 +1603,20 @@ fn sec5_room_reserves_two_datagrams_for_handshake_and_ack_only_never_blocked() {
   let ack_pn = rec.sent(ms(1), Space::Data, pkt(40, false));
   assert_eq!(ack_pn, 8);
   assert_eq!(rec.in_flight(), w);
+}
+
+#[test]
+fn sec5_room_unconfirmed_handshake_reserve_capped_at_2400_for_large_datagram() {
+  let mut rec = new_rec(true, Limits::new());
+  rec.set_datagram(8_000);
+  // Before traffic, initial window is min(10 * 8000, max(2 * 8000, 14720)) = 16_000.
+  // Keeping back 2 * min(8000, 1200) = 2400 leaves 13_600 octets (more than one
+  // datagram), whereas 2 * 8000 would have blocked unconfirmed Data completely.
+  assert_eq!(rec.window(), 16_000);
+  assert_eq!(
+    rec.room(ms(0), Space::Data, false),
+    Room::Octets(16_000 - 2_400)
+  );
 }
 
 #[test]

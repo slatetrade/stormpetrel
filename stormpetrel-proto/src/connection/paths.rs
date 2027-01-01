@@ -904,9 +904,22 @@ impl Paths {
     earliest
   }
 
-  /// Advances expired validation rounds at `now`, checking `InUse` before `Last`.
+  /// Advances expired validation rounds at `now`, reporting whichever round
+  /// ended first (with `InUse` breaking ties).
   pub(crate) fn handle_deadline(&mut self, now: Time) -> Outcome {
-    if self.in_use.round_active() && now >= self.in_use.end_at() {
+    let in_use_over = self.in_use.round_active() && now >= self.in_use.end_at();
+    let last_over =
+      self.last.is_occupied() && self.last.round_active() && now >= self.last.end_at();
+
+    if last_over && !(in_use_over && self.in_use.end_at() <= self.last.end_at()) {
+      let old_last_theirs = self.last.theirs();
+      self.remap_all_answers([Some(Spot::InUse), None, Some(Spot::Probed)]);
+      self.last = Place::empty();
+      let gone = self.gone_if_unused(old_last_theirs);
+      return Outcome::LastGone { gone };
+    }
+
+    if in_use_over {
       if self.last.is_occupied() {
         let old_in_use_theirs = self.in_use.theirs();
         let mut restored = self.last;
@@ -921,14 +934,6 @@ impl Paths {
       self.in_use.clear_round();
       self.mark(MARK_PATHS_VALIDATION_LOST_BIT);
       return Outcome::Lost;
-    }
-
-    if self.last.is_occupied() && self.last.round_active() && now >= self.last.end_at() {
-      let old_last_theirs = self.last.theirs();
-      self.remap_all_answers([Some(Spot::InUse), None, Some(Spot::Probed)]);
-      self.last = Place::empty();
-      let gone = self.gone_if_unused(old_last_theirs);
-      return Outcome::LastGone { gone };
     }
 
     Outcome::Nothing

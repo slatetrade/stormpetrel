@@ -1377,6 +1377,114 @@ fn digest_is_canonical_across_ipv4_and_ipv4_mapped_ipv6() {
   assert_eq!(a.digest(), b.digest());
 }
 
+#[test]
+fn a_late_clock_says_what_a_punctual_one_says() {
+  fn drain(paths: &mut Paths, now: Time) -> Vec<Outcome> {
+    let mut out = Vec::new();
+    loop {
+      let o = paths.handle_deadline(now);
+      check_ok(paths);
+      if o == Outcome::Nothing {
+        return out;
+      }
+      out.push(o);
+    }
+  }
+
+  let p_a = p(1, 443, 2, 5000);
+  let p_b = p(1, 443, 3, 5001);
+  let p_c = p(1, 443, 4, 5002);
+  let span = ms(1_000);
+
+  let setup = || {
+    let mut s = Paths::new(false, true, p_a, true);
+    s.confirmed();
+    let _ = s.moved(t_ms(0), &p_b, 1_200, 1, span);
+    let _ = s.moved(t_ms(1_000), &p_c, 1_200, 2, span);
+    s
+  };
+
+  let mut punctual = setup();
+  let mut p_out = drain(&mut punctual, t_ms(3_000));
+  p_out.extend(drain(&mut punctual, t_ms(4_000)));
+  assert_eq!(p_out, [Outcome::LastGone { gone: Some(0) }, Outcome::Lost]);
+  assert_eq!(punctual.path(Spot::InUse), Some(&p_c));
+  assert_eq!(punctual.path(Spot::Last), None);
+
+  let mut late = setup();
+  let l_out = drain(&mut late, t_ms(4_000));
+  assert_eq!(l_out, p_out);
+  assert_eq!(late.path(Spot::InUse), Some(&p_c));
+  assert_eq!(late.path(Spot::Last), None);
+  #[cfg(feature = "simulation")]
+  assert_eq!(punctual.digest(), late.digest());
+
+  // Tie case: both rounds end at the same instant -> InUse is told first (Back).
+  let setup_tie = || {
+    let mut s = Paths::new(false, true, p_a, true);
+    s.confirmed();
+    let _ = s.moved(t_ms(0), &p_b, 1_200, 1, span);
+    s
+  };
+  let mut p_tie = setup_tie();
+  let mut l_tie = setup_tie();
+  assert_eq!(
+    drain(&mut p_tie, t_ms(3_000)),
+    [Outcome::Back { gone: Some(1) }]
+  );
+  assert_eq!(
+    drain(&mut l_tie, t_ms(4_000)),
+    [Outcome::Back { gone: Some(1) }]
+  );
+  #[cfg(feature = "simulation")]
+  assert_eq!(p_tie.digest(), l_tie.digest());
+
+  // Seed loop: punctual 1s ticks vs random late jumps produce the same outcomes and digest.
+  let seeds: u64 = if cfg!(miri) { 32 } else { 2_000 };
+  for seed in 0..seeds {
+    let mut rng = Rng((seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x517c_c1b7_2722_0a95);
+    let span1_s = 1 + rng.range(4);
+    let has_move2 = rng.range(4) != 0;
+    let move2_at_s = rng.range(3 * span1_s);
+    let span2_s = 1 + rng.range(4);
+    let max_t = (3 * span1_s).max(move2_at_s + 3 * span2_s) + 2;
+
+    let build = || {
+      let mut s = Paths::new(false, true, p_a, true);
+      s.confirmed();
+      let _ = s.moved(t_ms(0), &p_b, 1_200, 1, ms(span1_s * 1_000));
+      if has_move2 {
+        let _ = s.moved(
+          t_ms(move2_at_s * 1_000),
+          &p_c,
+          1_200,
+          2,
+          ms(span2_s * 1_000),
+        );
+      }
+      s
+    };
+
+    let mut a = build();
+    let mut oa = Vec::new();
+    for tick in move2_at_s..=max_t {
+      oa.extend(drain(&mut a, t_ms(tick * 1_000)));
+    }
+
+    let mut b = build();
+    let mut ob = Vec::new();
+    let mut cur = move2_at_s;
+    while cur < max_t {
+      cur = (cur + 1 + rng.range(6)).min(max_t);
+      ob.extend(drain(&mut b, t_ms(cur * 1_000)));
+    }
+
+    assert_eq!(oa, ob, "seed={seed}: late clock diverged from punctual");
+    #[cfg(feature = "simulation")]
+    assert_eq!(a.digest(), b.digest(), "seed={seed}: digest diverged");
+  }
+}
+
 // ── Independent second model (10,000 seeds × 200 steps) ──────────────────────
 
 struct Rng(u64);
@@ -1925,7 +2033,23 @@ impl ReferencePaths {
   }
 
   fn handle_deadline(&mut self, now: Time) -> Outcome {
-    if self.in_use.round.as_ref().is_some_and(|r| now >= r.end()) {
+    let in_use_end = self.in_use.round.as_ref().map(|r| r.end());
+    let last_end = self
+      .last
+      .as_ref()
+      .and_then(|l| l.round.as_ref())
+      .map(|r| r.end());
+    let in_use_over = in_use_end.is_some_and(|e| now >= e);
+    let last_over = last_end.is_some_and(|e| now >= e);
+
+    if last_over && !(in_use_over && in_use_end <= last_end) {
+      let old = self.last.take().and_then(|l| l.theirs);
+      self.answers.retain(|(s, _)| *s != Spot::Last);
+      return Outcome::LastGone {
+        gone: self.gone_if_unused(old),
+      };
+    }
+    if in_use_over {
       if let Some(mut restored) = self.last.take() {
         let old = self.in_use.theirs;
         restored.round = None;
@@ -1942,18 +2066,6 @@ impl ReferencePaths {
       }
       self.in_use.round = None;
       return Outcome::Lost;
-    }
-    if self
-      .last
-      .as_ref()
-      .and_then(|l| l.round.as_ref())
-      .is_some_and(|r| now >= r.end())
-    {
-      let old = self.last.take().and_then(|l| l.theirs);
-      self.answers.retain(|(s, _)| *s != Spot::Last);
-      return Outcome::LastGone {
-        gone: self.gone_if_unused(old),
-      };
     }
     Outcome::Nothing
   }

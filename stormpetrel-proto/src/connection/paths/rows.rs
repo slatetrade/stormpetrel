@@ -3,11 +3,13 @@ use core::{
   time::Duration,
 };
 
-use super::{
-  Path,
-  paths::{ANSWERS_MOST, Answered, Origin, Outcome, Paths, Spot, Validation},
+use crate::{
+  connection::{
+    Path,
+    paths::{ANSWERS_MOST, Answered, Origin, Outcome, Paths, Spot, Validation},
+  },
+  time::Time,
 };
-use crate::time::Time;
 
 fn v4(last: u8, port: u16) -> SocketAddr {
   SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, last)), port)

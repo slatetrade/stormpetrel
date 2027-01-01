@@ -110,6 +110,9 @@ mod gate {
     allocs: &'a Cell<usize>,
     attempts: &'a Cell<usize>,
     fail_on: Option<usize>,
+    refuse_all: Option<&'a Cell<bool>>,
+    max_bytes: Option<&'a Cell<usize>>,
+    fail_mod: Option<(usize, usize)>,
   }
 
   // SAFETY: `StaticArena` returns disjoint, properly aligned slices inside the
@@ -123,7 +126,11 @@ mod gate {
       }
       let attempt = self.attempts.get();
       self.attempts.set(attempt + 1);
-      if self.fail_on == Some(attempt) {
+      if self.refuse_all.is_some_and(Cell::get)
+        || self.max_bytes.is_some_and(|m| layout.size() > m.get())
+        || self.fail_on == Some(attempt)
+        || self.fail_mod.is_some_and(|(m, r)| attempt % m == r)
+      {
         return Err(AllocError);
       }
       let align = layout.align();
@@ -181,6 +188,9 @@ mod gate {
       allocs: &allocs,
       attempts: &attempts,
       fail_on: None,
+      refuse_all: None,
+      max_bytes: None,
+      fail_mod: None,
     };
 
     GLOBAL_ALLOC_CALLS.store(0, Ordering::SeqCst);
@@ -243,6 +253,9 @@ mod gate {
       allocs: &allocs,
       attempts: &attempts,
       fail_on: None,
+      refuse_all: None,
+      max_bytes: None,
+      fail_mod: None,
     };
     assert!(stormpetrel_proto::__alloc_gate::probe_refuses_when_empty_ring_oom(empty_arena));
     assert_eq!(allocs.get(), 0);
@@ -261,6 +274,9 @@ mod gate {
       allocs: &allocs,
       attempts: &attempts,
       fail_on: None,
+      refuse_all: None,
+      max_bytes: None,
+      fail_mod: None,
     };
     stormpetrel_proto::__alloc_gate::exercise_recv_refusal_in(base_arena)
       .expect("baseline run without refusals must pass");
@@ -328,5 +344,129 @@ mod gate {
       "rest() must keep pre-reserved memory intact"
     );
     assert_eq!(samples[7], 0, "dropping reserved Streams frees all octets");
+  }
+
+  #[test]
+  fn a_limit_is_told_without_any_memory() {
+    let _guard = STORAGE_LOCK.lock().unwrap();
+    let cursor = Cell::new(0usize);
+    let allocs = Cell::new(0usize);
+    let attempts = Cell::new(0usize);
+    let refuse_all = Cell::new(false);
+    let arena = StaticArena {
+      base: STORAGE.0.get().cast::<u8>(),
+      cap: ARENA_BYTES,
+      cursor: &cursor,
+      allocs: &allocs,
+      attempts: &attempts,
+      fail_on: None,
+      refuse_all: Some(&refuse_all),
+      max_bytes: None,
+      fail_mod: None,
+    };
+    stormpetrel_proto::__alloc_gate::exercise_limit_told_without_memory(arena, || {
+      refuse_all.set(true);
+    })
+    .expect("MAX_STREAMS(2) must be told without any memory after rest()");
+  }
+
+  #[test]
+  fn a_lost_limit_comes_again_beside_a_blocked_open() {
+    let _guard = STORAGE_LOCK.lock().unwrap();
+    let cursor = Cell::new(0usize);
+    let allocs = Cell::new(0usize);
+    let attempts = Cell::new(0usize);
+    let refuse_all = Cell::new(false);
+    let max_bytes = Cell::new(usize::MAX);
+    let arena = StaticArena {
+      base: STORAGE.0.get().cast::<u8>(),
+      cap: ARENA_BYTES,
+      cursor: &cursor,
+      allocs: &allocs,
+      attempts: &attempts,
+      fail_on: None,
+      refuse_all: Some(&refuse_all),
+      max_bytes: Some(&max_bytes),
+      fail_mod: None,
+    };
+    stormpetrel_proto::__alloc_gate::exercise_lost_limit_beside_blocked_open(
+      arena,
+      |v| refuse_all.set(v),
+      |m| max_bytes.set(m),
+    )
+    .expect("lost MAX_STREAMS(2) and STREAMS_BLOCKED(0) must both be written");
+    assert!(stormpetrel_proto::__alloc_gate::stream_item_size() <= 12);
+  }
+
+  #[test]
+  fn rest_gives_the_ring_back_while_a_limit_is_in_flight() {
+    let _guard = STORAGE_LOCK.lock().unwrap();
+    let mut samples = [usize::MAX; 4];
+    GLOBAL_ALLOC_CALLS.store(0, Ordering::SeqCst);
+    GLOBAL_LIVE_BYTES.store(0, Ordering::SeqCst);
+    COUNTING_THIS_THREAD.with(|flag| flag.set(true));
+    COUNTING_ENABLED.store(true, Ordering::SeqCst);
+
+    let res = stormpetrel_proto::__alloc_gate::exercise_rest_while_limit_in_flight(|slot| {
+      if let Some(dst) = samples.get_mut(slot) {
+        *dst = GLOBAL_LIVE_BYTES.load(Ordering::SeqCst);
+      }
+    });
+
+    COUNTING_ENABLED.store(false, Ordering::SeqCst);
+    COUNTING_THIS_THREAD.with(|flag| flag.set(false));
+
+    res.expect("rest() while MAX_STREAMS is in flight failed");
+    assert!(samples[0] > 0, "expected allocated memory before rest()");
+    assert_eq!(
+      samples[1], 0,
+      "rest() must return all octets while MAX_STREAMS is in flight (left {} octets)",
+      samples[1]
+    );
+    assert_eq!(
+      samples[2], 0,
+      "re-queuing lost MAX_STREAMS must allocate 0 octets (used {} octets)",
+      samples[2]
+    );
+    assert_eq!(
+      samples[3], 0,
+      "second rest() with queued MAX_STREAMS must hold 0 octets (left {} octets)",
+      samples[3]
+    );
+  }
+
+  #[test]
+  fn every_limit_arrives_in_the_end() {
+    let _guard = STORAGE_LOCK.lock().unwrap();
+    let seeds: u64 = if cfg!(miri) { 16 } else { 128 };
+    let cursor = Cell::new(0usize);
+    let allocs = Cell::new(0usize);
+    let attempts = Cell::new(0usize);
+    for seed in 0..seeds {
+      cursor.set(0);
+      allocs.set(0);
+      attempts.set(0);
+      let arena = StaticArena {
+        base: STORAGE.0.get().cast::<u8>(),
+        cap: ARENA_BYTES,
+        cursor: &cursor,
+        allocs: &allocs,
+        attempts: &attempts,
+        fail_on: None,
+        refuse_all: None,
+        max_bytes: None,
+        fail_mod: Some((8, (seed as usize) % 8)),
+      };
+      if let Err(err) =
+        stormpetrel_proto::__alloc_gate::exercise_every_limit_arrives_seed(seed, arena)
+      {
+        panic!("seed {seed} failed: {err}");
+      }
+      assert!(
+        cursor.get() < ARENA_BYTES,
+        "seed {seed} exhausted static arena ({} bytes)",
+        cursor.get()
+      );
+    }
   }
 }

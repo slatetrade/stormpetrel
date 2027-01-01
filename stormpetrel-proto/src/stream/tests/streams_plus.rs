@@ -11,7 +11,7 @@ use crate::{
   recovery::Fate,
   stream::{
     Needed, Streams,
-    control::control_ring_cap,
+    control::{CTRL_RESET, ControlRing, control_ring_cap},
     send::stream_frame_len,
     types::{DatagramError, Item, Level, OpenError, SendError, StreamEvent, StreamId},
   },
@@ -1269,9 +1269,9 @@ fn units_streams_plus_rows_coverage() {
   assert_eq!(clamped.stream_window(), MAX_STREAM_WINDOW);
   assert_eq!(clamped.connection_window(), varint::MAX);
 
-  // Control ring capacity holds 5 per stream + 6 more.
-  assert_eq!(control_ring_cap(0), 6);
-  assert_eq!(control_ring_cap(12), 66);
+  // Control ring capacity holds 4 per stream (connection frames live in bits).
+  assert_eq!(control_ring_cap(0), 0);
+  assert_eq!(control_ring_cap(12), 48);
 
   // S-041: invalid direction ops rejected without disrupting valid half.
   let limits = Limits::new()
@@ -1602,4 +1602,142 @@ fn all_five_streams_plus_marks_are_reachable_and_named() {
   ] {
     assert_ne!(seen & bit, 0, "mark {name} was never triggered");
   }
+}
+
+#[test]
+fn control_ring_conn_bits_survive_rest_order_first_and_requeue_on_loss() {
+  // 1. Direct ControlRing check: connection bits precede stream ring items in
+  //    bit order, len/is_empty/clear cover both, and rest() leaves bits alone.
+  let mut ctrl: ControlRing<Global> = ControlRing::new_in(2, Global);
+  ctrl.ensure_for_streams(1).unwrap();
+  let mut stream_bits = 0u8;
+  assert!(ctrl.push_stream(&mut stream_bits, CTRL_RESET, Item::Reset(7)));
+  // Queue all 6 connection bits in reverse bit order after the stream item.
+  assert!(ctrl.push_streams_blocked(StreamDir::Uni));
+  assert!(!ctrl.push_streams_blocked(StreamDir::Uni));
+  assert!(ctrl.push_streams_blocked(StreamDir::Bidi));
+  assert!(ctrl.push_data_blocked());
+  assert!(ctrl.push_streams(StreamDir::Uni));
+  assert!(ctrl.push_streams(StreamDir::Bidi));
+  assert!(ctrl.push_window());
+  assert_eq!(ctrl.len(), 7);
+  assert!(!ctrl.is_empty());
+
+  let expected = [
+    Item::Window,
+    Item::Streams(StreamDir::Bidi),
+    Item::Streams(StreamDir::Uni),
+    Item::DataBlocked,
+    Item::StreamsBlocked(StreamDir::Bidi),
+    Item::StreamsBlocked(StreamDir::Uni),
+    Item::Reset(7),
+  ];
+  for want in expected {
+    assert_eq!(ctrl.front(), Some(want));
+    assert_eq!(ctrl.pop(), Some(want));
+  }
+  assert!(ctrl.is_empty());
+  assert_eq!(ctrl.len(), 0);
+  assert_eq!(ctrl.front(), None);
+  assert_eq!(ctrl.pop(), None);
+
+  // rest() releases the empty stream ring and keeps connection bits intact.
+  assert!(ctrl.capacity() >= 4);
+  assert!(ctrl.push_streams(StreamDir::Bidi));
+  assert!(ctrl.rest());
+  assert_eq!(ctrl.capacity(), 0);
+  assert!(!ctrl.is_empty());
+  assert_eq!(ctrl.len(), 1);
+  assert_eq!(ctrl.front(), Some(Item::Streams(StreamDir::Bidi)));
+  assert_eq!(ctrl.pop(), Some(Item::Streams(StreamDir::Bidi)));
+  assert!(ctrl.is_empty());
+
+  // clear() zeroes connection bits as well as ring items.
+  assert!(ctrl.push_window());
+  assert!(ctrl.push_data_blocked());
+  ctrl.clear();
+  assert!(ctrl.is_empty());
+  assert_eq!(ctrl.len(), 0);
+
+  // 2. End-to-end Streams check: rest() keeps queued MAX_STREAMS, lost
+  //    MAX_STREAMS (both directions) re-queues cleanly, and connection frames
+  //    write ahead of stream control frames.
+  let limits = Limits::new()
+    .with_max_local_bidi_streams(1)
+    .with_max_peer_bidi_streams(1)
+    .with_max_peer_uni_streams(1)
+    .with_connection_window(4_096)
+    .with_stream_window(2_048);
+  let mut s: Streams<Vec<u8>, Global> = Streams::new_in(false, limits, Global);
+  s.set_peer_streams(StreamDir::Bidi, 0);
+  s.set_peer_streams(StreamDir::Uni, 0);
+
+  let pb = StreamId::from_parts(0, true, StreamDir::Bidi).unwrap();
+  let pu = StreamId::from_parts(0, true, StreamDir::Uni).unwrap();
+  let mut needed = Needed::default();
+  s.make_room(&mut needed, pb, 0, 2).unwrap();
+  s.receive(&StreamFrame::new(pb.get(), 0, b"ok", true).unwrap(), |p| {
+    p.octets.len()
+  })
+  .unwrap();
+  s.finish(pb).unwrap();
+  let mut wire = [0u8; 128];
+  let mut fin_items = Vec::new();
+  assert!(
+    s.write_new(Level::Data, &mut wire, |it| {
+      fin_items.push(it);
+      true
+    }) > 0
+  );
+  for it in fin_items {
+    s.settle(it, Fate::Acked);
+  }
+  assert!(s.release(pb));
+
+  s.make_room(&mut needed, pu, 0, 2).unwrap();
+  s.receive(&StreamFrame::new(pu.get(), 0, b"ok", true).unwrap(), |p| {
+    p.octets.len()
+  })
+  .unwrap();
+  assert!(s.release(pu));
+  let _ = drain_events(&mut s);
+  assert_eq!(s.live_streams(), 0);
+
+  // Queue MAX_STREAMS(Bidi, 2) and MAX_STREAMS(Uni, 2), call rest(), verify
+  // ring freed while both frames survive.
+  s.set_peer_streams(StreamDir::Bidi, 1);
+  s.set_peer_streams(StreamDir::Uni, 1);
+  assert!(s.control_ring_capacity() > 0);
+  s.rest();
+  assert_eq!(s.control_ring_capacity(), 0);
+  assert!(s.has_control());
+
+  let (frames, items) = take_control_frames(&mut s);
+  assert_eq!(
+    frames,
+    vec![
+      Frame::MaxStreams(MaxStreamsFrame::new(StreamDir::Bidi, 2).unwrap()),
+      Frame::MaxStreams(MaxStreamsFrame::new(StreamDir::Uni, 2).unwrap()),
+    ]
+  );
+  assert_eq!(items.len(), 2);
+
+  // Lose both MAX_STREAMS -> both must come again.
+  for it in items {
+    s.settle(it, Fate::Lost);
+  }
+  assert!(s.has_control());
+  let (frames2, items2) = take_control_frames(&mut s);
+  assert_eq!(
+    frames2,
+    vec![
+      Frame::MaxStreams(MaxStreamsFrame::new(StreamDir::Bidi, 2).unwrap()),
+      Frame::MaxStreams(MaxStreamsFrame::new(StreamDir::Uni, 2).unwrap()),
+    ]
+  );
+  for it in items2 {
+    s.settle(it, Fate::Acked);
+  }
+  assert!(!s.has_control());
+  check_ok(&s);
 }

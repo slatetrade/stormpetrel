@@ -1,0 +1,13 @@
+diff --git a/stormpetrel-proto/src/connection/paths.rs b/stormpetrel-proto/src/connection/paths.rs
+index 3bdc728..7d1ff3c 100644
+--- a/stormpetrel-proto/src/connection/paths.rs
++++ b/stormpetrel-proto/src/connection/paths.rs
+@@ -605,7 +605,7 @@ impl Paths {
+       self.drop_answers(Spot::Last);
+       self.remap_answers(Spot::InUse, Spot::Last);
+       self.last = old_in_use;
+-      self.last.start_round(now, span);
++      self.last.clear_round();
+       old_last_theirs
+     } else {
+       self.drop_answers(Spot::InUse);

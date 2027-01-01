@@ -381,7 +381,7 @@ impl<A: Allocator> Attempts<A> {
       return Err(NoMemory);
     }
     let cap = usize::try_from(limits.attempts).map_err(|_| NoMemory)?;
-    let mut entries = Block::new_in(cap, alloc);
+    let mut entries: Block<Entry, A> = Block::new_in(cap, alloc);
     entries.take_all()?;
 
     let slice = entries.as_mut();

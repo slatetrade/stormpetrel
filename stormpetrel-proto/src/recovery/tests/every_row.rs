@@ -2236,6 +2236,69 @@ fn sec5_room_unconfirmed_handshake_reserve_capped_at_2400_for_large_datagram() {
 }
 
 #[test]
+fn sec5_room_octets_bounded_by_pacer_bucket() {
+  let limits = Limits::new()
+    .with_max_packets_in_flight(256)
+    .with_max_items(512);
+  let mut rec = new_rec(true, limits);
+
+  // Establish 100 ms RTT and grow window to exactly 100 datagrams (120,000 B):
+  // 10 -> 20 -> 40 -> 80 -> 100 (capped at 2 * 50 datagrams in flight).
+  let mut t = 0u64;
+  for flight in [10u64, 20, 40, 50] {
+    let mut lo = 0u64;
+    let mut hi = 0u64;
+    for k in 0..flight {
+      let pn = rec.sent(ms(t), Space::Data, pkt(1200, true));
+      if k == 0 {
+        lo = pn;
+      }
+      hi = pn;
+    }
+    let b = encode_ack_buf(&[(lo, hi)], None);
+    rec
+      .handle_ack(
+        ms(t + 100),
+        Space::Data,
+        &decode_ack_buf(&b),
+        Duration::ZERO,
+        true,
+        |_, _| {},
+      )
+      .unwrap();
+    t += 200;
+  }
+  assert_eq!(rec.rtt(), Duration::from_millis(100));
+  assert_eq!(rec.window(), 100 * INITIAL_DATAGRAM);
+
+  // At 100 ms RTT and 100-datagram window, bucket cap is window * 10ms / 100ms
+  // = 10 datagrams (12,000 B), never the full 120,000 B congestion window.
+  let now = ms(t + 200);
+  let cap = 10 * INITIAL_DATAGRAM;
+  assert_eq!(rec.room(now, Space::Data, true), Room::Octets(cap));
+
+  // Debiting 3 datagrams shrinks the reported batch size to the remaining bucket.
+  for _ in 0..3 {
+    let _ = rec.sent(now, Space::Data, pkt(1200, true));
+  }
+  assert_eq!(
+    rec.room(now, Space::Data, true),
+    Room::Octets(cap - 3 * INITIAL_DATAGRAM)
+  );
+
+  // Debiting 6 more leaves exactly 1 datagram in the bucket; 1 more hits Pace.
+  for _ in 0..6 {
+    let _ = rec.sent(now, Space::Data, pkt(1200, true));
+  }
+  assert_eq!(
+    rec.room(now, Space::Data, true),
+    Room::Octets(INITIAL_DATAGRAM)
+  );
+  let _ = rec.sent(now, Space::Data, pkt(1200, true));
+  assert!(matches!(rec.room(now, Space::Data, true), Room::Pace(_)));
+}
+
+#[test]
 fn sec7_pace_below_2ms_rtt_bounds_burst_with_1ms_wake() {
   let limits = Limits::new()
     .with_max_packets_in_flight(512)

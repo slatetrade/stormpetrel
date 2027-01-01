@@ -717,18 +717,22 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       self.congestion.clear_idle(now);
       return Room::Window;
     }
-    if let Some(until) = self
+    let bucket = match self
       .pace
       .check(now, base_window, self.smoothed_rtt, self.datagram)
     {
-      #[cfg(feature = "simulation")]
-      {
-        self.marks |= MARK_RECOVERY_PACER_THROTTLED;
+      Ok(tokens) => tokens,
+      Err(until) => {
+        #[cfg(feature = "simulation")]
+        {
+          self.marks |= MARK_RECOVERY_PACER_THROTTLED;
+        }
+        self.congestion.clear_idle(now);
+        return Room::Pace(until);
       }
-      self.congestion.clear_idle(now);
-      return Room::Pace(until);
-    }
-    Room::Octets(eff_window.saturating_sub(self.in_flight))
+    };
+    let win_room = eff_window.saturating_sub(self.in_flight);
+    Room::Octets(win_room.min(bucket).max(self.datagram))
   }
 
   /// Marks the sender as idle (had room to send, but no data available).

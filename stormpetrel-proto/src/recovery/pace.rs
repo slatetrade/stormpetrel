@@ -113,7 +113,8 @@ impl Pacer {
 
   /// Checks whether at least one datagram can be sent at `now`.
   ///
-  /// Returns `None` when tokens suffice, or `Some(until)` giving the next send
+  /// Returns `Ok(tokens)` giving the current bucket balance (at least
+  /// `datagram`) when sending is allowed, or `Err(until)` giving the next send
   /// time when the bucket is below one datagram.
   pub(crate) fn check(
     &mut self,
@@ -121,13 +122,13 @@ impl Pacer {
     window: u64,
     smoothed: Duration,
     datagram: u64,
-  ) -> Option<Time> {
+  ) -> Result<u64, Time> {
     let cap = self.refill(now, window, smoothed, datagram);
     if self.tokens >= datagram {
-      return None;
+      return Ok(self.tokens);
     }
     if smoothed < MIN_PACE_RTT {
-      return Some(now.saturating_add(COARSE_WAKE));
+      return Err(now.saturating_add(COARSE_WAKE));
     }
     let need = cap.saturating_sub(self.tokens);
     let denom = u128::from(window).saturating_mul(5);
@@ -145,7 +146,7 @@ impl Pacer {
         .max(1)
     };
     let wait = duration_from_ns(wait_ns);
-    Some(now.saturating_add(wait))
+    Err(now.saturating_add(wait))
   }
 
   /// Debits `size` octets for a packet counted toward the congestion window

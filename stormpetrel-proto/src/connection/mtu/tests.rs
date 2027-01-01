@@ -805,20 +805,16 @@ impl ReferenceMtu {
     }
     let t = self.top();
     match self.phase {
-      ModelPhase::Ready => {
-        if self.high.min(t).saturating_sub(self.size) < MTU_STEP {
-          self.phase = ModelPhase::Done;
-          self.wait_until = now.saturating_add(MTU_AGAIN);
-        }
+      ModelPhase::Ready if self.high.min(t).saturating_sub(self.size) < MTU_STEP => {
+        self.phase = ModelPhase::Done;
+        self.wait_until = now.saturating_add(MTU_AGAIN);
       }
-      ModelPhase::Done | ModelPhase::Resting => {
-        if self.size < t && now >= self.wait_until {
-          self.phase = ModelPhase::Ready;
-          self.high = t;
-          self.tries = 0;
-          self.probe_size = 0;
-          self.tried_top = false;
-        }
+      ModelPhase::Done | ModelPhase::Resting if self.size < t && now >= self.wait_until => {
+        self.phase = ModelPhase::Ready;
+        self.high = t;
+        self.tries = 0;
+        self.probe_size = 0;
+        self.tried_top = false;
       }
       _ => {}
     }

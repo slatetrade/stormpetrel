@@ -1217,6 +1217,130 @@ fn sec3_point4_ce_rise_on_ack_only_packets_is_never_lost() {
 }
 
 #[test]
+fn sec3_point4_old_path_ce_ignored_on_new_path_for_three_ptos() {
+  let mut ecn_pkt = pkt(1200, true);
+  ecn_pkt.ecn = true;
+
+  // Old path: 50 ms one way (100 ms RTT), srtt=100 ms, var=50 ms, mad=25 ms ->
+  // old PTO = 325 ms, 3 * old PTO = 975 ms from migration at t = 115 ms (until 1,090 ms).
+  let make_migrated = |alg| {
+    let mut rec = new_rec(true, Limits::new().with_congestion(alg));
+    let p0 = rec.sent(ms(0), Space::Data, ecn_pkt);
+    let b0 = encode_ack_buf(&[(p0, p0)], Some(EcnCounts::new(1, 0, 0).unwrap()));
+    rec
+      .handle_ack(
+        ms(100),
+        Space::Data,
+        &decode_ack_buf(&b0),
+        Duration::ZERO,
+        true,
+        |_, _| {},
+      )
+      .unwrap();
+    // Three more old-path marked packets still in flight when migrating.
+    let _ = rec.sent(ms(105), Space::Data, ecn_pkt);
+    let _ = rec.sent(ms(110), Space::Data, ecn_pkt);
+    let _ = rec.sent(ms(115), Space::Data, ecn_pkt);
+    rec.new_path();
+    rec
+  };
+
+  for alg in [CongestionAlgorithm::Cubic, CongestionAlgorithm::NewReno] {
+    // 1. Within 3 old-path PTOs: ACK names first packet of new 5 ms one-way path
+    //    (pn 4) with ECT(0) up by 1 (the new path's packet) and CE up by 2 (old path).
+    //    d_ect0 (1) >= newly_acked_marked (1) -> no congestion event, still in slow start.
+    let mut r1 = make_migrated(alg);
+    let w_new = r1.window();
+    let pn_new = r1.sent(ms(120), Space::Data, ecn_pkt);
+    let b = encode_ack_buf(&[(pn_new, pn_new)], Some(EcnCounts::new(2, 0, 2).unwrap()));
+    r1.handle_ack(
+      ms(130),
+      Space::Data,
+      &decode_ack_buf(&b),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+    assert!(r1.ecn_capable());
+    assert!(r1.window() >= w_new, "{alg:?} must ignore old-path CE");
+    assert_eq!(r1.ssthresh(), u64::MAX, "{alg:?} must remain in slow start");
+
+    // 2. Same within 3 old-path PTOs, but ECT(0) is one less (0 delta < 1 new marked):
+    //    the new path's own packet took CE -> congestion event fires.
+    let mut r2 = make_migrated(alg);
+    let w_new = r2.window();
+    let pn_new = r2.sent(ms(120), Space::Data, ecn_pkt);
+    let b = encode_ack_buf(&[(pn_new, pn_new)], Some(EcnCounts::new(1, 0, 3).unwrap()));
+    r2.handle_ack(
+      ms(130),
+      Space::Data,
+      &decode_ack_buf(&b),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+    assert!(r2.ecn_capable());
+    assert!(r2.window() < w_new, "{alg:?} must react to new-path CE");
+    assert!(r2.ssthresh() < u64::MAX);
+
+    // 3. Same as (1) (d_ect0 == 1 == newly_acked_marked, d_ce == 2), but arriving
+    //    at t = 1,090 ms (>= 115 + 975 ms, behind 3 old-path PTOs) -> event fires.
+    let mut r3 = make_migrated(alg);
+    let w_new = r3.window();
+    let pn_new = r3.sent(ms(1_080), Space::Data, ecn_pkt);
+    let b = encode_ack_buf(&[(pn_new, pn_new)], Some(EcnCounts::new(2, 0, 2).unwrap()));
+    r3.handle_ack(
+      ms(1_090),
+      Space::Data,
+      &decode_ack_buf(&b),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+    assert!(r3.ecn_capable());
+    assert!(r3.window() < w_new, "{alg:?} must react after 3 old PTOs");
+    assert!(r3.ssthresh() < u64::MAX);
+  }
+
+  // 4. A second migration from a faster path preserves the later deadline from
+  //    the first slow path (`1,090 ms` > `135 + 165 = 300 ms`).
+  let mut r4 = make_migrated(CongestionAlgorithm::NewReno);
+  let p_fast = r4.sent(ms(120), Space::Data, ecn_pkt);
+  let b_fast = encode_ack_buf(&[(p_fast, p_fast)], Some(EcnCounts::new(2, 0, 0).unwrap()));
+  r4.handle_ack(
+    ms(130),
+    Space::Data,
+    &decode_ack_buf(&b_fast),
+    Duration::ZERO,
+    true,
+    |_, _| {},
+  )
+  .unwrap();
+  let _ = r4.sent(ms(135), Space::Data, ecn_pkt);
+  r4.new_path();
+  let w_new = r4.window();
+  let p_third = r4.sent(ms(400), Space::Data, ecn_pkt);
+  let b_third = encode_ack_buf(
+    &[(p_third, p_third)],
+    Some(EcnCounts::new(3, 0, 2).unwrap()),
+  );
+  r4.handle_ack(
+    ms(410),
+    Space::Data,
+    &decode_ack_buf(&b_third),
+    Duration::ZERO,
+    true,
+    |_, _| {},
+  )
+  .unwrap();
+  assert!(r4.window() >= w_new);
+  assert_eq!(r4.ssthresh(), u64::MAX);
+}
+
+#[test]
 fn sec3_point5_time_loss_uses_new_rtt_from_point3() {
   // Initial smoothed RTT is 333ms (loss_delay = 374.625ms).
   // Send pn 0 at t=0, pn 1 at t=20ms. ACK pn 1 at t=40ms -> NEW RTT = 20ms,

@@ -367,6 +367,7 @@ pub(crate) struct Recovery<T: Copy + Default, A: Allocator = Global> {
   ecn_capable: bool,
   ecn_validated: bool,
   ecn_pto_count: u8,
+  old_path_until: Option<Time>,
   last_now: Option<Time>,
   congestion: Congestion,
   pace: Pacer,
@@ -415,6 +416,7 @@ impl<T: Copy + Default, A: Allocator + Clone> Recovery<T, A> {
       ecn_capable: true,
       ecn_validated: false,
       ecn_pto_count: 0,
+      old_path_until: None,
       last_now: None,
       congestion: Congestion::new(limits.congestion(), INITIAL_DATAGRAM),
       pace: Pacer::new(INITIAL_DATAGRAM),
@@ -1143,13 +1145,20 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       self.ecn_validated = true;
     }
     if d_ce > 0 {
-      if let Some(sent_at) = ecn_sent_at {
+      let in_old_path_window = self.old_path_until.is_some_and(|until| now < until);
+      if in_old_path_window && d_ect0 >= newly_acked_marked {
+        // Old-path CE counts may still arrive within three old-path PTOs; act
+        // only when fewer ECT(0) marks returned than current-path marked
+        // packets newly acknowledged (RFC 9000 §9.4).
+      } else if let Some(sent_at) = ecn_sent_at {
         #[cfg(feature = "simulation")]
         {
           self.marks |= MARK_RECOVERY_ECN_CE_CONGESTION;
         }
         self.congestion.on_congestion_event(sent_at, now);
-      } else if let Ok(kept) = EcnCounts::new(counts.ect0(), counts.ect1(), prev.ecn_ce()) {
+      } else if !in_old_path_window
+        && let Ok(kept) = EcnCounts::new(counts.ect0(), counts.ect1(), prev.ecn_ce())
+      {
         self.space_mut(space).counted = kept;
       }
     }
@@ -1454,6 +1463,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       sp.largest_acked = None;
     }
     self.handshake_acked = false;
+    self.old_path_until = None;
     self.reset_path_state();
   }
 
@@ -1464,6 +1474,12 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     {
       self.marks |= MARK_RECOVERY_NEW_PATH_RESET;
     }
+    let old_pto = self.base_pto().saturating_add(self.peer_max_ack_delay);
+    let until = self
+      .last_now
+      .unwrap_or(Time::from_nanos(0))
+      .saturating_add(old_pto.saturating_mul(3));
+    self.old_path_until = Some(self.old_path_until.map_or(until, |prev| prev.max(until)));
     for sp in &mut self.spaces {
       for idx in 0..sp.packets.len() {
         if let Some(slot) = sp.packets.get_mut(idx) {
@@ -1606,6 +1622,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     h.write_bool(self.ecn_capable);
     h.write_bool(self.ecn_validated);
     h.write_u8(self.ecn_pto_count);
+    h.write_opt_time(self.old_path_until);
     h.write_opt_time(self.last_now);
     self.congestion.digest(&mut h);
     self.pace.digest(&mut h);
@@ -1695,6 +1712,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     }
     self.pto_count = 0;
     self.handshake_acked = false;
+    self.old_path_until = None;
     #[cfg(feature = "simulation")]
     {
       self.marks = 0;

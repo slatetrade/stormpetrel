@@ -97,7 +97,7 @@ fn evicts_33rd_range_and_raises_floor() {
 }
 
 #[test]
-fn ack_acked_prunes_ranges_but_keeps_largest_seen() {
+fn ack_acked_stops_reacknowledging_without_turning_holes_into_duplicates() {
   let mut rx = Received::new(Space::Data);
   let t0 = Time::from_nanos(0);
   for n in [10u64, 11, 12, 15, 16, 20] {
@@ -106,11 +106,17 @@ fn ack_acked_prunes_ranges_but_keeps_largest_seen() {
   assert_eq!(rx.range_count(), 3);
   assert_eq!(rx.largest_seen(), Some(20));
 
-  // Prune up to 15: [10..=12] dropped, [15..=16] trimmed to [16..=16], [20..=20] kept.
+  // Settle up to 15: ranges stay intact for duplicate detection; 13 and 14
+  // remain new while 10..=12 and 15 are still rejected as duplicates.
   rx.ack_acked(15);
-  assert_eq!(rx.floor(), 16);
-  assert_eq!(rx.range_count(), 2);
-  assert!(!rx.is_new(15));
+  assert_eq!(rx.floor(), 0);
+  assert_eq!(rx.settled(), 16);
+  assert_eq!(rx.range_count(), 3);
+  assert!(rx.is_new(13));
+  assert!(rx.is_new(14));
+  for dup in [10u64, 11, 12, 15, 16, 20] {
+    assert!(!rx.is_new(dup), "{dup} must still be rejected as duplicate");
+  }
   assert!(rx.is_new(17));
 
   let mut buf = [0u8; 64];
@@ -127,13 +133,81 @@ fn ack_acked_prunes_ranges_but_keeps_largest_seen() {
       AckRange::new(16, 16).unwrap()
     ]
   );
+  // Restoring the trimmed range in place keeps 15 as a duplicate.
+  assert!(!rx.is_new(15));
+  assert!(rx.is_new(13));
 
-  // Prune past largest_seen: ranges empty, largest_seen preserved.
+  // Settle past largest_seen: write yields None, yet holes remain acceptable
+  // and previously received numbers remain duplicates.
   rx.ack_acked(20);
-  assert_eq!(rx.range_count(), 0);
-  assert_eq!(rx.floor(), 21);
+  assert_eq!(rx.floor(), 0);
+  assert_eq!(rx.settled(), 21);
+  assert_eq!(rx.range_count(), 3);
   assert_eq!(rx.largest_seen(), Some(20));
   assert!(rx.write(t0, 64, &mut buf).is_none());
+  assert!(rx.is_new(13));
+  assert!(!rx.is_new(15));
+}
+
+#[test]
+fn two_paths_10ms_and_60ms_accepts_late_challenge_after_ack_acked() {
+  const MS: u64 = 1_000_000;
+  let mut rx = Received::new(Space::Data);
+  let mut buf = [0u8; 64];
+
+  // Traffic flows on path A (10 ms RTT, 5 ms one-way): pn 0..=4 arrive.
+  for pn in 0..=4u64 {
+    assert!(rx.insert(
+      Time::from_nanos((5 + pn) * MS),
+      pn,
+      true,
+      EcnCodepoint::NotEct
+    ));
+  }
+  // At t=10 ms peer sends PATH_CHALLENGE as pn 5 on path B (60 ms RTT -> 30 ms
+  // one-way, arriving at t=40 ms). Meanwhile path A carries pn 6..=25 and
+  // acknowledges our ACK up to pn 20 at t=35 ms.
+  for pn in 6..=25u64 {
+    let t = Time::from_nanos((10 + pn) * MS);
+    assert!(rx.insert(t, pn, true, EcnCodepoint::NotEct));
+    if rx.should_ack(t) {
+      let _ = rx.write(t, 64, &mut buf);
+    }
+  }
+  rx.ack_acked(20);
+  assert_eq!(rx.floor(), 0);
+  assert_eq!(rx.settled(), 21);
+
+  // At t=40 ms, pn 5 arrives over the 60 ms path: must be accepted as new,
+  // and any subsequent copy of pn 5 must be rejected as a duplicate.
+  assert!(rx.is_new(5));
+  assert!(rx.insert(Time::from_nanos(40 * MS), 5, true, EcnCodepoint::NotEct));
+  assert!(!rx.is_new(5));
+}
+
+#[test]
+fn thirty_one_unfilled_holes_never_raise_floor_until_32nd() {
+  let mut rx = Received::new(Space::Data);
+  let t0 = Time::from_nanos(1_000);
+  // 32 disjoint singletons (0, 2, 4, ..., 62) create 31 unfilled holes (1, 3, ..., 61).
+  for i in 0..32u64 {
+    assert!(rx.insert(t0, i * 2, true, EcnCodepoint::NotEct));
+  }
+  rx.ack_acked(62);
+  assert_eq!(rx.range_count(), 32);
+  assert_eq!(rx.floor(), 0);
+  for hole in (1..62u64).step_by(2) {
+    assert!(rx.is_new(hole), "hole {hole} must stay new");
+  }
+
+  // The 32nd hole (at 63, via packet 64) evicts [0, 0] and raises floor to 1.
+  assert!(rx.insert(t0, 64, true, EcnCodepoint::NotEct));
+  assert_eq!(rx.range_count(), 32);
+  assert_eq!(rx.floor(), 1);
+  assert!(!rx.is_new(0));
+  assert!(rx.is_new(1));
+  rx.ack_acked(64);
+  assert_eq!(rx.floor(), 1);
 }
 
 #[test]
@@ -224,5 +298,13 @@ fn simulation_check_detects_corrupted_received_state() {
   assert!(
     rx2.check().is_err(),
     "range extending below floor must fail check()"
+  );
+
+  let mut rx3 = Received::new(Space::Data);
+  rx3.largest_seen = Some(10);
+  rx3.settled = 12;
+  assert!(
+    rx3.check().is_err(),
+    "settled past largest_seen + 1 must fail check()"
   );
 }

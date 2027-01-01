@@ -79,7 +79,11 @@ pub(crate) struct Received {
   space: Space,
   ranges: [AckRange; MAX_RANGES],
   len: usize,
+  /// Numbers below this one are refused. It rises only when the array of ranges is full and its
+  /// lowest one goes.
   floor: u64,
+  /// The peer knows what we have below this one: it is not acknowledged again.
+  settled: u64,
   largest_seen: Option<u64>,
   largest_at: Time,
   ack_due: AckDue,
@@ -103,6 +107,7 @@ impl Received {
       ranges: [AckRange::ZERO; MAX_RANGES],
       len: 0,
       floor: 0,
+      settled: 0,
       largest_seen: None,
       largest_at: Time::from_nanos(0),
       ack_due: AckDue::None,
@@ -358,10 +363,19 @@ impl Received {
     }
   }
 
+  #[inline]
+  fn has_unsettled(&self) -> bool {
+    self.len > 0
+      && self
+        .ranges
+        .first()
+        .is_some_and(|first| first.largest() >= self.settled)
+  }
+
   /// Returns `true` if an ACK frame should be emitted at `now`.
   #[inline]
   pub(crate) fn should_ack(&self, now: Time) -> bool {
-    if self.len == 0 {
+    if !self.has_unsettled() {
       return false;
     }
     match self.ack_due {
@@ -373,8 +387,8 @@ impl Received {
 
   /// Returns the timer deadline for a delayed ACK, if one is armed.
   #[inline]
-  pub(crate) const fn ack_deadline(&self) -> Option<Time> {
-    if self.len == 0 {
+  pub(crate) fn ack_deadline(&self) -> Option<Time> {
+    if !self.has_unsettled() {
       return None;
     }
     match self.ack_due {
@@ -389,8 +403,7 @@ impl Received {
     self.ack_due
   }
 
-  /// Returns the largest packet number ever processed in this space (retained
-  /// even after ranges are pruned by [`ack_acked`](Self::ack_acked)).
+  /// Returns the largest packet number ever processed in this space.
   #[inline]
   pub(crate) const fn largest_seen(&self) -> Option<u64> {
     self.largest_seen
@@ -400,6 +413,14 @@ impl Received {
   #[inline]
   pub(crate) const fn floor(&self) -> u64 {
     self.floor
+  }
+
+  /// Returns the lower bound below which received packets are no longer
+  /// acknowledged again.
+  #[cfg(test)]
+  #[inline]
+  pub(crate) const fn settled(&self) -> u64 {
+    self.settled
   }
 
   /// Returns the number of tracked disjoint ranges (`0..=32`).
@@ -446,6 +467,18 @@ impl Received {
     if self.len == 0 {
       return None;
     }
+    let mut limit = 0usize;
+    while limit < self.len
+      && self
+        .ranges
+        .get(limit)
+        .is_some_and(|range| range.largest() >= self.settled)
+    {
+      limit = limit.saturating_add(1);
+    }
+    if limit == 0 {
+      return None;
+    }
     let cap = room.min(out.len());
     let first = *self.ranges.first()?;
     let largest = first.largest();
@@ -471,7 +504,8 @@ impl Received {
 
     // Since MAX_RANGES == 32, ack_range_count is in 0..=31 and always encodes
     // in exactly 1 varint octet.
-    let first_range = largest.saturating_sub(first.smallest());
+    let first_smallest = first.smallest().max(self.settled);
+    let first_range = largest.saturating_sub(first_smallest);
     let mut total = 1usize
       .saturating_add(varint::len_of(largest))
       .saturating_add(varint::len_of(delay_ticks))
@@ -484,63 +518,60 @@ impl Received {
     }
 
     let mut fit = 1usize;
-    let mut prev_smallest = first.smallest();
-    while fit < self.len {
+    let mut prev_smallest = first_smallest;
+    while fit < limit {
       let Some(range) = self.ranges.get(fit) else {
         break;
       };
+      let eff_smallest = range.smallest().max(self.settled);
       let gap = prev_smallest
         .saturating_sub(range.largest())
         .saturating_sub(2);
-      let span = range.largest().saturating_sub(range.smallest());
+      let span = range.largest().saturating_sub(eff_smallest);
       let extra = varint::len_of(gap).saturating_add(varint::len_of(span));
       let next_total = total.saturating_add(extra);
       if next_total > cap {
         break;
       }
       total = next_total;
-      prev_smallest = range.smallest();
+      prev_smallest = eff_smallest;
       fit = fit.saturating_add(1);
     }
 
-    let ranges = self.ranges.get(..fit)?;
-    let dest = out.get_mut(..cap)?;
-    let written = encode_ack(delay_ticks, ranges, ecn, dest).ok()?;
+    let last_idx = fit.saturating_sub(1);
+    let saved = self
+      .ranges
+      .get(last_idx)
+      .copied()
+      .filter(|range| range.smallest() < self.settled);
+    if let Some(orig) = saved
+      && let Ok(trimmed) = AckRange::new(self.settled, orig.largest())
+      && let Some(slot) = self.ranges.get_mut(last_idx)
+    {
+      *slot = trimmed;
+    }
+    let encoded = self
+      .ranges
+      .get(..fit)
+      .zip(out.get_mut(..cap))
+      .and_then(|(ranges, dest)| encode_ack(delay_ticks, ranges, ecn, dest).ok());
+    if let Some(orig) = saved
+      && let Some(slot) = self.ranges.get_mut(last_idx)
+    {
+      *slot = orig;
+    }
+    let written = encoded?;
     self.ack_due = AckDue::None;
     self.eliciting_since_ack = 0;
     Some((written, largest))
   }
 
-  /// Drops all tracked packet numbers up to `largest` and raises the floor
-  /// above `largest` once an outgoing packet carrying an ACK with `largest` is
-  /// itself acknowledged (RFC 9000 §13.2.4).
+  /// Records that an outgoing packet carrying an ACK up to `largest` has been
+  /// acknowledged, so packet numbers up to `largest` need not be acknowledged
+  /// again (RFC 9000 §13.2.4) while keeping stored ranges for duplicate
+  /// suppression across slower paths (RFC 9000 §12.3).
   pub(crate) fn ack_acked(&mut self, largest: u64) {
-    let new_floor = largest.saturating_add(1);
-    if new_floor <= self.floor {
-      return;
-    }
-    self.floor = new_floor;
-
-    let mut keep = 0usize;
-    while keep < self.len {
-      let Some(range) = self.ranges.get(keep).copied() else {
-        break;
-      };
-      if range.largest() < new_floor {
-        break;
-      }
-      if range.smallest() < new_floor {
-        if let Ok(trimmed) = AckRange::new(new_floor, range.largest())
-          && let Some(slot) = self.ranges.get_mut(keep)
-        {
-          *slot = trimmed;
-        }
-        keep = keep.saturating_add(1);
-        break;
-      }
-      keep = keep.saturating_add(1);
-    }
-    self.len = keep;
+    self.settled = self.settled.max(largest.saturating_add(1));
   }
 
   /// Verifies all internal invariants of `Received`.
@@ -587,6 +618,13 @@ impl Received {
         }
       }
     }
+    match self.largest_seen {
+      Some(seen) if self.settled <= seen.saturating_add(1) => {}
+      None if self.settled == 0 => {}
+      _ => {
+        return Err(Broken::new("received: settled exceeds largest_seen + 1"));
+      }
+    }
     Ok(())
   }
 
@@ -601,6 +639,7 @@ impl Received {
       h.write_u64(range.largest());
     }
     h.write_u64(self.floor);
+    h.write_u64(self.settled);
     h.write_opt_u64(self.largest_seen);
     h.write_u64(self.largest_at.as_nanos());
     match self.ack_due {

@@ -1048,7 +1048,7 @@ fn rest_releases_empty_pools_resets_free_lists_and_preserves_reserved() {
   lazy.make_room(&mut n2, sid2, 50, 50).unwrap();
   lazy
     .receive(
-      &StreamFrame::new(sid2.get(), 50, &[0x11; 50], false).unwrap(),
+      &StreamFrame::new(sid2.get(), 50, &[0x11; 50], true).unwrap(),
       |_| 0,
     )
     .unwrap();
@@ -1056,7 +1056,7 @@ fn rest_releases_empty_pools_resets_free_lists_and_preserves_reserved() {
   let mut got = 0usize;
   lazy
     .receive(
-      &StreamFrame::new(sid2.get(), 0, &[0x22; 50], true).unwrap(),
+      &StreamFrame::new(sid2.get(), 0, &[0x22; 50], false).unwrap(),
       |p| {
         got += p.octets.len();
         p.octets.len()
@@ -1493,11 +1493,10 @@ fn all_five_streams_plus_marks_are_reachable_and_named() {
     MARK_STREAMS_PLUS_REST_RELEASED, MARKS,
   };
 
-  for idx in 44..49 {
+  for (idx, name) in MARKS.iter().enumerate().take(49).skip(44) {
     assert!(
-      MARKS[idx].starts_with("streams_plus."),
-      "MARKS[{idx}] = {:?} must start with streams_plus.",
-      MARKS[idx]
+      name.starts_with("streams_plus."),
+      "MARKS[{idx}] = {name:?} must start with streams_plus."
     );
   }
 

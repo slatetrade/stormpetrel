@@ -1004,6 +1004,12 @@ fn matches_second_model_across_random_operations() {
             real.settle(it, fate);
             check_real(&real, seed, "settle");
           }
+          for &pid in &peer_candidates {
+            model.maybe_reclaim(pid, real.inspect_stream(pid).is_some());
+          }
+          for &lid in &local_ids {
+            model.maybe_reclaim(lid, real.inspect_stream(lid).is_some());
+          }
         }
         8 => {
           let id = peer_candidates[rng.usize(peer_candidates.len())];
@@ -1076,6 +1082,9 @@ fn matches_second_model_across_random_operations() {
           );
           for &pid in &peer_candidates {
             model.maybe_reclaim(pid, real.inspect_stream(pid).is_some());
+          }
+          for &lid in &local_ids {
+            model.maybe_reclaim(lid, real.inspect_stream(lid).is_some());
           }
           assert_eq!(
             real.conn_recv_highest(),

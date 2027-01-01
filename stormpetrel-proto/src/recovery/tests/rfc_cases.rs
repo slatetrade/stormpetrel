@@ -593,6 +593,8 @@ fn multi_packet_ack_range_delivers_ascending_preserves_neighbors_and_ignores_dup
     first,
     [(101, Fate::Acked), (102, Fate::Acked), (103, Fate::Acked)]
   );
+  // Front pn 0 settled lost at 3-packet threshold and holes 1..=3 reclaimed behind it, leaving pn 4.
+  assert_eq!(rec.ring_packets_len(Space::Data), 1);
 
   // Duplicate ACK for 1..=3 settles nothing.
   let dup = ack_ranges_at(
@@ -621,6 +623,7 @@ fn multi_packet_ack_range_delivers_ascending_preserves_neighbors_and_ignores_dup
   )
   .unwrap();
   assert_eq!(rest, [(104, Fate::Acked), (105, Fate::Acked)]);
+  assert_eq!(rec.ring_packets_len(Space::Data), 0);
 }
 
 #[test]
@@ -1033,6 +1036,13 @@ fn received_ack_delay_exponent_scaling_and_varint_max_roundtrip() {
   let mut buf2 = [0u8; 32];
   let n2 = frame.encode(&mut buf2).unwrap();
   assert_eq!(&buf2[..n2], &buf1[..n1]);
+
+  // Received::write handles near-u64::MAX elapsed time without overflow.
+  let mut rx_max = Received::new(Space::Data);
+  rx_max.set_ack_delay_exponent(0);
+  assert!(rx_max.insert(Time::from_nanos(0), 0, true, EcnCodepoint::NotEct));
+  let decoded_max = decode_received_ack(&mut rx_max, Time::from_nanos(u64::MAX), 64).unwrap();
+  assert_eq!(decoded_max.delay, u64::MAX / 1_000);
 }
 
 #[test]
@@ -4004,15 +4014,18 @@ fn newreno_recovery_single_cut_across_flights_and_post_exit_old_loss() {
   let _ = rec.handle_deadline(ms(129), &view, |_, _| {});
   assert_eq!(rec.window(), 6_000);
 
-  // Send 4 more packets (4_800 B) and ACK them: 1_200 preserved + 4_800 = 6_000 -> grows to 7_200!
+  // Fill the full 6_000-byte cwnd (5 packets -> window_limited) and ACK 4 of them (4_800 B):
+  // 1_200 preserved + 4_800 = 6_000 -> grows to 7_200!
   let mut lo = 0u64;
   let mut hi = 0u64;
-  for k in 0..4u64 {
+  for k in 0..5u64 {
     let pn = rec.sent(ms(130), Space::Data, pkt(1_200, true));
     if k == 0 {
       lo = pn;
     }
-    hi = pn;
+    if k == 3 {
+      hi = pn;
+    }
   }
   ack_ranges_at(
     &mut rec,

@@ -2709,7 +2709,7 @@ fn sec3_point4_ecn_pto_fallback_tracks_current_path_and_post_retry_marks() {
   rec.new_path();
   assert!(rec.ecn_capable());
   let _ = rec.sent(ms(100), Space::Data, pkt(1200, true));
-  let view = confirmed_view();
+  let view = base_view(true, true);
   for _ in 0..3 {
     let due = rec.deadline(&view).expect("pto deadline");
     let _ = rec.handle_deadline(due, &view, |_, _| {});

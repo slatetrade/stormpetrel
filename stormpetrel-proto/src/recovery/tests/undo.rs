@@ -774,11 +774,82 @@ fn time_loss_disables_three_packet_threshold_grows_k_once_per_rtt_and_resets_aft
 
 // ---- Reordering Bar Simulation over `line::Line` ----
 
+/// Uncapped test-local packet-number tracker used by the reordering bar so
+/// `Recovery` is measured without receiver-side range-cap drops.
+#[derive(Default)]
+struct AllReceived {
+  /// Descending inclusive `(smallest, largest)` packet-number ranges.
+  ranges: Vec<(u64, u64)>,
+}
+
+impl AllReceived {
+  fn insert(&mut self, pn: u64) {
+    if let Some(first) = self.ranges.first_mut()
+      && first.1.checked_add(1) == Some(pn)
+    {
+      first.1 = pn;
+      return;
+    }
+    let mut i = 0;
+    while i < self.ranges.len() {
+      let (lo, hi) = self.ranges[i];
+      if hi < pn {
+        if i > 0 && pn >= self.ranges[i - 1].0 {
+          return;
+        }
+        let merge_left = i > 0 && pn.checked_add(1) == Some(self.ranges[i - 1].0);
+        let merge_right = hi.checked_add(1) == Some(pn);
+        match (merge_left, merge_right) {
+          (true, true) => {
+            self.ranges[i - 1].0 = lo;
+            self.ranges.remove(i);
+          }
+          (true, false) => self.ranges[i - 1].0 = pn,
+          (false, true) => self.ranges[i].1 = pn,
+          (false, false) => self.ranges.insert(i, (pn, pn)),
+        }
+        return;
+      }
+      if pn >= lo {
+        return;
+      }
+      i += 1;
+    }
+    if let Some(last) = self.ranges.last_mut()
+      && pn.checked_add(1) == Some(last.0)
+    {
+      last.0 = pn;
+      return;
+    }
+    self.ranges.push((pn, pn));
+  }
+
+  fn encode_ack(&self, ranges_scratch: &mut Vec<crate::frame::AckRange>, out: &mut Vec<u8>) {
+    ranges_scratch.clear();
+    for &(lo, hi) in &self.ranges {
+      ranges_scratch.push(crate::frame::AckRange::new(lo, hi).expect("valid range"));
+    }
+    let need = 64 + ranges_scratch.len() * 16;
+    if out.len() < need {
+      out.resize(need, 0);
+    }
+    let len = crate::frame::encode_ack(0, ranges_scratch, None, out).expect("encode ack");
+    out.truncate(len);
+  }
+}
+
+#[derive(Copy, Clone)]
+enum BarReceiver {
+  Uncapped,
+  Real,
+}
+
 fn run_bar_transfer(
   plan_fwd: line::Plan,
   owd: Duration,
   packets: u32,
   seed: u64,
+  receiver: BarReceiver,
 ) -> (u64, u64, u64) {
   let client_addr: SocketAddr = "192.0.2.1:4430".parse().unwrap();
   let server_addr: SocketAddr = "192.0.2.2:443".parse().unwrap();
@@ -797,8 +868,11 @@ fn run_bar_transfer(
     .with_max_items(16_384);
   let mut rec = Recovery::<u32>::new(true, limits);
   rec.set_datagram(1_450);
-  let mut rx = Received::new(Space::Data);
-  rx.set_ack_every(1);
+  let mut rx_real = Received::new(Space::Data);
+  rx_real.set_ack_every(1);
+  let mut rx_all = AllReceived::default();
+  let mut ack_ranges = Vec::with_capacity(64);
+  let mut ack_vec = Vec::with_capacity(1_024);
 
   let view = confirmed_view();
   let mut next_item = 0u32;
@@ -861,11 +935,21 @@ fn run_bar_transfer(
     for arr in arrivals {
       if arr.to() == server_addr {
         let pn = u64::from_be_bytes(arr.data()[..8].try_into().unwrap());
-        rx.insert(cur, pn, true, EcnCodepoint::NotEct);
-        if rx.should_ack(cur)
-          && let Some((len, _)) = rx.write(cur, ack_buf.len(), 0, &mut ack_buf)
-        {
-          net.send(server_addr, client_addr, 0, None, &ack_buf[..len]);
+        match receiver {
+          BarReceiver::Uncapped => {
+            rx_all.insert(pn);
+            ack_vec.clear();
+            rx_all.encode_ack(&mut ack_ranges, &mut ack_vec);
+            net.send(server_addr, client_addr, 0, None, &ack_vec);
+          }
+          BarReceiver::Real => {
+            rx_real.insert(cur, pn, true, EcnCodepoint::NotEct);
+            if rx_real.should_ack(cur)
+              && let Some((len, _)) = rx_real.write(cur, ack_buf.len(), 0, &mut ack_buf)
+            {
+              net.send(server_addr, client_addr, 0, None, &ack_buf[..len]);
+            }
+          }
         }
       } else {
         let Ok((_, Frame::Ack(ack))) = decode_frame(arr.data()) else {
@@ -933,6 +1017,22 @@ fn run_bar_transfer(
 }
 
 #[test]
+fn all_received_keeps_and_merges_arbitrary_ranges() {
+  let mut rx = AllReceived::default();
+  for i in (0..128u64).step_by(2) {
+    rx.insert(i);
+  }
+  assert_eq!(rx.ranges.len(), 64);
+  for i in (1..128u64).step_by(2) {
+    rx.insert(i);
+  }
+  assert_eq!(rx.ranges, vec![(0, 127)]);
+  rx.insert(42);
+  rx.insert(128);
+  assert_eq!(rx.ranges, vec![(0, 128)]);
+}
+
+#[test]
 fn undo_and_time_meet_reordering_bar() {
   let packets = if cfg!(miri) { 64 } else { 8_000 };
   let seeds = if cfg!(miri) { 1u64 } else { 10u64 };
@@ -959,14 +1059,15 @@ fn undo_and_time_meet_reordering_bar() {
         .with_rate(rate)
         .with_delay(owd..owd)
         .with_loss(loss_pm);
-      let (ms_o, _, _) = run_bar_transfer(plan_ord, owd, packets, 500 + s);
+      let (ms_o, _, _) = run_bar_transfer(plan_ord, owd, packets, 500 + s, BarReceiver::Uncapped);
       ord_sum += ms_o;
 
       let plan_jit = line::Plan::new()
         .with_rate(rate)
         .with_delay(owd..owd + jit)
         .with_loss(loss_pm);
-      let (ms_j, sent_j, lost_j) = run_bar_transfer(plan_jit, owd, packets, 1_000 + s);
+      let (ms_j, sent_j, lost_j) =
+        run_bar_transfer(plan_jit, owd, packets, 1_000 + s, BarReceiver::Uncapped);
       jit_sum += ms_j;
       jit_wasted += sent_j.saturating_sub(u64::from(packets).saturating_add(lost_j));
 
@@ -975,7 +1076,8 @@ fn undo_and_time_meet_reordering_bar() {
         .with_delay(owd..owd)
         .with_late_bursts(32, 100, jit)
         .with_loss(loss_pm);
-      let (ms_b, sent_b, lost_b) = run_bar_transfer(plan_burst, owd, packets, 2_000 + s);
+      let (ms_b, sent_b, lost_b) =
+        run_bar_transfer(plan_burst, owd, packets, 2_000 + s, BarReceiver::Uncapped);
       burst_sum += ms_b;
       burst_wasted += sent_b.saturating_sub(u64::from(packets).saturating_add(lost_b));
     }
@@ -1008,6 +1110,40 @@ fn undo_and_time_meet_reordering_bar() {
       assert!(
         burst_wasted <= max_wasted,
         "{name} bursts wasted {burst_wasted} packets (> 1% limit {max_wasted})"
+      );
+    }
+  }
+
+  // Informational comparison with production `Received` on the two high-disorder
+  // lines whose active disjoint ranges exceed 32 (not asserted as a bar).
+  if !cfg!(miri) {
+    let real_lines: &[(&str, u64, u64, u64)] = &[
+      ("928M_10ms_0", 116_000_000, 5, 2),
+      ("232M_50ms_0", 29_000_000, 25, 10),
+    ];
+    for &(name, rate, owd_ms, jit_ms) in real_lines {
+      let owd = Duration::from_millis(owd_ms);
+      let jit = Duration::from_millis(jit_ms);
+      let mut ord_sum = 0u64;
+      let mut jit_sum = 0u64;
+      let mut jit_wasted = 0u64;
+      for s in 0..seeds {
+        let plan_ord = line::Plan::new().with_rate(rate).with_delay(owd..owd);
+        let (ms_o, _, _) = run_bar_transfer(plan_ord, owd, packets, 500 + s, BarReceiver::Real);
+        ord_sum += ms_o;
+
+        let plan_jit = line::Plan::new().with_rate(rate).with_delay(owd..owd + jit);
+        let (ms_j, sent_j, lost_j) =
+          run_bar_transfer(plan_jit, owd, packets, 1_000 + s, BarReceiver::Real);
+        jit_sum += ms_j;
+        jit_wasted += sent_j.saturating_sub(u64::from(packets).saturating_add(lost_j));
+      }
+      let avg_ord = (ord_sum / seeds).max(1);
+      let avg_jit = jit_sum / seeds;
+      std::eprintln!(
+        "UNDO_TIME_REAL_RECEIVED {name}: ord={avg_ord}ms jit={avg_jit}ms ({:.3}x, wasted={jit_wasted}/{}) -- informational only: awaits a bitmap-backed Received without the current 32-range cap",
+        avg_jit as f64 / avg_ord as f64,
+        u64::from(packets) * seeds,
       );
     }
   }

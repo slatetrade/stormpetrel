@@ -28,6 +28,8 @@ pub use encode::{
   WrittenHeader,
 };
 
+use core::fmt;
+
 use derive_more::IsVariant;
 
 use crate::{
@@ -140,14 +142,7 @@ impl<'a> ProtectedPacket<'a> {
   /// Initial, 0-RTT, Handshake, and Short packets).
   #[inline]
   pub const fn first_byte(&self) -> u8 {
-    match self {
-      Self::Initial(p) => p.first_byte,
-      Self::ZeroRtt(p) | Self::Handshake(p) => p.first_byte,
-      Self::Retry(p) => p.first_byte,
-      Self::VersionNegotiation(p) => p.first_byte,
-      Self::Short(p) => p.first_byte,
-      Self::UnknownVersion(p) => p.first_byte,
-    }
+    first_byte_of(self.raw())
   }
 
   /// Returns the value of the Fixed Bit (`0x40`) in byte 0 without validating it.
@@ -161,9 +156,7 @@ impl<'a> ProtectedPacket<'a> {
   #[inline]
   pub const fn version(&self) -> Option<u32> {
     match self {
-      Self::Initial(p) => Some(p.version),
-      Self::ZeroRtt(p) | Self::Handshake(p) => Some(p.version),
-      Self::Retry(p) => Some(p.version),
+      Self::Initial(_) | Self::ZeroRtt(_) | Self::Handshake(_) | Self::Retry(_) => Some(VERSION_1),
       Self::VersionNegotiation(_) => Some(VERSION_NEGOTIATION),
       Self::Short(_) => None,
       Self::UnknownVersion(p) => Some(p.version),
@@ -199,78 +192,78 @@ impl<'a> ProtectedPacket<'a> {
     &self,
     unprotected_packet: &'b [u8],
   ) -> Result<UnprotectedHeader<'b>, PacketError> {
-    let (&first_byte, offset, is_short) = match self {
-      Self::Initial(p) => (
-        unprotected_packet.first().ok_or(TruncatedDetail::new(1))?,
-        p.protected_offset,
-        false,
-      ),
-      Self::ZeroRtt(p) | Self::Handshake(p) => (
-        unprotected_packet.first().ok_or(TruncatedDetail::new(1))?,
-        p.protected_offset,
-        false,
-      ),
-      Self::Short(p) => (
-        unprotected_packet.first().ok_or(TruncatedDetail::new(1))?,
-        p.protected_offset,
-        true,
-      ),
+    let (offset, is_short) = match self {
+      Self::Initial(p) => (p.protected_offset, false),
+      Self::ZeroRtt(p) | Self::Handshake(p) => (p.protected_offset, false),
+      Self::Short(p) => (p.protected_offset, true),
       Self::Retry(_) | Self::VersionNegotiation(_) | Self::UnknownVersion(_) => {
         return Err(PacketError::NotHeaderProtected);
       }
     };
-    let protected_part = unprotected_packet.get(offset..).ok_or_else(|| {
-      TruncatedDetail::new(offset.saturating_sub(unprotected_packet.len()).max(1))
-    })?;
-    if is_short {
-      decode_unprotected_short(first_byte, protected_part, offset)
-    } else {
-      decode_unprotected_long(first_byte, protected_part, offset)
+    let &first_byte = unprotected_packet.first().ok_or(TruncatedDetail::new(1))?;
+    let Some((_, protected_part)) = unprotected_packet.split_at_checked(offset) else {
+      return Err(PacketError::Truncated(TruncatedDetail::new(
+        offset.saturating_sub(unprotected_packet.len()).max(1),
+      )));
+    };
+    if ((first_byte & 0x80) == 0) != is_short {
+      return Err(PacketError::InvalidHeaderForm);
     }
+    decode::decode_unprotected_inner(first_byte, protected_part, offset, is_short)
   }
 }
 
 /// Step-1 decoded QUIC version 1 Initial packet (RFC 9000 §17.2.2).
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[derive(Copy, Clone, Eq, PartialEq)]
 pub struct ProtectedInitial<'a> {
-  first_byte: u8,
-  version: u32,
-  dcid: ConnectionId,
-  scid: ConnectionId,
   token: &'a [u8],
   protected_offset: usize,
   raw: &'a [u8],
+}
+
+impl fmt::Debug for ProtectedInitial<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("ProtectedInitial")
+      .field("first_byte", &self.first_byte())
+      .field("version", &self.version())
+      .field("dcid", &self.dcid())
+      .field("scid", &self.scid())
+      .field("token", &self.token)
+      .field("protected_offset", &self.protected_offset)
+      .field("raw", &self.raw)
+      .finish()
+  }
 }
 
 impl<'a> ProtectedInitial<'a> {
   /// Returns byte 0 as received on the wire.
   #[inline]
   pub const fn first_byte(&self) -> u8 {
-    self.first_byte
+    first_byte_of(self.raw)
   }
 
   /// Returns the Fixed Bit (`0x40`) without validating it.
   #[inline]
   pub const fn fixed_bit(&self) -> bool {
-    (self.first_byte & 0x40) != 0
+    (self.first_byte() & 0x40) != 0
   }
 
   /// Returns the QUIC version field (`VERSION_1`).
   #[inline]
   pub const fn version(&self) -> u32 {
-    self.version
+    VERSION_1
   }
 
   /// Returns the Destination Connection ID.
   #[inline]
   pub const fn dcid(&self) -> ConnectionId {
-    self.dcid
+    ConnectionId::from_valid_slice(long_dcid_slice(self.raw))
   }
 
   /// Returns the Source Connection ID.
   #[inline]
   pub const fn scid(&self) -> ConnectionId {
-    self.scid
+    ConnectionId::from_valid_slice(long_scid_slice(self.raw))
   }
 
   /// Returns the borrowed Initial address validation token (empty if absent).
@@ -318,45 +311,54 @@ impl<'a> ProtectedInitial<'a> {
 }
 
 /// Step-1 decoded QUIC version 1 0-RTT or Handshake packet (RFC 9000 §17.2.3–§17.2.4).
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[derive(Copy, Clone, Eq, PartialEq)]
 pub struct ProtectedLong<'a> {
-  first_byte: u8,
-  version: u32,
-  dcid: ConnectionId,
-  scid: ConnectionId,
   protected_offset: usize,
   raw: &'a [u8],
+}
+
+impl fmt::Debug for ProtectedLong<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("ProtectedLong")
+      .field("first_byte", &self.first_byte())
+      .field("version", &self.version())
+      .field("dcid", &self.dcid())
+      .field("scid", &self.scid())
+      .field("protected_offset", &self.protected_offset)
+      .field("raw", &self.raw)
+      .finish()
+  }
 }
 
 impl<'a> ProtectedLong<'a> {
   /// Returns byte 0 as received on the wire.
   #[inline]
   pub const fn first_byte(&self) -> u8 {
-    self.first_byte
+    first_byte_of(self.raw)
   }
 
   /// Returns the Fixed Bit (`0x40`) without validating it.
   #[inline]
   pub const fn fixed_bit(&self) -> bool {
-    (self.first_byte & 0x40) != 0
+    (self.first_byte() & 0x40) != 0
   }
 
   /// Returns the QUIC version field (`VERSION_1`).
   #[inline]
   pub const fn version(&self) -> u32 {
-    self.version
+    VERSION_1
   }
 
   /// Returns the Destination Connection ID.
   #[inline]
   pub const fn dcid(&self) -> ConnectionId {
-    self.dcid
+    ConnectionId::from_valid_slice(long_dcid_slice(self.raw))
   }
 
   /// Returns the Source Connection ID.
   #[inline]
   pub const fn scid(&self) -> ConnectionId {
-    self.scid
+    ConnectionId::from_valid_slice(long_scid_slice(self.raw))
   }
 
   /// Returns the byte offset within [`raw`](Self::raw) where the Packet Number
@@ -398,37 +400,50 @@ impl<'a> ProtectedLong<'a> {
 }
 
 /// Step-1 decoded QUIC version 1 short-header (1-RTT) packet (RFC 9000 §17.3.1).
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[derive(Copy, Clone, Eq, PartialEq)]
 pub struct ProtectedShort<'a> {
-  first_byte: u8,
-  dcid: ConnectionId,
   protected_offset: usize,
   raw: &'a [u8],
+}
+
+impl fmt::Debug for ProtectedShort<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("ProtectedShort")
+      .field("first_byte", &self.first_byte())
+      .field("dcid", &self.dcid())
+      .field("protected_offset", &self.protected_offset)
+      .field("raw", &self.raw)
+      .finish()
+  }
 }
 
 impl<'a> ProtectedShort<'a> {
   /// Returns byte 0 as received on the wire.
   #[inline]
   pub const fn first_byte(&self) -> u8 {
-    self.first_byte
+    first_byte_of(self.raw)
   }
 
   /// Returns the Fixed Bit (`0x40`) without validating it.
   #[inline]
   pub const fn fixed_bit(&self) -> bool {
-    (self.first_byte & 0x40) != 0
+    (self.first_byte() & 0x40) != 0
   }
 
   /// Returns the latency Spin Bit (`0x20`, transmitted in the clear).
   #[inline]
   pub const fn spin_bit(&self) -> bool {
-    (self.first_byte & 0x20) != 0
+    (self.first_byte() & 0x20) != 0
   }
 
   /// Returns the Destination Connection ID.
   #[inline]
   pub const fn dcid(&self) -> ConnectionId {
-    self.dcid
+    ConnectionId::from_valid_slice(subslice(
+      self.raw,
+      1,
+      self.protected_offset.saturating_sub(1),
+    ))
   }
 
   /// Returns the byte offset within [`raw`](Self::raw) where the Packet Number
@@ -464,52 +479,62 @@ impl<'a> ProtectedShort<'a> {
 }
 
 /// Decoded QUIC version 1 Retry packet (RFC 9000 §17.2.5).
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[derive(Copy, Clone, Eq, PartialEq)]
 pub struct RetryPacket<'a> {
-  first_byte: u8,
-  version: u32,
-  dcid: ConnectionId,
-  scid: ConnectionId,
   token: &'a [u8],
   integrity_tag: &'a [u8; RETRY_INTEGRITY_TAG_LEN],
   raw: &'a [u8],
+}
+
+impl fmt::Debug for RetryPacket<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("RetryPacket")
+      .field("first_byte", &self.first_byte())
+      .field("version", &self.version())
+      .field("dcid", &self.dcid())
+      .field("scid", &self.scid())
+      .field("token", &self.token)
+      .field("integrity_tag", &self.integrity_tag)
+      .field("raw", &self.raw)
+      .finish()
+  }
 }
 
 impl<'a> RetryPacket<'a> {
   /// Returns byte 0 as received on the wire.
   #[inline]
   pub const fn first_byte(&self) -> u8 {
-    self.first_byte
+    first_byte_of(self.raw)
   }
 
   /// Returns the Fixed Bit (`0x40`) without validating it.
   #[inline]
   pub const fn fixed_bit(&self) -> bool {
-    (self.first_byte & 0x40) != 0
+    (self.first_byte() & 0x40) != 0
   }
 
   /// Returns the 4-bit Unused field (`first_byte & 0x0f`).
   #[inline]
   pub const fn unused_bits(&self) -> u8 {
-    self.first_byte & 0x0f
+    self.first_byte() & 0x0f
   }
 
   /// Returns the QUIC version field (`VERSION_1`).
   #[inline]
   pub const fn version(&self) -> u32 {
-    self.version
+    VERSION_1
   }
 
   /// Returns the Destination Connection ID.
   #[inline]
   pub const fn dcid(&self) -> ConnectionId {
-    self.dcid
+    ConnectionId::from_valid_slice(long_dcid_slice(self.raw))
   }
 
   /// Returns the Source Connection ID.
   #[inline]
   pub const fn scid(&self) -> ConnectionId {
-    self.scid
+    ConnectionId::from_valid_slice(long_scid_slice(self.raw))
   }
 
   /// Returns the non-empty Retry Token.
@@ -541,45 +566,69 @@ impl<'a> RetryPacket<'a> {
 /// Decoded Version Negotiation packet (RFC 8999 §6, RFC 9000 §17.2.1).
 ///
 /// Connection IDs are borrowed directly and may be up to 255 octets long.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[derive(Copy, Clone, Eq, PartialEq)]
 pub struct VersionNegotiationPacket<'a> {
-  first_byte: u8,
-  dcid: &'a [u8],
-  scid: &'a [u8],
-  versions_bytes: &'a [u8],
+  dcid_len: u8,
+  scid_len: u8,
   raw: &'a [u8],
+}
+
+impl fmt::Debug for VersionNegotiationPacket<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("VersionNegotiationPacket")
+      .field("first_byte", &self.first_byte())
+      .field("dcid", &self.dcid())
+      .field("scid", &self.scid())
+      .field("versions_bytes", &self.versions_bytes())
+      .field("raw", &self.raw)
+      .finish()
+  }
 }
 
 impl<'a> VersionNegotiationPacket<'a> {
   /// Returns byte 0 as received on the wire.
   #[inline]
   pub const fn first_byte(&self) -> u8 {
-    self.first_byte
+    first_byte_of(self.raw)
   }
 
   /// Returns the 7-bit Unused field (`first_byte & 0x7f`).
   #[inline]
   pub const fn unused_bits(&self) -> u8 {
-    self.first_byte & 0x7f
+    self.first_byte() & 0x7f
   }
 
   /// Returns the borrowed Destination Connection ID (`0..=255` octets).
   #[inline]
   pub const fn dcid(&self) -> &'a [u8] {
-    self.dcid
+    subslice(self.raw, 6, self.dcid_len as usize)
   }
 
   /// Returns the borrowed Source Connection ID (`0..=255` octets).
   #[inline]
   pub const fn scid(&self) -> &'a [u8] {
-    self.scid
+    subslice(
+      self.raw,
+      7usize.saturating_add(self.dcid_len as usize),
+      self.scid_len as usize,
+    )
+  }
+
+  #[inline]
+  const fn versions_bytes(&self) -> &'a [u8] {
+    tail_from(
+      self.raw,
+      7usize
+        .saturating_add(self.dcid_len as usize)
+        .saturating_add(self.scid_len as usize),
+    )
   }
 
   /// Returns an infallible iterator over the advertised 32-bit supported versions.
   #[inline]
   pub const fn supported_versions(&self) -> SupportedVersions<'a> {
     SupportedVersions {
-      bytes: self.versions_bytes,
+      bytes: self.versions_bytes(),
     }
   }
 
@@ -622,21 +671,32 @@ impl core::iter::FusedIterator for SupportedVersions<'_> {}
 ///
 /// Connection IDs are borrowed directly and may be up to 255 octets long so a
 /// server can construct a compliant Version Negotiation response.
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+#[derive(Copy, Clone, Eq, PartialEq)]
 pub struct UnknownVersionPacket<'a> {
-  first_byte: u8,
   version: u32,
-  dcid: &'a [u8],
-  scid: &'a [u8],
-  payload: &'a [u8],
+  dcid_len: u8,
+  scid_len: u8,
   raw: &'a [u8],
+}
+
+impl fmt::Debug for UnknownVersionPacket<'_> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("UnknownVersionPacket")
+      .field("first_byte", &self.first_byte())
+      .field("version", &self.version)
+      .field("dcid", &self.dcid())
+      .field("scid", &self.scid())
+      .field("payload", &self.payload())
+      .field("raw", &self.raw)
+      .finish()
+  }
 }
 
 impl<'a> UnknownVersionPacket<'a> {
   /// Returns byte 0 as received on the wire.
   #[inline]
   pub const fn first_byte(&self) -> u8 {
-    self.first_byte
+    first_byte_of(self.raw)
   }
 
   /// Returns the 32-bit version field.
@@ -648,19 +708,28 @@ impl<'a> UnknownVersionPacket<'a> {
   /// Returns the borrowed Destination Connection ID (`0..=255` octets).
   #[inline]
   pub const fn dcid(&self) -> &'a [u8] {
-    self.dcid
+    subslice(self.raw, 6, self.dcid_len as usize)
   }
 
   /// Returns the borrowed Source Connection ID (`0..=255` octets).
   #[inline]
   pub const fn scid(&self) -> &'a [u8] {
-    self.scid
+    subslice(
+      self.raw,
+      7usize.saturating_add(self.dcid_len as usize),
+      self.scid_len as usize,
+    )
   }
 
   /// Returns the version-specific data following the Source Connection ID.
   #[inline]
   pub const fn payload(&self) -> &'a [u8] {
-    self.payload
+    tail_from(
+      self.raw,
+      7usize
+        .saturating_add(self.dcid_len as usize)
+        .saturating_add(self.scid_len as usize),
+    )
   }
 
   /// Returns the entire raw packet slice.
@@ -733,6 +802,67 @@ impl<'a> UnprotectedHeader<'a> {
   #[inline]
   pub const fn payload(&self) -> &'a [u8] {
     self.payload
+  }
+}
+
+#[inline]
+const fn first_byte_of(raw: &[u8]) -> u8 {
+  match raw {
+    [b, ..] => *b,
+    [] => 0,
+  }
+}
+
+#[inline]
+const fn subslice(raw: &[u8], start: usize, len: usize) -> &[u8] {
+  let Some((_, rest)) = raw.split_at_checked(start) else {
+    return &[];
+  };
+  match rest.split_at_checked(len) {
+    Some((head, _)) => head,
+    None => &[],
+  }
+}
+
+#[inline]
+const fn tail_from(raw: &[u8], start: usize) -> &[u8] {
+  match raw.split_at_checked(start) {
+    Some((_, rest)) => rest,
+    None => &[],
+  }
+}
+
+#[inline]
+const fn long_dcid_slice(raw: &[u8]) -> &[u8] {
+  let Some((_, rest)) = raw.split_at_checked(5) else {
+    return &[];
+  };
+  let Some((&len, after_len)) = rest.split_first() else {
+    return &[];
+  };
+  match after_len.split_at_checked(len as usize) {
+    Some((cid, _)) => cid,
+    None => &[],
+  }
+}
+
+#[inline]
+const fn long_scid_slice(raw: &[u8]) -> &[u8] {
+  let Some((_, rest)) = raw.split_at_checked(5) else {
+    return &[];
+  };
+  let Some((&dcid_len, after_dlen)) = rest.split_first() else {
+    return &[];
+  };
+  let Some((_, after_dcid)) = after_dlen.split_at_checked(dcid_len as usize) else {
+    return &[];
+  };
+  let Some((&scid_len, after_slen)) = after_dcid.split_first() else {
+    return &[];
+  };
+  match after_slen.split_at_checked(scid_len as usize) {
+    Some((cid, _)) => cid,
+    None => &[],
   }
 }
 

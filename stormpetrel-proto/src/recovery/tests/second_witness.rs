@@ -652,9 +652,9 @@ fn witness_d1_initial_ack_delay() {
 
 /// D2a: Two ACK-only packets in flight; ACK acknowledges the first one alongside
 /// an earlier eliciting packet.
-/// Verbatim Appendix A.7 keeps every sent packet and samples RTT from the
-/// newly-acked largest packet; `Recovery` keeps only the newest ACK-only packet
-/// in `quiet`, so RTT is not sampled.
+/// With `QuietMarks` in Data space, `Recovery` retains spaced timestamps for
+/// earlier ACK-only packets and samples RTT = 20 ms just like verbatim
+/// Appendix A.7 (even after `pn 2` overwrote the single `quiet` slot).
 #[test]
 fn witness_d2a_two_ack_only_packets_overwrite_quiet() {
   let limits = Limits::new().with_congestion(CongestionAlgorithm::NewReno);
@@ -706,17 +706,16 @@ fn witness_d2a_two_ack_only_packets_overwrite_quiet() {
     .unwrap();
   model.on_ack_received(40 * MS, Space::Data, &[(0, 1)], 0, None, true);
 
-  // Verbatim Appendix A.7 samples RTT = 40 - 20 = 20 ms; Recovery forgot pn 1
-  // when pn 2 overwrote `quiet`, so smoothed_rtt stays at initial 333 ms.
+  // Both verbatim Appendix A.7 and Recovery (via QuietMarks) sample 20 ms.
   assert_eq!(model.smoothed_rtt, 20 * MS);
-  assert_eq!(rec.rtt(), Duration::from_millis(333));
+  assert_eq!(rec.rtt(), Duration::from_millis(20));
 }
 
 /// D2b: Late ACK acknowledging only the stored `quiet` (ACK-only) packet when
 /// `largest_acked` already sits higher.
-/// Verbatim Appendix A.7 sees non-empty `newly_acked_packets`, runs time-based
-/// loss detection (declaring pn 0 lost), and resets `pto_count = 0`; `Recovery`
-/// returns early because `!any_record_acked && !raised_largest`.
+/// Both verbatim Appendix A.7 and `Recovery` treat the newly acknowledged
+/// `quiet` packet as non-empty, run time-based loss detection (declaring pn 0
+/// lost), and reset `pto_count = 0`.
 #[test]
 fn witness_d2b_late_ack_of_quiet_packet_alone() {
   let limits = Limits::new().with_congestion(CongestionAlgorithm::NewReno);
@@ -787,11 +786,11 @@ fn witness_d2b_late_ack_of_quiet_packet_alone() {
   let (m_lost_raw, _) = model.on_ack_received(30 * MS, Space::Data, &[(1, 1)], 0, None, true);
   let m_lost = lost_in_flight_pns(&m_lost_raw);
 
-  // Verbatim Appendix A.7 declares pn 0 lost now; Recovery returned early.
+  // Both verbatim Appendix A.7 and Recovery declare pn 0 lost now.
   assert_eq!(m_lost, vec![0]);
-  assert!(r_lost.is_empty());
+  assert_eq!(r_lost, vec![0]);
   assert_eq!(model.bytes_in_flight, 0);
-  assert_eq!(rec.in_flight(), 1200);
+  assert_eq!(rec.in_flight(), 0);
 }
 
 /// D2c: An acknowledged ACK-only packet sitting between two lost eliciting
@@ -1194,13 +1193,14 @@ fn witness_d4_byte_counting_vs_appendix_b5_integer_division() {
   assert_eq!(rec.window(), 6_000);
 }
 
-/// D5: Full 32-packet ring + PTO probe eviction + `app_limited` stickiness.
+/// D5: Full 32-packet ring + PTO probe eviction + RFC 9002 §7.8 app-limited
+/// window hold.
 /// Verbatim RFC 9002 has an unbounded sent map. `Recovery` caps the ring at
-/// `max_packets_in_flight` (min 32): `room()` returns `Room::Full` (setting
-/// `app_limited = true`) and `probe()` evicts oldest packets as `Fate::Lost`
-/// without cutting `cwnd`. In addition, `room()` does not clear `app_limited`
-/// when returning `Room::Octets`, so `NewReno` stops growing `cwnd` until the
-/// sender hits `Room::Window` or `Room::Pace`.
+/// `max_packets_in_flight` (min 32): `room()` returns `Room::Full` (marking
+/// the sender app-limited) and `probe()` evicts oldest packets as `Fate::Lost`
+/// without cutting `cwnd`. Per RFC 9002 §7.8, the window stays held until the
+/// sender fills the congestion window (`Room::Window`) or hits the pacer
+/// (`Room::Pace`).
 #[test]
 fn witness_d5_full_ring_eviction_and_app_limited_stickiness() {
   let limits = Limits::new()
@@ -1267,8 +1267,9 @@ fn witness_d5_full_ring_eviction_and_app_limited_stickiness() {
   assert_eq!(model.cwnd_bc, 12_100);
 }
 
-/// D6: `new_path()` leaves stale `sp.loss_at` computed from the old path's RTT,
-/// and leaves old-path `sp.eliciting` / `sp.last_eliciting` active for PTO.
+/// D6: `new_path()` expires any running old-path `sp.loss_at` immediately at
+/// `last_now` so old-path packets are settled without waiting on the old path's
+/// RTT, while verbatim `on_new_path()` drops old-path records immediately.
 #[test]
 fn witness_d6_new_path_stale_loss_timer_and_old_pto() {
   let limits = Limits::new().with_congestion(CongestionAlgorithm::NewReno);
@@ -1308,19 +1309,19 @@ fn witness_d6_new_path_stale_loss_timer_and_old_pto() {
   assert_eq!(rec.deadline(&view), Some(Time::from_nanos(26_250_000)));
   assert_eq!(model.loss_detection_timer(&view), Some(26_250_000));
 
-  // Migrate to a new path at t = 26 ms: RTT resets to 333 ms (loss_delay = 374.625 ms).
+  // Migrate to a new path at t = 26 ms: RTT resets to 333 ms (loss_delay = 374.625 ms)
+  // and the running loss timer expires immediately at last_now (26 ms).
   rec.new_path();
   model.on_new_path();
   assert_eq!(rec.in_flight(), 0);
   assert_eq!(model.bytes_in_flight, 0);
 
-  // Recovery still returns the stale 26.25 ms timer from the old 10 ms path!
-  assert_eq!(rec.deadline(&view), Some(Time::from_nanos(26_250_000)));
+  assert_eq!(rec.deadline(&view), Some(Time::from_nanos(26 * MS)));
   assert_eq!(model.loss_detection_timer(&view), None);
 
-  // Firing at 26.25 ms declares nothing lost and reschedules to 15 + 374.625 = 389.625 ms.
+  // Firing at 26 ms recomputes under the new path's reset RTT (15 + 374.625 = 389.625 ms).
   let mut lost = Vec::new();
-  let owed = rec.handle_deadline(Time::from_nanos(26_250_000), &view, |pn, f| {
+  let owed = rec.handle_deadline(Time::from_nanos(26 * MS), &view, |pn, f| {
     if f == Fate::Lost {
       lost.push(pn);
     }
@@ -1527,6 +1528,71 @@ fn witness_padded_non_eliciting_packets_agree_exactly() {
   );
 }
 
+/// D10: A path probe acknowledged as `largest_acked` does not feed the active
+/// path's RTT estimator in `Recovery` (RFC 9000 §9.4), whereas verbatim
+/// Appendix A.7 updates RTT from any newly acknowledged largest packet.
+#[test]
+fn witness_path_probe_rtt_excluded() {
+  let limits = Limits::new().with_congestion(CongestionAlgorithm::NewReno);
+  let mut rec = Recovery::<u32>::new(true, limits);
+  let mut model = VerbatimRfc9002::new(true);
+
+  let data = Sent {
+    size: 1200,
+    eliciting: true,
+    padded: false,
+    ecn: false,
+    path_probe: false,
+  };
+  let probe = Sent {
+    size: 1200,
+    eliciting: true,
+    padded: false,
+    ecn: false,
+    path_probe: true,
+  };
+
+  assert!(rec.item(Space::Data, 0));
+  rec.sent(Time::from_nanos(0), Space::Data, data);
+  model.on_packet_sent(0, Space::Data, data);
+  let ack0 = encode_ack_buf(&[(0, 0)], None);
+  rec
+    .handle_ack(
+      Time::from_nanos(10 * MS),
+      Space::Data,
+      &decode_ack_buf(&ack0),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  model.on_ack_received(10 * MS, Space::Data, &[(0, 0)], 0, None, true);
+  assert_eq!(rec.rtt(), Duration::from_millis(10));
+  assert_eq!(model.smoothed_rtt, 10 * MS);
+
+  // Path probe over a 200 ms alternate path: Recovery keeps srtt at 10 ms while
+  // verbatim Appendix A.7 shifts srtt to (7 * 10 + 200) / 8 = 33.75 ms.
+  assert!(rec.item(Space::Data, 1));
+  rec.sent(Time::from_nanos(20 * MS), Space::Data, probe);
+  model.on_packet_sent(20 * MS, Space::Data, probe);
+  let ack1 = encode_ack_buf(&[(1, 1)], None);
+  rec
+    .handle_ack(
+      Time::from_nanos(220 * MS),
+      Space::Data,
+      &decode_ack_buf(&ack1),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  model.on_ack_received(220 * MS, Space::Data, &[(1, 1)], 0, None, true);
+  assert_eq!(rec.rtt(), Duration::from_millis(10));
+  assert_eq!(model.smoothed_rtt, 33_750_000);
+  assert_eq!(rec.in_flight(), 0);
+  assert_eq!(model.bytes_in_flight, 0);
+}
+
 // ── Layer B: Randomized differential witness with automatic shrinker ─────────
 
 #[derive(Clone, Debug)]
@@ -1572,6 +1638,7 @@ struct DivergenceFlags {
   new_path: bool,
   unconfirmed_pto: bool,
   ecn_unchanged_largest: bool,
+  path_probe_rtt: bool,
 }
 
 impl DivergenceFlags {
@@ -1583,6 +1650,7 @@ impl DivergenceFlags {
       || self.new_path
       || self.unconfirmed_pto
       || self.ecn_unchanged_largest
+      || self.path_probe_rtt
   }
 }
 
@@ -1604,6 +1672,7 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
   let mut keys = [true, true, true];
   let mut sent_pns: [Vec<u64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
   let mut quiet_pns: [Vec<u64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+  let mut probe_pns: [BTreeSet<u64>; 3] = [BTreeSet::new(), BTreeSet::new(), BTreeSet::new()];
   let mut marked_count = [0u64; 3];
   let mut acked_marked = [0u64; 3];
   let mut ecn_ect0 = [0u64; 3];
@@ -1644,6 +1713,9 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
           marked_count[space.index()] += 1;
         }
         sent_pns[space.index()].push(r_pn);
+        if info.path_probe {
+          probe_pns[space.index()].insert(r_pn);
+        }
         if !in_flight {
           quiet_pns[space.index()].push(r_pn);
           if quiet_pns[space.index()].len() > 1 {
@@ -1680,6 +1752,12 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
         let prev_largest = rec.largest_acked(*space);
         let new_largest = prev_largest.map_or(ack_largest, |p| p.max(ack_largest));
         let raised = prev_largest.is_none_or(|p| ack_largest > p);
+        if probe_pns[space.index()].contains(&ack_largest) {
+          flags.path_probe_rtt = true;
+        }
+        for &(lo, hi) in &ranges {
+          probe_pns[space.index()].retain(|&pn| pn < lo || pn > hi);
+        }
         if !quiet_pns[space.index()].is_empty() {
           let touches_quiet = chosen
             .iter()
@@ -1812,6 +1890,7 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
             model.on_space_discarded(sp);
             sent_pns[sp.index()].clear();
             quiet_pns[sp.index()].clear();
+            probe_pns[sp.index()].clear();
           }
         }
       }
@@ -1822,6 +1901,7 @@ fn replay_sequence(client: bool, max_pkts: usize, ops: &[Op]) -> ReplayOutcome {
         model.on_new_path();
         for sp in Space::ALL {
           quiet_pns[sp.index()].clear();
+          probe_pns[sp.index()].clear();
         }
       }
       Op::RoomCheck { dt_ns, space } => {

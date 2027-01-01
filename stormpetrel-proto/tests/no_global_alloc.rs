@@ -19,6 +19,8 @@ mod gate {
 
   std::thread_local! {
     static COUNTING_THIS_THREAD: Cell<bool> = const { Cell::new(false) };
+    static TRACK_LIVE_THIS_THREAD: Cell<bool> = const { Cell::new(false) };
+    static THREAD_LIVE_BYTES: Cell<isize> = const { Cell::new(0) };
   }
 
   #[inline]
@@ -30,28 +32,39 @@ mod gate {
     }
   }
 
+  #[inline]
+  fn record_live_delta(delta: isize) {
+    if TRACK_LIVE_THIS_THREAD.try_with(Cell::get).unwrap_or(false) {
+      let _ = THREAD_LIVE_BYTES.try_with(|c| c.set(c.get().saturating_add(delta)));
+    }
+  }
+
   // SAFETY: forwards every allocation call directly to `std::alloc::System`,
   // recording only an atomic counter when enabled on the test thread.
   unsafe impl GlobalAlloc for CountingGlobal {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
       record_if_counting();
+      record_live_delta(layout.size() as isize);
       // SAFETY: delegated to `System` with identical preconditions.
       unsafe { System.alloc(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+      record_live_delta(-(layout.size() as isize));
       // SAFETY: delegated to `System` with identical preconditions.
       unsafe { System.dealloc(ptr, layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
       record_if_counting();
+      record_live_delta(layout.size() as isize);
       // SAFETY: delegated to `System` with identical preconditions.
       unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
       record_if_counting();
+      record_live_delta((new_size as isize) - (layout.size() as isize));
       // SAFETY: delegated to `System` with identical preconditions.
       unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -238,5 +251,56 @@ mod gate {
     };
     assert!(stormpetrel_proto::__alloc_gate::probe_refuses_when_empty_ring_oom(empty_arena));
     assert_eq!(allocs.get(), 0);
+  }
+
+  #[test]
+  fn no_received_behind_the_handshake() {
+    let mut after_new = -1isize;
+    let mut after_initial = -1isize;
+    let mut after_handshake = -1isize;
+    let mut after_end_initial = -1isize;
+    let mut after_end_handshake = -1isize;
+    let mut after_queries = -1isize;
+
+    THREAD_LIVE_BYTES.with(|c| c.set(0));
+    TRACK_LIVE_THIS_THREAD.with(|c| c.set(true));
+
+    let res = stormpetrel_proto::__alloc_gate::exercise_no_received_behind_the_handshake(|stage| {
+      let live = THREAD_LIVE_BYTES.with(Cell::get);
+      match stage {
+        "after_new" => after_new = live,
+        "after_initial" => after_initial = live,
+        "after_handshake" => after_handshake = live,
+        "after_end_initial" => after_end_initial = live,
+        "after_end_handshake" => after_end_handshake = live,
+        "after_queries" => after_queries = live,
+        _ => {}
+      }
+    });
+
+    TRACK_LIVE_THIS_THREAD.with(|c| c.set(false));
+
+    res.expect("no_received_behind_the_handshake lifecycle succeeded");
+    assert_eq!(after_new, 0, "new_in must not allocate early Receipts");
+    assert!(
+      after_initial >= 1_000,
+      "first Initial packet must allocate 2-slot early Receipts block, saw {after_initial} B"
+    );
+    assert_eq!(
+      after_handshake, after_initial,
+      "Handshake must reuse already-allocated early Receipts block"
+    );
+    assert_eq!(
+      after_end_initial, after_initial,
+      "ending Initial keeps early block alive for Handshake"
+    );
+    assert_eq!(
+      after_end_handshake, 0,
+      "ending Handshake must release early Receipts block back to 0 live bytes, saw {after_end_handshake} B"
+    );
+    assert_eq!(
+      after_queries, 0,
+      "post-handshake queries on discarded spaces must allocate 0 bytes"
+    );
   }
 }

@@ -6,7 +6,7 @@ use std::alloc::Global;
 
 use crate::{
   cid::ConnectionId,
-connection::{config::Config, end::{End, Reason}, ids::{IdFrame, Ids}, parameters::{Eight, Seen, peers, remembered}, paths::{Origin, Outcome, Paths, Spot}, Path}, frame::{Frame, NewConnectionIdFrame, StreamDir, decode_frame}, endpoint::{table::{Added, TOKENS_EACH, Table}, Handle},
+connection::{config::Config, end::{End, Reason}, ids::{IdFrame, Ids}, parameters::{Eight, Seen, peers, remembered}, paths::{Origin, Outcome, Paths, Spot}, Path}, frame::{Frame, NewConnectionIdFrame, StreamDir, decode_frame}, endpoint::{table::{Added, TOKENS_EACH, Table}, attempts::{AttemptLimits, Attempts, First, Judged, judge, write_refusal}, used::{NoTokens, TwoPeriods, UsedTokens}, Handle}, error::TransportError,
   keys::{
     MAX_TOKEN_LEN, ResetToken, Token, TokenAges, TokenFor,
     hollow::{Hollow, HollowKeys},
@@ -1019,4 +1019,135 @@ pub fn table_packet_ops(
     _ => acc = acc.wrapping_add(u64::from(table.0.note(handle).unwrap_or(0))),
   }
   acc.wrapping_add(u64::from(table.0.live()))
+}
+
+/// Opaque pre-allocated `Attempts` wrapper constructed outside `#[no_panic]`
+/// shims and passed by mutable reference through `black_box`.
+pub struct NoPanicAttempts(Attempts<Global>);
+
+impl NoPanicAttempts {
+  /// Allocates a fixed-capacity `Attempts` queue outside the `#[no_panic]` shim.
+  pub fn new(attempts: u32, datagrams: u8, octets: usize) -> Option<Self> {
+    let limits = AttemptLimits::new()
+      .with_attempts(attempts)
+      .with_datagrams(datagrams)
+      .with_octets(octets);
+    Attempts::new_in(limits, Global).ok().map(Self)
+  }
+}
+
+/// Opaque pre-allocated `TwoPeriods` wrapper constructed outside `#[no_panic]`
+/// shims and passed by mutable reference through `black_box`.
+pub struct NoPanicTwoPeriods(TwoPeriods<Global>);
+
+impl NoPanicTwoPeriods {
+  /// Allocates a fixed-capacity `TwoPeriods` filter outside the `#[no_panic]` shim.
+  pub fn new(most: u32, period_secs: u64, key: [u8; 16]) -> Option<Self> {
+    TwoPeriods::new_in(most, Duration::from_secs(period_secs), key, Global)
+      .ok()
+      .map(Self)
+  }
+}
+
+/// Forwards to every post-construction `Attempts` method.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn attempts_packet_ops(
+  attempts: &mut NoPanicAttempts,
+  now_ns: u64,
+  local: SocketAddr,
+  peer: SocketAddr,
+  to_bytes: &[u8],
+  from_bytes: &[u8],
+  octets: usize,
+  slot: u32,
+  op: u8,
+) -> u64 {
+  let now = Time::from_nanos(now_ns);
+  let path = Path::new(local, peer);
+  let first = First {
+    to: ConnectionId::from_slice(to_bytes).unwrap_or_default(),
+    from: ConnectionId::from_slice(from_bytes).unwrap_or_default(),
+  };
+  let mut acc = u64::from(attempts.0.has_room(octets));
+  match op & 0x07 {
+    0 => {
+      let judged = match (op >> 3) & 3 {
+        0 => Judged::None,
+        1 => Judged::Validated { first_id: None },
+        2 => Judged::Validated {
+          first_id: Some(first.from),
+        },
+        _ => Judged::Invalid,
+      };
+      if let Some(s) = attempts.0.begin(
+        now,
+        1_700_000_000,
+        path,
+        first,
+        judged,
+        octets,
+        Handle::new(slot, 0),
+      ) {
+        acc = acc.wrapping_add(u64::from(s));
+      }
+    }
+    1 => acc = acc.wrapping_add(u64::from(attempts.0.more(slot, octets))),
+    2 => {
+      if let Some(v) = attempts.0.view(slot) {
+        acc = acc
+          .wrapping_add(u64::from(v.is_validated()))
+          .wrapping_add(u64::from(v.may_retry()))
+          .wrapping_add(v.octets() as u64);
+      }
+    }
+    3 => {
+      if let Some(a) = attempts.0.take(slot) {
+        acc = acc.wrapping_add(a.at().as_nanos());
+      }
+    }
+    4 => {
+      if let Some(h) = attempts.0.forget(slot) {
+        acc = acc.wrapping_add(u64::from(h.place()));
+      }
+    }
+    _ => {
+      if let Some(h) = attempts.0.expire(now) {
+        acc = acc.wrapping_add(u64::from(h.place()));
+      }
+    }
+  }
+  acc.wrapping_add(attempts.0.deadline().map_or(0, Time::as_nanos))
+}
+
+/// Forwards to `judge`, `TwoPeriods::take`, `NoTokens::take`, and `write_refusal`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn attempts_judge_and_refuse(
+  used: &mut NoPanicTwoPeriods,
+  token: &[u8],
+  from: SocketAddr,
+  to_bytes: &[u8],
+  from_bytes: &[u8],
+  now_ns: u64,
+  date: u64,
+  salt: [u8; 16],
+  out: &mut [u8],
+) -> usize {
+  let now = Time::from_nanos(now_ns);
+  let to = ConnectionId::from_slice(to_bytes).unwrap_or_default();
+  let client = ConnectionId::from_slice(from_bytes).unwrap_or_default();
+  let ages = TokenAges::new();
+  let j = judge(&Hollow, token, from, &to, now, date, ages, &mut used.0);
+  let j_code = match j {
+    Judged::None => 1usize,
+    Judged::Validated { first_id: None } => 2,
+    Judged::Validated { first_id: Some(_) } => 3,
+    Judged::Invalid => 4,
+  };
+  let t1 = usize::from(NoTokens.take(&salt, now));
+  let t2 = usize::from(used.0.take(&salt, now));
+  let first = First { to, from: client };
+  let rlen = write_refusal(&Hollow, &first, TransportError::ConnectionRefused, out);
+  j_code.wrapping_add(t1).wrapping_add(t2).wrapping_add(rlen)
 }

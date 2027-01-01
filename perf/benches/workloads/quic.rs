@@ -43,8 +43,8 @@ use std::hint::black_box;
 
 use stormpetrel_proto::{
   __bench::{
-    BenchEnd, BenchFullRing, BenchIds, BenchKeys, BenchPaths, BenchReceived, BenchRecovery,
-    BenchStreamRecv, BenchStreamSend, BenchTable,
+    BenchAttempts, BenchEnd, BenchFullRing, BenchIds, BenchKeys, BenchPaths, BenchReceived,
+    BenchRecovery, BenchStreamRecv, BenchStreamSend, BenchTable,
   },
   AckRange, ConnectionId, EncodedPacketNumber, EndpointRole, Frame, InitialHeader, LongHeader,
   LongHeaderKind, PacketNumberLen, ShortHeader, StreamFrame, TransportParameters,
@@ -568,5 +568,14 @@ pub(super) fn table_open_close_1000(n: usize, region: &mut Region<'_>) {
 
   region(&mut || {
     black_box(bench.run_open_close(black_box(n)));
+  });
+}
+
+pub(super) fn attempt_begin_take_1000(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchAttempts::new().expect("attempts bench");
+  assert!(bench.run_begin_take(4) > 0);
+
+  region(&mut || {
+    black_box(bench.run_begin_take(black_box(n)));
   });
 }

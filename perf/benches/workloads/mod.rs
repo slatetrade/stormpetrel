@@ -36,6 +36,8 @@ pub enum Family {
   Connection,
   /// Endpoint lookup and admission state machines.
   Endpoint,
+  /// Endpoint lookup and admission state machines.
+  Endpoint,
 }
 
 impl Family {
@@ -47,6 +49,7 @@ impl Family {
       Self::Streams => "streams",
       Self::Keys => "keys",
       Self::Connection => "connection",
+      Self::Endpoint => "endpoint",
       Self::Endpoint => "endpoint",
     }
   }
@@ -237,6 +240,13 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 500,
     hi: 1_000,
     run: quic::table_open_close_1000,
+  },
+  Workload {
+    name: "quic_attempt_begin_take_1000",
+    family: Family::Endpoint,
+    lo: 500,
+    hi: 1_000,
+    run: quic::attempt_begin_take_1000,
   },
 ];
 

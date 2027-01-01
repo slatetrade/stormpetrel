@@ -319,7 +319,7 @@ impl QuietMarks {
   }
 
   /// The time at which `number` left, or up to one spacing before it. For a number older than all
-  /// marks the time of the oldest one. `None` if there is none.
+  /// marks, the time of the oldest one once all sixteen are in use; `None` while fewer exist.
   #[inline]
   fn when(&self, number: u64) -> Option<Time> {
     let count = usize::from(self.len);
@@ -335,6 +335,11 @@ impl QuietMarks {
         return Some(at);
       }
       i = i.saturating_add(1);
+    }
+    // Older than every mark. Sixteen of them reach back two round trips, and then the oldest one is
+    // near enough. With fewer, the packet left before the first mark of this path: no sample.
+    if count < self.marks.len() {
+      return None;
     }
     let oldest = usize::from(self.next.wrapping_sub(self.len) & 15);
     self.marks.get(oldest).map(|&(_, at)| at)
@@ -874,7 +879,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
           if pkt.has(FLAG_ELICITING) {
             any_eliciting_acked = true;
           }
-          if pkt.has(FLAG_ECN) {
+          if pkt.has(FLAG_ECN) && pkt.has(FLAG_CURRENT_PATH) {
             newly_acked_marked = newly_acked_marked.saturating_add(1);
           }
           if pkt.has(FLAG_CURRENT_PATH) {
@@ -974,7 +979,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       sp.loss_at = None;
       for &pkt_idx in waiting.get(..waiting_len).unwrap_or(&[]) {
         if let Some(&pkt) = sp.packets.get(pkt_idx) {
-          if now.since(pkt.at) >= loss_delay {
+          if is_late(pkt, now, loss_delay) {
             if let Some(slot) = sp.packets.get_mut(pkt_idx) {
               slot.flags |= FLAG_JUST_LOST;
             }
@@ -1386,7 +1391,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
         };
         if !pkt.has(FLAG_SETTLED) {
           let by_pkt = largest >= pkt.number.saturating_add(PACKET_THRESHOLD);
-          let by_time = now.since(pkt.at) >= loss_delay;
+          let by_time = is_late(pkt, now, loss_delay);
           if by_pkt || by_time {
             if let Some(slot) = sp.packets.get_mut(idx) {
               slot.flags |= FLAG_JUST_LOST;
@@ -1695,6 +1700,13 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     }
     self.reset_path_state();
   }
+}
+
+/// A packet of a path that was left is not waited for: the round trip of this path says nothing
+/// about it.
+#[inline]
+fn is_late(pkt: Packet, now: Time, loss_delay: Duration) -> bool {
+  !pkt.has(FLAG_CURRENT_PATH) || now.since(pkt.at) >= loss_delay
 }
 
 #[inline]

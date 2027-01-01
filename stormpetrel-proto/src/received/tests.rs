@@ -1,4 +1,5 @@
 use core::time::Duration;
+use std::{collections::BTreeSet, vec::Vec};
 
 use crate::{
   frame::{Frame, decode_frame},
@@ -100,7 +101,13 @@ fn evicts_33rd_range_and_raises_floor() {
 fn ack_acked_stops_reacknowledging_without_turning_holes_into_duplicates() {
   let mut rx = Received::new(Space::Data);
   let t0 = Time::from_nanos(0);
-  for n in [10u64, 11, 12, 15, 16, 20] {
+  let mut buf = [0u8; 64];
+  for n in [10u64, 11, 12, 15] {
+    assert!(rx.insert(t0, n, true, EcnCodepoint::NotEct));
+  }
+  let (_, first_largest) = rx.write(t0, 64, &mut buf).unwrap();
+  assert_eq!(first_largest, 15);
+  for n in [16u64, 20] {
     assert!(rx.insert(t0, n, true, EcnCodepoint::NotEct));
   }
   assert_eq!(rx.range_count(), 3);
@@ -119,13 +126,12 @@ fn ack_acked_stops_reacknowledging_without_turning_holes_into_duplicates() {
   }
   assert!(rx.is_new(17));
 
-  let mut buf = [0u8; 64];
   let (len, largest) = rx.write(t0, 64, &mut buf).unwrap();
   assert_eq!(largest, 20);
   let (_, Frame::Ack(ack)) = decode_frame(&buf[..len]).unwrap() else {
     panic!("expected ACK");
   };
-  let ranges: std::vec::Vec<_> = ack.ranges().collect();
+  let ranges: Vec<_> = ack.ranges().collect();
   assert_eq!(
     ranges,
     [
@@ -179,20 +185,34 @@ fn two_paths_10ms_and_60ms_accepts_late_challenge_after_ack_acked() {
   assert_eq!(rx.settled(), 21);
 
   // At t=40 ms, pn 5 arrives over the 60 ms path: must be accepted as new,
-  // and any subsequent copy of pn 5 must be rejected as a duplicate.
+  // acknowledged in the frame written behind it, and rejected on replay.
+  let t_late = Time::from_nanos(40 * MS);
   assert!(rx.is_new(5));
-  assert!(rx.insert(Time::from_nanos(40 * MS), 5, true, EcnCodepoint::NotEct));
+  assert!(rx.insert(t_late, 5, true, EcnCodepoint::NotEct));
   assert!(!rx.is_new(5));
+  assert!(rx.should_ack(t_late));
+  let (len, _) = rx
+    .write(t_late, 64, &mut buf)
+    .expect("write ACK for late 5");
+  let (_, Frame::Ack(ack)) = decode_frame(&buf[..len]).unwrap() else {
+    panic!("expected ACK");
+  };
+  assert!(
+    ack.ranges().any(|r| r.smallest() <= 5 && 5 <= r.largest()),
+    "ACK frame behind late pn 5 must name 5"
+  );
 }
 
 #[test]
 fn thirty_one_unfilled_holes_never_raise_floor_until_32nd() {
   let mut rx = Received::new(Space::Data);
   let t0 = Time::from_nanos(1_000);
+  let mut buf = [0u8; 128];
   // 32 disjoint singletons (0, 2, 4, ..., 62) create 31 unfilled holes (1, 3, ..., 61).
   for i in 0..32u64 {
     assert!(rx.insert(t0, i * 2, true, EcnCodepoint::NotEct));
   }
+  let _ = rx.write(t0, 128, &mut buf).unwrap();
   rx.ack_acked(62);
   assert_eq!(rx.range_count(), 32);
   assert_eq!(rx.floor(), 0);
@@ -206,8 +226,111 @@ fn thirty_one_unfilled_holes_never_raise_floor_until_32nd() {
   assert_eq!(rx.floor(), 1);
   assert!(!rx.is_new(0));
   assert!(rx.is_new(1));
+  let _ = rx.write(t0, 128, &mut buf).unwrap();
   rx.ack_acked(64);
   assert_eq!(rx.floor(), 1);
+}
+
+#[test]
+fn every_eliciting_packet_is_acknowledged_at_least_once() {
+  #[cfg(miri)]
+  const SEEDS: u64 = 16;
+  #[cfg(not(miri))]
+  const SEEDS: u64 = 400;
+
+  let next_u64 = |state: &mut u64| -> u64 {
+    *state = state
+      .wrapping_mul(6_364_136_223_846_793_005)
+      .wrapping_add(1_442_695_040_888_963_407);
+    *state
+  };
+
+  for seed in 0..SEEDS {
+    let mut rng = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    let mut rx = Received::new(Space::Data);
+    let mut now = Time::from_nanos(0);
+    let mut unacked: BTreeSet<u64> = BTreeSet::new();
+    let mut sent_acks: Vec<u64> = Vec::new();
+    let mut last_fit_all = true;
+    let mut buf = [0u8; 64];
+    let mut full_buf = [0u8; 256];
+
+    for _step in 0..120 {
+      let r = next_u64(&mut rng);
+      now = now.saturating_add(Duration::from_millis((r & 31) + 1));
+
+      match (r >> 8) % 6 {
+        // Single arrival in any order.
+        0 | 1 => {
+          let pn = (next_u64(&mut rng) >> 16) % 56;
+          let eliciting = (next_u64(&mut rng) & 3) != 0;
+          if rx.insert(now, pn, eliciting, EcnCodepoint::NotEct) && eliciting {
+            unacked.insert(pn);
+          }
+        }
+        // Two arrivals in front of one write.
+        2 => {
+          for _ in 0..2 {
+            let pn = (next_u64(&mut rng) >> 16) % 56;
+            let eliciting = (next_u64(&mut rng) & 3) != 0;
+            if rx.insert(now, pn, eliciting, EcnCodepoint::NotEct) && eliciting {
+              unacked.insert(pn);
+            }
+          }
+        }
+        // Write an ACK frame with 20..=64 octets of room.
+        3 | 4 => {
+          let room = 20 + ((next_u64(&mut rng) >> 16) as usize % 45);
+          let full_len = rx.clone().write(now, 256, &mut full_buf).map(|(n, _)| n);
+          if let Some((written, largest)) = rx.write(now, room, &mut buf) {
+            last_fit_all = full_len == Some(written);
+            let (_, Frame::Ack(ack)) = decode_frame(&buf[..written]).unwrap() else {
+              panic!("expected ACK frame");
+            };
+            for range in ack.ranges() {
+              unacked.retain(|&n| n < range.smallest() || n > range.largest());
+            }
+            sent_acks.push(largest);
+          }
+        }
+        // Acknowledge any earlier written ACK frame.
+        _ => {
+          if !sent_acks.is_empty() {
+            let idx = (next_u64(&mut rng) >> 16) as usize % sent_acks.len();
+            let largest = sent_acks[idx];
+            rx.ack_acked(largest);
+          }
+        }
+      }
+
+      #[cfg(feature = "simulation")]
+      rx.check().unwrap();
+
+      if rx.ack_deadline().is_none() && !rx.should_ack(now) && last_fit_all {
+        assert!(
+          unacked.is_empty(),
+          "seed {seed}: unacknowledged eliciting packets remain: {unacked:?}"
+        );
+      }
+    }
+
+    // Flush any remaining delayed or truncated ACK with full room.
+    now = now.saturating_add(DEFAULT_MAX_ACK_DELAY);
+    if (rx.should_ack(now) || !last_fit_all)
+      && let Some((written, _)) = rx.write(now, 256, &mut full_buf)
+    {
+      let (_, Frame::Ack(ack)) = decode_frame(&full_buf[..written]).unwrap() else {
+        panic!("expected ACK frame");
+      };
+      for range in ack.ranges() {
+        unacked.retain(|&n| n < range.smallest() || n > range.largest());
+      }
+    }
+    assert!(
+      unacked.is_empty(),
+      "seed {seed}: unacknowledged eliciting packets after flush: {unacked:?}"
+    );
+  }
 }
 
 #[test]
@@ -342,5 +465,14 @@ fn simulation_check_detects_corrupted_received_state() {
   assert!(
     rx3.check().is_err(),
     "settled past largest_seen + 1 must fail check()"
+  );
+
+  let mut rx4 = Received::new(Space::Data);
+  rx4.largest_seen = Some(10);
+  rx4.settled = 6;
+  rx4.unsent = 5;
+  assert!(
+    rx4.check().is_err(),
+    "settled past unsent must fail check()"
   );
 }

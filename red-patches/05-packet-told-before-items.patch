@@ -1,0 +1,20 @@
+diff --git a/stormpetrel-proto/src/recovery/mod.rs b/stormpetrel-proto/src/recovery/mod.rs
+index b69b500..62e873c 100644
+--- a/stormpetrel-proto/src/recovery/mod.rs
++++ b/stormpetrel-proto/src/recovery/mod.rs
+@@ -1283,7 +1283,6 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
+         if pkt.has(FLAG_JUST_ACKED) {
+           {
+             let sp = self.space_mut(space);
+-            sp.settle_packet_items(pkt, Fate::Acked, &mut settle);
+             settle.packet(Settled {
+               space,
+               number: pkt.number,
+@@ -1292,6 +1291,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
+               path_probe: pkt.has(FLAG_PATH_PROBE),
+               fate: Fate::Acked,
+             });
++            sp.settle_packet_items(pkt, Fate::Acked, &mut settle);
+             if let Some(slot) = sp.packets.get_mut(idx) {
+               slot.items = 0;
+               slot.flags = (slot.flags & !FLAG_JUST_ACKED) | FLAG_SETTLED;

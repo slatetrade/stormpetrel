@@ -1,0 +1,38 @@
+diff --git a/stormpetrel-proto/src/recovery/mod.rs b/stormpetrel-proto/src/recovery/mod.rs
+index b69b500..232b962 100644
+--- a/stormpetrel-proto/src/recovery/mod.rs
++++ b/stormpetrel-proto/src/recovery/mod.rs
+@@ -921,16 +921,6 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
+       }
+       if !front.has(FLAG_SETTLED) {
+         sp.settle_packet_items(front, Fate::Lost, &mut settle);
+-        if front.has(FLAG_PATH_PROBE) {
+-          settle.packet(Settled {
+-            space,
+-            number: front.number,
+-            at: front.at,
+-            size: front.size,
+-            path_probe: true,
+-            fate: Fate::Lost,
+-          });
+-        }
+         if let Some(slot) = sp.packets.get_mut(0) {
+           slot.items = 0;
+           slot.flags |= FLAG_SETTLED;
+@@ -965,16 +955,6 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
+       };
+       if !front.has(FLAG_SETTLED) {
+         sp.settle_packet_items(front, Fate::Lost, &mut settle);
+-        if front.has(FLAG_PATH_PROBE) {
+-          settle.packet(Settled {
+-            space,
+-            number: front.number,
+-            at: front.at,
+-            size: front.size,
+-            path_probe: true,
+-            fate: Fate::Lost,
+-          });
+-        }
+         if let Some(slot) = sp.packets.get_mut(0) {
+           slot.items = 0;
+           slot.flags |= FLAG_SETTLED;

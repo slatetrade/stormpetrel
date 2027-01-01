@@ -1,0 +1,13 @@
+diff --git a/stormpetrel-proto/src/received/mod.rs b/stormpetrel-proto/src/received/mod.rs
+index eac8b18..31f8144 100644
+--- a/stormpetrel-proto/src/received/mod.rs
++++ b/stormpetrel-proto/src/received/mod.rs
+@@ -686,7 +686,7 @@ impl Received {
+     let mut w_largest = plan.w_largest;
+     let mut total = plan.total;
+ 
+-    if total < least {
++    if total < least && plan.w_delay <= 1 {
+       let mut found: Option<(usize, usize, usize, usize)> = None;
+       'search: for wl in [1usize, 2, 4, 8] {
+         if wl < plan.w_largest {

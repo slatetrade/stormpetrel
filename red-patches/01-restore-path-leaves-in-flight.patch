@@ -1,0 +1,12 @@
+diff --git a/stormpetrel-proto/src/recovery/mod.rs b/stormpetrel-proto/src/recovery/mod.rs
+index b69b500..9dc0cb5 100644
+--- a/stormpetrel-proto/src/recovery/mod.rs
++++ b/stormpetrel-proto/src/recovery/mod.rs
+@@ -1868,7 +1868,6 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
+   pub(crate) fn restore_path(&mut self, now: Time, state: PathState) {
+     self.record_now(now);
+     self.retire_current_path();
+-    self.in_flight = 0;
+     self.round_start = None;
+     self.most_in_flight = 0;
+     self.prev_most_in_flight = 0;

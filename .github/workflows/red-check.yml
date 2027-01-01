@@ -1,0 +1,56 @@
+name: Red check
+
+on:
+  push:
+    branches:
+      - 'try/red-check-*'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  red-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check-test
+      - name: Verify clean head is green
+        run: |
+          cargo test -p stormpetrel-proto --all-features --lib -- recovery::tests::calls received::tests limits::tests
+          cargo test -p stormpetrel-proto --all-features --test no_global_alloc
+      - name: Apply each mistake patch one by one and confirm red
+        shell: bash
+        run: |
+          set -uo pipefail
+          failed=0
+          for patch in red-patches/*.patch; do
+            echo "::group::$patch"
+            git apply "$patch"
+            out=$(mktemp)
+            set +e
+            cargo test -p stormpetrel-proto --all-features --lib --no-fail-fast -- recovery::tests::calls received::tests limits::tests >"$out" 2>&1
+            rc1=$?
+            cargo test -p stormpetrel-proto --all-features --test no_global_alloc --no-fail-fast >>"$out" 2>&1
+            rc2=$?
+            set -e
+            git apply -R "$patch"
+            if [ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ]; then
+              echo "::error::$patch STAYED GREEN (no test failed)"
+              failed=1
+            else
+              echo "RED OK ($patch):"
+              grep -E 'test .* FAILED' "$out" || tail -n 30 "$out"
+            fi
+            rm -f "$out"
+            echo "::endgroup::"
+          done
+          exit "$failed"

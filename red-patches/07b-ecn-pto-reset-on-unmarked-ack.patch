@@ -1,0 +1,13 @@
+diff --git a/stormpetrel-proto/src/recovery/mod.rs b/stormpetrel-proto/src/recovery/mod.rs
+index b69b500..b7c6070 100644
+--- a/stormpetrel-proto/src/recovery/mod.rs
++++ b/stormpetrel-proto/src/recovery/mod.rs
+@@ -1226,7 +1226,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
+       };
+       self.process_ecn(eff_now, space, ack.ecn(), newly_acked_marked, ecn_sent_at);
+     }
+-    if self.ecn_capable && newly_acked_marked > 0 {
++    if self.ecn_capable {
+       self.ecn_pto_count = 0;
+     }
+ 

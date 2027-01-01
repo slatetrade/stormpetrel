@@ -1,0 +1,16 @@
+diff --git a/stormpetrel-proto/src/recovery/mod.rs b/stormpetrel-proto/src/recovery/mod.rs
+index b69b500..44816ab 100644
+--- a/stormpetrel-proto/src/recovery/mod.rs
++++ b/stormpetrel-proto/src/recovery/mod.rs
+@@ -1211,9 +1211,9 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
+     if let Some((sent_at, current_path)) = largest_newly_acked_at
+       && current_path
+       && any_eliciting_acked
+-      && now > sent_at
++      && eff_now > sent_at
+     {
+-      self.update_rtt(eff_now, space, now.since(sent_at), delay, confirmed);
++      self.update_rtt(eff_now, space, eff_now.since(sent_at), delay, confirmed);
+     }
+ 
+     // 4. ECN validation (RFC 9000 §13.4.2), only when largest_acked rose.

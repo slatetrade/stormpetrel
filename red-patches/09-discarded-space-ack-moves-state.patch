@@ -1,0 +1,14 @@
+diff --git a/stormpetrel-proto/src/recovery/mod.rs b/stormpetrel-proto/src/recovery/mod.rs
+index b69b500..a184e49 100644
+--- a/stormpetrel-proto/src/recovery/mod.rs
++++ b/stormpetrel-proto/src/recovery/mod.rs
+@@ -1059,9 +1059,6 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
+     confirmed: bool,
+     mut settle: impl Settle<T>,
+   ) -> Result<(), TransportError> {
+-    if self.space(space).discarded {
+-      return Ok(());
+-    }
+     self.record_now(now);
+     let eff_now = self.last_now.unwrap_or(now);
+ 

@@ -1,0 +1,13 @@
+diff --git a/stormpetrel-proto/src/limits/mod.rs b/stormpetrel-proto/src/limits/mod.rs
+index d51b0b0..f336b57 100644
+--- a/stormpetrel-proto/src/limits/mod.rs
++++ b/stormpetrel-proto/src/limits/mod.rs
+@@ -451,7 +451,7 @@ impl Limits {
+   #[cfg_attr(docsrs, doc(cfg(any(feature = "alloc", feature = "std"))))]
+   #[inline]
+   pub const fn max_memory(&self) -> Reserved {
+-    let rec = self.recovery_memory::<[u8; MAX_ITEM_BYTES]>();
++    let rec = self.recovery_memory::<crate::stream::types::Item>();
+     crate::stream::streams_memory::<[usize; 4]>(self, rec)
+   }
+ }

@@ -1,0 +1,13 @@
+diff --git a/stormpetrel-proto/src/recovery/mod.rs b/stormpetrel-proto/src/recovery/mod.rs
+index b69b500..a79a16a 100644
+--- a/stormpetrel-proto/src/recovery/mod.rs
++++ b/stormpetrel-proto/src/recovery/mod.rs
+@@ -1684,7 +1684,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
+     {
+       self.marks |= MARK_RECOVERY_PTO_FIRED;
+     }
+-    if self.ecn_capable && self.ecn_marked_on_path {
++    if self.ecn_capable && self.ecn_marked_on_path && !self.ecn_validated {
+       self.ecn_pto_count = self.ecn_pto_count.saturating_add(1);
+       if self.ecn_pto_count >= ECN_MAX_PTOS_WITHOUT_ACK {
+         self.ecn_capable = false;

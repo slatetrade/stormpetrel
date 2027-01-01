@@ -49,7 +49,7 @@ for patch in "${patches[@]}"; do
 
   log="$(mktemp)"
   set +e
-  RUSTFLAGS="" cargo test -p stormpetrel-proto --all-features --lib "$@" -- "$filter" --no-fail-fast >"$log" 2>&1
+  RUSTFLAGS="" cargo test -p stormpetrel-proto --all-features --lib --no-fail-fast "$@" -- "$filter" >"$log" 2>&1
   rc=$?
   set -e
 

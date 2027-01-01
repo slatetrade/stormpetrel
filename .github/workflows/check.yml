@@ -137,7 +137,9 @@ jobs:
         env:
           RUSTFLAGS: ''
         shell: bash
-        run: cargo test --release --manifest-path against/Cargo.toml -- --test-threads=1 --nocapture
+        run: |
+          cargo test --release --manifest-path against/Cargo.toml -- --test-threads=1 --nocapture
+          cargo run --release --manifest-path against/Cargo.toml --bin bad_lines
 
   fuzz:
     name: fuzz ${{ inputs.ref }} ${{ inputs.fuzz }}

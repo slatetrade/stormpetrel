@@ -473,8 +473,8 @@ pub(crate) fn encode_frame(frame: &Frame<'_>, out: &mut [u8]) -> Result<usize, F
     }
     Frame::MaxStreams(f) => {
       let ty = match f.dir() {
-        StreamDir::Bidi => 0x12,
-        StreamDir::Uni => 0x13,
+        StreamDir::Bidi => 0x13,
+        StreamDir::Uni => 0x12,
       };
       put_u8(&mut cursor, ty);
       put_varint(&mut cursor, f.max_streams());

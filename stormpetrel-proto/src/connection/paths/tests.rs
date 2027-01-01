@@ -1013,6 +1013,48 @@ fn client_local_changed_drops_queued_answers_from_former_local_address() {
 }
 
 #[test]
+fn path_challenge_retransmit_span_is_at_least_pto() {
+  let p_a = p(1, 443, 2, 5000);
+  let p_b = p(1, 443, 3, 5001);
+  let active_pto = ms(250);
+  let initial_pto = ms(1_000);
+  let span = active_pto.max(initial_pto);
+
+  let mut s = Paths::new(false, true, p_a, true);
+  s.confirmed();
+  s.moved(t_ms(0), &p_b, 1_200, 1, span);
+
+  // First challenges are due immediately on both InUse and Last.
+  assert!(s.owes_question(t_ms(0), Spot::InUse));
+  assert!(s.owes_question(t_ms(0), Spot::Last));
+  s.asked(t_ms(0), Spot::InUse, [1; 8], true);
+  s.asked(t_ms(0), Spot::Last, [10; 8], true);
+
+  // Retransmission interval must not be shorter than span = max(active_pto, initial_pto).
+  assert_eq!(s.deadline(), Some(t_ms(1_000)));
+  assert!(!s.owes_question(t_ms(250), Spot::InUse));
+  assert!(!s.owes_question(t_ms(999), Spot::InUse));
+  assert!(!s.owes_question(t_ms(999), Spot::Last));
+  assert!(s.owes_question(t_ms(1_000), Spot::InUse));
+  assert!(s.owes_question(t_ms(1_000), Spot::Last));
+
+  s.asked(t_ms(1_000), Spot::InUse, [2; 8], true);
+  s.asked(t_ms(1_000), Spot::Last, [11; 8], true);
+  assert_eq!(s.deadline(), Some(t_ms(2_000)));
+  assert!(!s.owes_question(t_ms(1_999), Spot::InUse));
+  assert!(!s.owes_question(t_ms(1_999), Spot::Last));
+  assert!(s.owes_question(t_ms(2_000), Spot::InUse));
+  assert!(s.owes_question(t_ms(2_000), Spot::Last));
+
+  s.asked(t_ms(2_000), Spot::InUse, [3; 8], true);
+  s.asked(t_ms(2_000), Spot::Last, [12; 8], true);
+  assert_eq!(s.deadline(), Some(t_ms(3_000)));
+  assert_eq!(s.handle_deadline(t_ms(2_999)), Outcome::Nothing);
+  assert!(!s.owes_question(t_ms(2_999), Spot::InUse));
+  check_ok(&s);
+}
+
+#[test]
 fn mistake_12a_answer_forgetting_last_reports_flag_and_gone_in_use_first() {
   let p_a = p(1, 443, 2, 5000);
   let p_b = p(1, 443, 3, 5001);

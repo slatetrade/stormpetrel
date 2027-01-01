@@ -439,7 +439,7 @@ impl<B, A: Allocator> Streams<B, A> {
     {
       return Err(TransportError::FlowControlError);
     }
-    if (s.recv.final_size.is_some() && s.recv.ready >= fs) || s.peer_reset {
+    if s.recv_ended || (s.recv.final_size.is_some() && s.recv.ready >= fs) || s.peer_reset {
       return Ok(());
     }
     self.conn_recv_highest = self.conn_recv_highest.saturating_add(delta);

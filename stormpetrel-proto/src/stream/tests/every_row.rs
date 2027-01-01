@@ -1658,3 +1658,36 @@ fn crypto_large_flight_257_items_all_lost_and_200kb_in_70_octet_packets() {
     p2.check().unwrap();
   }
 }
+
+#[test]
+fn reset_stream_after_stopped_recv_ended_validates_final_size_and_emits_no_event() {
+  let limits = Limits::new().with_max_peer_bidi_streams(4);
+  let mut s: Streams<Vec<u8>, Global> = Streams::with_reserved(false, limits, Global).unwrap();
+  let id = StreamId::new(0).unwrap();
+
+  // Peer sends FIN at offset 10 before bytes 0..10 arrive -> final_size = Some(10), ready = 0.
+  let fin = StreamFrame::new(id.get(), 10, &[], true).unwrap();
+  s.receive(&fin, |_| 0).unwrap();
+  assert!(s.stop(id, 7));
+
+  // Subsequent STREAM frame marks recv_ended = true once stopped_locally && final_size.is_some().
+  let body = StreamFrame::new(id.get(), 0, b"a", false).unwrap();
+  s.receive(&body, |_| 0).unwrap();
+  assert!(s.inspect_stream(id).unwrap().recv_ended);
+  assert!(!s.stop(id, 8));
+  let _ = drain_events(&mut s);
+
+  // A mismatched final_size is still a protocol fault even after recv_ended.
+  let bad_reset = ResetStreamFrame::new(id.get(), 9, 11).unwrap();
+  assert_eq!(
+    s.handle_reset_stream(&bad_reset),
+    Err(TransportError::FinalSizeError)
+  );
+
+  // A matching RESET_STREAM is silently ignored and emits no Reset event.
+  let reset = ResetStreamFrame::new(id.get(), 9, 10).unwrap();
+  s.handle_reset_stream(&reset).unwrap();
+  assert!(s.poll_event().is_none());
+  #[cfg(feature = "simulation")]
+  s.check().unwrap();
+}

@@ -326,10 +326,11 @@ impl Undo {
     }
   }
 
-  /// Saves the pre-cut controller snapshot if none is currently kept.
+  /// Saves the pre-cut controller snapshot if none is currently kept and at
+  /// least one lost packet is tracked.
   #[inline]
   pub(super) fn cut(&mut self, before: Congestion) {
-    if self.kept.is_none() {
+    if self.active != 0 && self.kept.is_none() {
       self.kept = Some(before);
     }
   }
@@ -344,7 +345,7 @@ impl Undo {
   /// Clears all tracked lost bits and any saved controller snapshot.
   #[inline]
   pub(super) fn clear(&mut self) {
-    if self.active != 0 || self.kept.is_some() {
+    if self.active != 0 {
       self.clear_active();
     }
   }

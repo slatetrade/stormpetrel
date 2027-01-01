@@ -146,14 +146,21 @@ pub fn fuzz_recovery(data: &[u8]) -> Result<(), &'static str> {
         let in_flight = eliciting || padded;
         if in_flight {
           if item_count == 0 {
-            let _ = rec.room(now, sp, confirmed);
+            if matches!(rec.room(now, sp, confirmed), Room::Full) {
+              continue;
+            }
           } else {
+            let mut accepted = 0usize;
             for _ in 0..item_count {
               let id = next_item;
               if rec.item(sp, id) {
                 next_item = next_item.saturating_add(1);
+                accepted = accepted.saturating_add(1);
                 tracker.live_items.insert(id);
               }
+            }
+            if accepted == 0 && matches!(rec.room(now, sp, confirmed), Room::Full) {
+              continue;
             }
           }
         }

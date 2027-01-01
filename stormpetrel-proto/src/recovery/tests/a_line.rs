@@ -352,3 +352,175 @@ fn a_line_newreno_random_loss_matches_mathis_formula_within_30_percent() {
     );
   }
 }
+
+/// Simulates the receiving side of a long answer: ACK-only packets leave every
+/// `gap_ns` while `MAX_DATA` leaves twice per round trip, and the peer's ACKs
+/// arrive one `line_ns` later naming the newest ACK-only packet it had seen.
+fn run_receiving_side(
+  initial_rtt_ms: u64,
+  line_ms: u64,
+  gap_ns: u64,
+  target_samples: usize,
+) -> (Duration, Duration, Duration) {
+  let mut rec = Recovery::<u32>::new(true, Limits::new());
+  rec.set_peer_max_ack_delay(Duration::from_millis(25));
+
+  // Establish initial RTT (handshake or prior steady path).
+  let init_ns = initial_rtt_ms * MS;
+  let init_rounds = if initial_rtt_ms < line_ms {
+    20u64
+  } else {
+    1u64
+  };
+  let mut now_ns = 10 * MS;
+  for _ in 0..init_rounds {
+    assert!(matches!(
+      rec.room(Time::from_nanos(now_ns), Space::Data, true),
+      Room::Octets(_)
+    ));
+    let pn = rec.sent(
+      Time::from_nanos(now_ns),
+      Space::Data,
+      Sent {
+        size: 1_200,
+        eliciting: true,
+        padded: false,
+        ecn: false,
+        path_probe: false,
+      },
+    );
+    now_ns += init_ns;
+    let ack_buf = super::encode_ack_buf(&[(pn, pn)], None);
+    rec
+      .handle_ack(
+        Time::from_nanos(now_ns),
+        Space::Data,
+        &super::decode_ack_buf(&ack_buf),
+        Duration::ZERO,
+        true,
+        |_, _| {},
+      )
+      .expect("init ack");
+    now_ns += MS;
+  }
+
+  let line_ns = line_ms * MS;
+  let max_data_period = line_ns / 2;
+  let mut next_max = now_ns;
+  let mut pending: std::collections::VecDeque<(u64, u64, u64)> = std::collections::VecDeque::new();
+  let mut samples = 0usize;
+
+  while samples < target_samples {
+    now_ns += gap_ns;
+    let now = Time::from_nanos(now_ns);
+    let q_pn = rec.sent(
+      now,
+      Space::Data,
+      Sent {
+        size: 40,
+        eliciting: false,
+        padded: false,
+        ecn: false,
+        path_probe: false,
+      },
+    );
+
+    if now_ns >= next_max {
+      next_max = now_ns + max_data_period;
+      assert!(matches!(rec.room(now, Space::Data, true), Room::Octets(_)));
+      let m_pn = rec.sent(
+        now,
+        Space::Data,
+        Sent {
+          size: 64,
+          eliciting: true,
+          padded: false,
+          ecn: false,
+          path_probe: false,
+        },
+      );
+      // Peer acknowledges both the MAX_DATA packet and an ACK-only packet sent
+      // just after it, arriving one full line RTT later.
+      let q2 = rec.sent(
+        now,
+        Space::Data,
+        Sent {
+          size: 40,
+          eliciting: false,
+          padded: false,
+          ecn: false,
+          path_probe: false,
+        },
+      );
+      let _ = q_pn;
+      pending.push_back((now_ns + line_ns, m_pn, q2));
+    }
+
+    while pending.front().is_some_and(|&(due, _, _)| due <= now_ns) {
+      let (_, m_pn, ack_hi) = pending.pop_front().unwrap();
+      let ack_buf = super::encode_ack_buf(&[(m_pn, ack_hi)], None);
+      rec
+        .handle_ack(
+          now,
+          Space::Data,
+          &super::decode_ack_buf(&ack_buf),
+          Duration::ZERO,
+          true,
+          |_, _| {},
+        )
+        .expect("data ack");
+      samples += 1;
+    }
+  }
+
+  let pto = rec
+    .rtt()
+    .saturating_add(
+      rec
+        .rtt_var()
+        .saturating_mul(4)
+        .max(Duration::from_millis(1)),
+    )
+    .saturating_add(Duration::from_millis(25));
+  (rec.rtt(), pto, rec.min_rtt().expect("min_rtt"))
+}
+
+#[test]
+fn a_line_receiving_side_tracks_rtt_through_ack_only_stream() {
+  // 10 Mbit/s (~1.92 ms per 2-packet ACK) and 100 Mbit/s (~0.192 ms per ACK).
+  let gaps: &[(&str, u64)] = if cfg!(miri) {
+    &[("10 Mbit/s", 1_920_000)]
+  } else {
+    &[("10 Mbit/s", 1_920_000), ("100 Mbit/s", 192_000)]
+  };
+
+  for &(rate, gap_ns) in gaps {
+    // 300 ms handshake onto a 20 ms line: after 40 samples, smoothed_rtt < 30 ms
+    // and PTO < 100 ms; min_rtt never drops below the 20 ms line.
+    let (srtt, pto, min_rtt) = run_receiving_side(300, 20, gap_ns, 40);
+    assert!(
+      srtt < Duration::from_millis(30),
+      "{rate} (300->20ms): srtt={srtt:?} >= 30ms"
+    );
+    assert!(
+      pto < Duration::from_millis(100),
+      "{rate} (300->20ms): pto={pto:?} >= 100ms"
+    );
+    assert!(
+      min_rtt >= Duration::from_millis(20),
+      "{rate} (300->20ms): min_rtt={min_rtt:?} < 20ms"
+    );
+
+    // 20 ms line suddenly shifts to 300 ms: after 20 samples, smoothed_rtt > 250 ms
+    // and min_rtt stays >= 20 ms.
+    let (srtt_up, _, min_rtt_up) = run_receiving_side(20, 300, gap_ns, 20);
+    assert!(
+      srtt_up > Duration::from_millis(250),
+      "{rate} (20->300ms): srtt={srtt_up:?} <= 250ms"
+    );
+    assert!(
+      min_rtt_up >= Duration::from_millis(20),
+      "{rate} (20->300ms): min_rtt={min_rtt_up:?} < 20ms"
+    );
+  }
+}

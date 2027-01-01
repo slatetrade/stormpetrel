@@ -67,8 +67,13 @@ pub(crate) const HANDSHAKE_MAX_ITEMS: usize = 256;
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub(crate) const PACKET_RECORD_BYTES: usize = 24;
 
+/// Upper bound in octets of a single tracked item (`Copy`, at most 16 octets).
+#[cfg(any(feature = "alloc", feature = "std"))]
+pub(crate) const MAX_ITEM_BYTES: usize = 16;
+
 /// Congestion-control algorithm selected for a connection.
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Default)]
+#[non_exhaustive]
 pub enum CongestionAlgorithm {
   /// CUBIC (RFC 9438), the default.
   #[default]

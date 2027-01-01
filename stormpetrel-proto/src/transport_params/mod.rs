@@ -444,7 +444,8 @@ impl TransportParameters {
 
   /// Returns `max_datagram_frame_size` (`0x20`, RFC 9221 §3).
   ///
-  /// `None` means the peer omitted the parameter (datagrams disabled).
+  /// Both `None` (parameter omitted) and `Some(0)` mean the peer does not
+  /// accept `DATAGRAM` frames.
   #[inline]
   pub const fn max_datagram_frame_size(&self) -> Option<u64> {
     self.max_datagram_frame_size

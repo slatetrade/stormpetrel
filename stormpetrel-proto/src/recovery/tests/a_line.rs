@@ -849,6 +849,10 @@ fn run_cubic_line(
 }
 
 #[test]
+#[cfg_attr(
+  miri,
+  ignore = "a line of seconds: what it holds is a rate, and that is held natively"
+)]
 fn a_line_cubic_freezes_epoch_during_paced_underutilized_bursts() {
   // 20 Mbit/s, 100 ms RTT, 1 BDP buffer, CUBIC behind a loss, then 60 datagrams
   // per RTT (burst larger than the pacer bucket so each burst hits Room::Pace),
@@ -856,11 +860,7 @@ fn a_line_cubic_freezes_epoch_during_paced_underutilized_bursts() {
   let rate = 20_000_000u64;
   let rtt_ms = 100u64;
   let bdp = rate * rtt_ms / 8_000 / 1_200;
-  let (t0, t1, t2) = if cfg!(miri) {
-    (2 * NS, 6 * NS, 7 * NS)
-  } else {
-    (10 * NS, 610 * NS, 613 * NS)
-  };
+  let (t0, t1, t2) = (10 * NS, 610 * NS, 613 * NS);
   let (_, w_start, w_settled, w_end, trace, phase2_drops) =
     run_cubic_line(rate, rtt_ms, bdp, 0, Some((t0, t1, 60)), t2);
   assert!(w_start >= 150, "expected post-loss window, got {w_start}");
@@ -872,39 +872,31 @@ fn a_line_cubic_freezes_epoch_during_paced_underutilized_bursts() {
     w_end, w_settled,
     "window must not grow while sending 60 datagrams per RTT"
   );
-  if !cfg!(miri) {
+  assert!(
+    trace.len() >= 4,
+    "expected at least 4 post-limited RTT samples, got {}",
+    trace.len()
+  );
+  for (idx, &w) in trace[..4].iter().enumerate() {
     assert!(
-      trace.len() >= 4,
-      "expected at least 4 post-limited RTT samples, got {}",
-      trace.len()
-    );
-    for (idx, &w) in trace[..4].iter().enumerate() {
-      assert!(
-        w <= w_end + 15,
-        "CUBIC jumped at RTT {idx} after 600 s underutilized period: w_end={w_end}, trace={:?}",
-        &trace[..trace.len().min(8)]
-      );
-    }
-    assert!(
-      phase2_drops <= 25,
-      "excessive post-idle drops ({phase2_drops}); trace={:?}",
+      w <= w_end + 15,
+      "CUBIC jumped at RTT {idx} after 600 s underutilized period: w_end={w_end}, trace={:?}",
       &trace[..trace.len().min(8)]
     );
   }
+  assert!(
+    phase2_drops <= 25,
+    "excessive post-idle drops ({phase2_drops}); trace={:?}",
+    &trace[..trace.len().min(8)]
+  );
 }
 
 #[test]
+#[cfg_attr(
+  miri,
+  ignore = "a line of seconds: what it holds is a rate, and that is held natively"
+)]
 fn a_line_bunched_acks_grow_window_in_congestion_avoidance() {
-  if cfg!(miri) {
-    let rate = 20_000_000u64;
-    let rtt_ms = 100u64;
-    let bdp = rate * rtt_ms / 8_000 / 1_200;
-    let (util, _, _, _, _, _) =
-      run_cubic_line(rate, rtt_ms, (bdp / 10).max(8), 25 * MS, None, 3 * NS);
-    assert!(util > 0.25, "miri bunched ACK sanity util={util:.3}");
-    return;
-  }
-
   // 50 Mbit/s, 600 ms RTT, 0.1 BDP buffer, 45 ms ACK bunches, 60 s:
   // window-limited flag reaches ~0.727 utilization (vs ~0.634 with per-packet check).
   let rate1 = 50_000_000u64;

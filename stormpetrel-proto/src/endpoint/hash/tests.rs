@@ -71,7 +71,8 @@ fn sip_1_3_matches_std_default_hasher_10000_texts() {
   let key = [0u8; 16];
   let mut buf = Vec::new();
 
-  for i in 0..10_000usize {
+  let count = if cfg!(miri) { 200usize } else { 10_000 };
+  for i in 0..count {
     let len = if i < 64 {
       i
     } else if i % 100 == 0 {
@@ -106,7 +107,8 @@ fn sip_2_4_matches_core_sip_hasher_10000_texts() {
   let mut rng = Rng::new(0x2424_2424_9876_5432);
   let mut buf = Vec::new();
 
-  for i in 0..10_000usize {
+  let count = if cfg!(miri) { 200usize } else { 10_000 };
+  for i in 0..count {
     let mut key = [0u8; 16];
     rng.fill(&mut key);
     let k0 = u64::from_le_bytes(key[..8].try_into().unwrap());

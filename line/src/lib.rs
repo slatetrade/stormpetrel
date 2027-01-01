@@ -579,6 +579,7 @@ impl Line {
 
     let depart_at = if plan.rate > 0 {
       let wire_len = data.len().saturating_add(28);
+      let delay_early = self.sample_delay(&plan.delay);
       let dir = self.rate_state.entry(dir_key).or_default();
       while dir
         .waiting
@@ -589,13 +590,12 @@ impl Line {
           dir.waiting_bytes = dir.waiting_bytes.saturating_sub(bytes);
         }
       }
-      if self.now < dir.busy_until && dir.waiting_bytes.saturating_add(wire_len) > plan.rate_buffer
-      {
+      if self.now < dir.busy_until && dir.waiting.len() >= (plan.rate_buffer / 1_452) {
         self.lost = self.lost.saturating_add(1);
         self.queue_dropped = self.queue_dropped.saturating_add(1);
         return;
       }
-      let start_at = self.now.max(dir.busy_until);
+      let start_at = self.now.saturating_add(delay_early).max(dir.busy_until);
       let ser_ns = (wire_len as u128)
         .saturating_mul(1_000_000_000u128)
         .div_ceil(u128::from(plan.rate));
@@ -624,7 +624,7 @@ impl Line {
         return;
       }
       if self.rng.chance(plan.lost_rows_per_mille) {
-        *rem = plan.lost_rows_len - 1;
+        *rem = plan.lost_rows_len.saturating_sub(2);
         self.lost = self.lost.saturating_add(1);
         return;
       }
@@ -650,8 +650,12 @@ impl Line {
       payload[byte_idx] ^= 1u8 << bit_idx;
     }
 
-    let delay = self.sample_delay(&plan.delay);
-    let arrive_at = depart_at.saturating_add(delay);
+    let arrive_at = if plan.rate > 0 {
+      depart_at
+    } else {
+      let delay = self.sample_delay(&plan.delay);
+      depart_at.saturating_add(delay)
+    };
 
     let pkt = Packet {
       arrive_at,

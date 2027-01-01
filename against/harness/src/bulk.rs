@@ -783,7 +783,7 @@ pub fn run_once<C: BulkEnd, S: BulkEnd>(
         line.send(CLIENT_ADDR, tx.to, tx.ecn, tx.segment, &tx.data);
         sent_any = true;
       }
-      while let Some(tx) = server.poll_transmit(now, &mut scratch) {
+      while let Some(tx) = server.poll_transmit(now + Duration::from_millis(5), &mut scratch) {
         line.send(SERVER_ADDR, tx.to, tx.ecn, tx.segment, &tx.data);
         sent_any = true;
       }

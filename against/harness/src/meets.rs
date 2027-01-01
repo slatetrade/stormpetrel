@@ -480,14 +480,37 @@ impl MeetSession {
       return false;
     }
 
+    let trace_retry =
+      ENGINE_NAME == "quinn_main" && self.cfg.require_retry && self.cfg.rtt == Duration::from_millis(1);
+    if trace_retry {
+      eprintln!(
+        "[retry-trace] pre-advance now={}us line_next={:?} c_to={:?} s_to={:?} c_tx={} s_tx={} c_conn={} s_conn={} hd={}",
+        self.line.now().as_micros(),
+        self.line.next().map(|d| d.as_micros()),
+        c_to.map(|d| d.as_micros()),
+        s_to.map(|d| d.as_micros()),
+        self.client_tx_datagrams,
+        self.server_tx_datagrams,
+        self.client_connected,
+        self.server_connected,
+        self.client_conn.stats().frame_rx.handshake_done,
+      );
+    }
+
     let arrivals = self.line.advance(target.max(self.line.now()));
     let now = self.now();
 
     if c_to.is_some_and(|t| t <= self.line.now()) {
+      if trace_retry {
+        eprintln!("[retry-trace] t={}us client handle_timeout", self.line.now().as_micros());
+      }
       self.client_conn.handle_timeout(now);
       self.poll_client_events();
     }
     if s_to.is_some_and(|t| t <= self.line.now()) {
+      if trace_retry {
+        eprintln!("[retry-trace] t={}us server handle_timeout", self.line.now().as_micros());
+      }
       if let Some((_, sc)) = self.server_slot.as_mut() {
         sc.handle_timeout(now);
       }
@@ -495,6 +518,17 @@ impl MeetSession {
     }
 
     for arr in arrivals {
+      if trace_retry {
+        let first = arr.data().first().copied().unwrap_or(0);
+        eprintln!(
+          "[retry-trace] t={}us arrival {}->{} len={} first={:#04x}",
+          self.line.now().as_micros(),
+          if arr.from() == CLIENT_ADDR { "C" } else { "S" },
+          if arr.to() == SERVER_ADDR { "S" } else { "C" },
+          arr.data().len(),
+          first,
+        );
+      }
       let ecn = bits_to_ecn(arr.ecn());
       if arr.to() == SERVER_ADDR {
         self.resp_buf.clear();

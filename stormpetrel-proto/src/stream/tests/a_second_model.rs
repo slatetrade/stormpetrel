@@ -686,10 +686,7 @@ fn matches_second_model_across_random_operations() {
             let mut r_bytes = Vec::new();
             let mut r_end = false;
             let mut left = want;
-            loop {
-              let Some(p) = real.read(id) else {
-                break;
-              };
+            while let Some(p) = real.read(id) {
               if p.octets.is_empty() && p.end {
                 let c = real.consume(id, 0);
                 assert_eq!(c.octets(), 0);
@@ -701,11 +698,13 @@ fn matches_second_model_across_random_operations() {
               if left == 0 {
                 break;
               }
-              let take = p.octets.len().min(left);
+              let plen = p.octets.len();
+              let pend = p.end;
+              let take = plen.min(left);
               r_bytes.extend_from_slice(&p.octets[..take]);
               let c = real.consume(id, take);
               assert_eq!(c.octets(), take);
-              assert_eq!(c.ended(), take == p.octets.len() && p.end);
+              assert_eq!(c.ended(), take == plen && pend);
               if c.ended() {
                 r_end = true;
               }

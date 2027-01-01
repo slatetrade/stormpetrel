@@ -1846,7 +1846,7 @@ fn pump_pair_once(
   }
   for f in frames {
     match f {
-      Frame::Stream(sf) => dst.receive(&sf, |p| on(p)).unwrap(),
+      Frame::Stream(sf) => dst.receive(&sf, &mut *on).unwrap(),
       Frame::MaxData(md) => dst.handle_max_data(&md),
       Frame::MaxStreamData(msd) => dst.handle_max_stream_data(&msd).unwrap(),
       Frame::MaxStreams(ms) => dst.handle_max_streams(&ms),

@@ -368,7 +368,7 @@ fn row_4_our_version_long_headers_get_no_answer() {
   }
 
   // Retry (VERSION_1), >= 1200 octets.
-  let token = [0x42u8; 1_160];
+  let token = [0x42u8; 1_161];
   let mut retry = std::vec![0u8; 1_300];
   let n = RetryHeader::new(dcid, scid, &token, [0x99; 16])
     .encode(&mut retry)
@@ -650,8 +650,8 @@ fn mistake_03_grease_never_matches_client_version() {
 fn simulation_marks_all_five_bits_covered_and_cleared() {
   use crate::simulation::MARKS;
 
-  for slot in 74..79 {
-    assert!(!MARKS[slot].is_empty(), "MARKS[{slot}] must be named");
+  for (slot, name) in MARKS.iter().enumerate().take(79).skip(74) {
+    assert!(!name.is_empty(), "MARKS[{slot}] must be named");
   }
 
   let mut nobody = Nobody::new();
@@ -750,7 +750,7 @@ impl ModelNobody {
     Self { last_reset: None }
   }
 
-  fn destination<'a>(datagram: &'a [u8], id_len: usize) -> Option<&'a [u8]> {
+  fn destination(datagram: &[u8], id_len: usize) -> Option<&[u8]> {
     let &first = datagram.first()?;
     if (first & 0x80) != 0 {
       if datagram.len() < 6 {

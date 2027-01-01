@@ -665,13 +665,17 @@ pub fn paths_packet_ops(
       }
     }
     7 => {
-      let m = paths.0.moved(
-        now,
-        &path,
-        octets,
-        u64::from(op),
-        Duration::from_millis(500),
-      );
+      let existing = if paths.0.path(Spot::Last) == Some(&path) {
+        paths.0.theirs(Spot::Last)
+      } else if paths.0.path(Spot::Probed) == Some(&path) {
+        paths.0.theirs(Spot::Probed)
+      } else {
+        None
+      };
+      let id = existing.unwrap_or_else(|| u64::from(op));
+      let m = paths
+        .0
+        .moved(now, &path, octets, id, Duration::from_millis(500));
       acc = acc
         .wrapping_add(u64::from(m.is_back))
         .wrapping_add(u64::from(m.is_port_only))

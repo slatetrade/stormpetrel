@@ -1364,8 +1364,21 @@ pub fn fuzz_paths(data: &[u8]) -> Result<(), &'static str> {
       }
       8 => {
         let span = Duration::from_millis(u64::from(b).saturating_add(1).saturating_mul(10));
-        let _ = paths.moved(now, &path, octets, next_id, span);
-        next_id = next_id.saturating_add(1);
+        let existing = if paths.path(Spot::Last) == Some(&path) {
+          paths.theirs(Spot::Last)
+        } else if paths.path(Spot::Probed) == Some(&path) {
+          paths.theirs(Spot::Probed)
+        } else {
+          None
+        };
+        let id = if let Some(keep) = existing {
+          keep
+        } else {
+          let v = next_id;
+          next_id = next_id.saturating_add(1);
+          v
+        };
+        let _ = paths.moved(now, &path, octets, id, span);
       }
       9 => {
         let local = make_addr(a);

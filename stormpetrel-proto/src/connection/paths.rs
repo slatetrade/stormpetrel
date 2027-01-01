@@ -220,6 +220,33 @@ impl Place {
     self.flags |= PLACE_ROUND_ACTIVE;
   }
 
+  fn start_round_keeping_whole(&mut self, now: Time, span: Duration) {
+    let old_count = usize::from(self.sent_count).min(QUESTIONS_PER_ROUND);
+    let mut kept_data = [[0u8; 8]; QUESTIONS_PER_ROUND];
+    let mut kept_whole = 0u8;
+    let mut kept_count = 0usize;
+    let mut i = 0usize;
+    while i < old_count {
+      let bit = 1u8.wrapping_shl(i as u32);
+      if (self.sent_whole & bit) != 0
+        && let Some(&payload) = self.sent_data.get(i)
+        && let Some(dst) = kept_data.get_mut(kept_count)
+      {
+        *dst = payload;
+        kept_whole |= 1u8.wrapping_shl(kept_count as u32);
+        kept_count = kept_count.saturating_add(1);
+      }
+      i = i.saturating_add(1);
+    }
+    self.since = now;
+    self.span = span;
+    self.sent_data = kept_data;
+    self.sent_whole = kept_whole;
+    self.sent_count = kept_count as u8;
+    self.next_slot = kept_count as u8;
+    self.flags |= PLACE_ROUND_ACTIVE;
+  }
+
   fn clear_round(&mut self) {
     self.since = Time::from_nanos(0);
     self.span = Duration::ZERO;
@@ -499,7 +526,7 @@ impl Paths {
 
       self.in_use.validation = Validation::Address;
       let span = self.in_use.span;
-      self.in_use.start_round(now, span);
+      self.in_use.start_round_keeping_whole(now, span);
       self.mark(MARK_PATHS_SMALL_ANSWER_ADDRESS_ONLY_BIT);
       return Some(Answered {
         spot: Spot::InUse,
@@ -526,6 +553,9 @@ impl Paths {
 
   /// Migrates the active path to `path` using peer CID sequence `theirs` and
   /// validation probe interval `span`.
+  ///
+  /// The caller passes the peer CID sequence number that the destination place
+  /// already holds, if it has one.
   pub(crate) fn moved(
     &mut self,
     now: Time,
@@ -561,6 +591,10 @@ impl Paths {
     if let Some(last_path) = self.last.path
       && last_path == *path
     {
+      debug_assert!(
+        self.last.theirs().is_none() || self.last.theirs() == Some(theirs),
+        "moved to Last with a different peer CID number"
+      );
       let old_in_use_theirs = self.in_use.theirs();
       let mut restored = self.last;
       restored.clear_round();
@@ -614,6 +648,10 @@ impl Paths {
 
     if from_probed {
       let mut next = self.probed;
+      debug_assert!(
+        next.theirs().is_none() || next.theirs() == Some(theirs),
+        "moved to Probed with a different peer CID number"
+      );
       self.probed = Place::empty();
       self.remap_answers(Spot::Probed, Spot::InUse);
       next.set_theirs(Some(theirs));
@@ -671,6 +709,7 @@ impl Paths {
     self.in_use.went = 0;
     self.in_use.clear_round();
     self.in_use.set_theirs(Some(theirs));
+    self.drop_answers(Spot::InUse);
     let _ = self.maybe_forget_idle_last();
 
     let gone = self.gone_if_unused(old_theirs);
@@ -818,6 +857,8 @@ impl Paths {
   ///
   /// Question send times on slots with less than 64 octets of amplification
   /// budget are skipped so blocked probes never wake the caller early.
+  /// Called after building packets, so any question due at `now` is sent (or
+  /// recorded with `asked`) before `deadline` is queried again.
   pub(crate) fn deadline(&self) -> Option<Time> {
     let mut earliest: Option<Time> = None;
     for spot in [Spot::InUse, Spot::Last] {
@@ -888,14 +929,6 @@ impl Paths {
     if self.probed.path.is_some_and(|p| p == *path) {
       return Some(Spot::Probed);
     }
-    if self.is_client()
-      && self
-        .in_use
-        .path
-        .is_some_and(|p| same_addr(path.peer(), p.peer()))
-    {
-      return Some(Spot::InUse);
-    }
     None
   }
 
@@ -904,6 +937,15 @@ impl Paths {
       && self.last.is_occupied()
       && !self.last.round_active()
     {
+      if self.has_answer(Spot::Last)
+        && (!self.probed.is_occupied() || !self.has_answer(Spot::Probed))
+      {
+        let old_probed_theirs = self.probed.theirs();
+        self.probed = self.last;
+        self.last = Place::empty();
+        self.remap_answers(Spot::Last, Spot::Probed);
+        return (true, self.gone_if_unused(old_probed_theirs));
+      }
       let old_last_theirs = self.last.theirs();
       self.drop_answers(Spot::Last);
       self.last = Place::empty();

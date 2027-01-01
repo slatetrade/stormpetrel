@@ -43,9 +43,10 @@ fn sec2_row1_octets_acked_and_last_octet_finishes_after_end() {
   s.send(id, vec![0xab; 2_000]).unwrap();
   s.finish(id).unwrap();
 
-  // Packet 1 carries first 1,100 octets; packet 2 carries remaining 900 + End.
+  // Packet 1 carries first 1,100 octets (4-byte header + 1,100 payload);
+  // packet 2 carries remaining 900 + End.
   let mut items1 = Vec::new();
-  let mut out1 = [0u8; 1_120];
+  let mut out1 = [0u8; 1_104];
   let n1 = s.write_new(Level::Data, &mut out1, |it| {
     items1.push(it);
     true
@@ -53,7 +54,7 @@ fn sec2_row1_octets_acked_and_last_octet_finishes_after_end() {
   assert!(n1 > 0 && items1.len() == 1);
 
   let mut items2 = Vec::new();
-  let mut out2 = [0u8; 1_120];
+  let mut out2 = [0u8; 1_106];
   let n2 = s.write_new(Level::Data, &mut out2, |it| {
     items2.push(it);
     true
@@ -100,7 +101,7 @@ fn sec2_row1_octets_lost_requeues_or_acks_when_reset() {
   s.send(id, vec![1; 1_500]).unwrap();
 
   let mut items = Vec::new();
-  let mut out = [0u8; 1_120];
+  let mut out = [0u8; 1_104];
   assert!(
     s.write_new(Level::Data, &mut out, |it| {
       items.push(it);
@@ -740,10 +741,10 @@ fn mistake_09_reset_final_size_is_sent_not_handed_over() {
   s.peer_limits(peer_limits_for(10_000, 10_000, 4, 4, None))
     .unwrap();
   let id = s.open(StreamDir::Uni).unwrap();
-  // Hand over 5,000 octets, send only 1,100, then reset!
+  // Hand over 5,000 octets, send only 1,100 (4-byte header + 1,100 payload), then reset!
   s.send(id, vec![3u8; 5_000]).unwrap();
   assert_eq!(s.conn_send_used(), 5_000);
-  let mut out = [0u8; 1_120];
+  let mut out = [0u8; 1_104];
   assert!(s.write_new(Level::Data, &mut out, |_| true) > 0);
   assert!(s.reset(id, 77));
   // Unsent 3,900 octets returned immediately to connection send window!
@@ -773,15 +774,16 @@ fn mistake_10_chunk_survives_last_octet_acked_before_first() {
   s.send(id, vec![0x42; 2_200]).unwrap();
 
   let mut items = Vec::new();
-  let mut out = [0u8; 1_120];
+  let mut out1 = [0u8; 1_104];
   assert!(
-    s.write_new(Level::Data, &mut out, |it| {
+    s.write_new(Level::Data, &mut out1, |it| {
       items.push(it);
       true
     }) > 0
   );
+  let mut out2 = [0u8; 1_106];
   assert!(
-    s.write_new(Level::Data, &mut out, |it| {
+    s.write_new(Level::Data, &mut out2, |it| {
       items.push(it);
       true
     }) > 0
@@ -1509,14 +1511,17 @@ fn crypto_large_flight_257_items_all_lost_and_200kb_in_70_octet_packets() {
 
   let mut first_wave = Vec::new();
   let mut buf = [0u8; 530];
+  let mut sent_off = 0u64;
   loop {
-    let n = sender.write_new(Level::Handshake, &mut buf, |it| {
+    let room = 1 + crate::varint::len_of(sent_off) + 2 + 512;
+    let n = sender.write_new(Level::Handshake, &mut buf[..room], |it| {
       first_wave.push(it);
       true
     });
     if n == 0 {
       break;
     }
+    sent_off += 512;
   }
   assert_eq!(first_wave.len(), 256);
 
@@ -2012,4 +2017,124 @@ fn window_update_fires_when_highest_exhausts_stream_or_connection_window() {
   feed(&mut c2, &mut s2, &mut phase3, &mut enc_taken);
   assert_eq!(phase3[0].1, 0);
   assert_eq!(enc_taken, 30_100);
+}
+
+#[test]
+fn frame_fills_packet_and_equal_rank_turns_share_fairly() {
+  // Single STREAM and single CRYPTO frame fill a 1,400-byte packet with zero
+  // trailing room while splitting internal tracking items at 1,100 / 512.
+  let lim_single = Limits::new()
+    .with_max_send_octets(1 << 20)
+    .with_max_crypto_octets(64 * 1024);
+  let mut single: Streams<Vec<u8>, Global> = Streams::new_in(true, lim_single, Global);
+  single
+    .peer_limits(peer_limits_for(1 << 20, 1 << 20, 8, 8, None))
+    .unwrap();
+  let sid = single.open(StreamDir::Bidi).unwrap();
+  single.send(sid, vec![0x5a; 10_000]).unwrap();
+  let mut pkt = [0u8; 1_400];
+  let mut s_items = Vec::new();
+  let n_stream = single.write_new(Level::Data, &mut pkt, |it| {
+    s_items.push(it);
+    true
+  });
+  assert_eq!(n_stream, 1_400, "single STREAM frame must fill the packet");
+  assert_eq!(
+    s_items.len(),
+    2,
+    "1,396 octets splits into 1,100 + 296 items"
+  );
+  let frames: Vec<Frame<'_>> = decode_payload(&pkt[..n_stream])
+    .unwrap()
+    .map(|r| r.unwrap())
+    .collect();
+  assert_eq!(frames.len(), 1);
+  match frames[0] {
+    Frame::Stream(sf) => assert_eq!(sf.data().len(), 1_396),
+    other => panic!("expected STREAM frame, got {other:?}"),
+  }
+
+  single
+    .write_crypto(Level::Handshake, vec![0x3c; 4_096])
+    .unwrap();
+  let mut c_items = Vec::new();
+  let n_crypto = single.write_new(Level::Handshake, &mut pkt, |it| {
+    c_items.push(it);
+    true
+  });
+  assert_eq!(n_crypto, 1_400, "single CRYPTO frame must fill the packet");
+  assert_eq!(
+    c_items.len(),
+    3,
+    "1,396 CRYPTO octets splits into 512 + 512 + 372 items"
+  );
+
+  // Two and four equal-rank streams taking turns get equal shares across
+  // 1-RTT datagram sizes from 1,200 to 1,472 and CID lengths 0, 8, 20.
+  let sizes: Vec<usize> = if cfg!(miri) {
+    vec![1_200, 1_252, 1_350, 1_452, 1_472]
+  } else {
+    (1_200usize..=1_472).collect()
+  };
+  let packets = if cfg!(miri) { 8usize } else { 16usize };
+  let lim_fair = Limits::new()
+    .with_max_send_octets(1 << 20)
+    .with_max_chunks(1_024)
+    .with_max_items(1_024);
+  for n_streams in [2usize, 4usize] {
+    for cid_len in [0usize, 8, 20] {
+      for &dgram in &sizes {
+        let room = dgram - 1 - cid_len - 2 - 16;
+        let mut s: Streams<Vec<u8>, Global> = Streams::new_in(true, lim_fair, Global);
+        s.peer_limits(peer_limits_for(
+          crate::varint::MAX,
+          crate::varint::MAX,
+          16,
+          16,
+          None,
+        ))
+        .unwrap();
+        let mut ids = Vec::with_capacity(n_streams);
+        for _ in 0..n_streams {
+          let id = s.open(StreamDir::Bidi).unwrap();
+          s.send(id, vec![0x11; 32 * 1024]).unwrap();
+          ids.push(id);
+        }
+        let mut got = vec![0usize; n_streams];
+        let mut buf = vec![0u8; room];
+        for _ in 0..packets {
+          let mut items = Vec::new();
+          let n = s.write_new(Level::Data, &mut buf, |it| {
+            items.push(it);
+            true
+          });
+          assert_eq!(n, room, "packet of room {room} left unused trailing space");
+          for res in decode_payload(&buf[..n]).unwrap() {
+            match res.unwrap() {
+              Frame::Stream(sf) => {
+                let idx = ids
+                  .iter()
+                  .position(|id| id.get() == sf.stream_id())
+                  .unwrap();
+                got[idx] += sf.data().len();
+              }
+              other => panic!("unexpected frame {other:?}"),
+            }
+          }
+          for it in items {
+            s.settle(it, Fate::Acked);
+          }
+        }
+        let total: usize = got.iter().sum();
+        let expected = total / n_streams;
+        for (idx, &bytes) in got.iter().enumerate() {
+          let diff = bytes.abs_diff(expected);
+          assert!(
+            diff <= expected / 50,
+            "unfair share for n={n_streams} dgram={dgram} cid={cid_len} stream {idx}: got {bytes}, expected ~{expected}"
+          );
+        }
+      }
+    }
+  }
 }

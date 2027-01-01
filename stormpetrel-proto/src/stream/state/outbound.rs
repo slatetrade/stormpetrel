@@ -352,8 +352,7 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
       if self.wait.ensure_cap(level, need_wait).is_err() {
         break;
       }
-      let max_pay =
-        max_crypto_payload(c.send_sent_end, out.len().saturating_sub(pos)).min(MAX_CRYPTO_ITEM_LEN);
+      let max_pay = max_crypto_payload(c.send_sent_end, out.len().saturating_sub(pos));
       let unsent = c.send_queued_end.saturating_sub(c.send_sent_end);
       if max_pay == 0 || (max_pay < MIN_NEW_FRAME_ROOM && unsent > (max_pay as u64)) {
         break;
@@ -428,7 +427,7 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
       if budget == 0 {
         break;
       }
-      let max_pay = max_stream_payload(id.get(), s_copy.sent_end, rem).min(MAX_STREAM_ITEM_LEN);
+      let max_pay = max_stream_payload(id.get(), s_copy.sent_end, rem);
       let unsent = s_copy.queued_end.saturating_sub(s_copy.sent_end);
       if max_pay == 0 || (max_pay < MIN_NEW_FRAME_ROOM && unsent > (max_pay as u64)) {
         break;

@@ -115,6 +115,21 @@ pub(crate) enum Outcome {
   Lost,
 }
 
+/// What an answer has changed: the place whose question it fits and its state
+/// now; whether `Last` is empty by it; and the peer's ID that no place has any
+/// more.
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) struct Answered {
+  /// The slot whose validation round matched the `PATH_RESPONSE` payload.
+  pub(crate) spot: Spot,
+  /// That slot's validation state after applying the response.
+  pub(crate) validation: Validation,
+  /// `true` if forgetting an idle `Last` emptied the `Last` slot.
+  pub(crate) last_forgotten: bool,
+  /// Peer connection ID sequence number no longer referenced by any slot, if any.
+  pub(crate) gone: Option<u64>,
+}
+
 /// Test-only fault injection switches verifying every named mistake turns its
 /// regression test red. Compiles away completely outside `#[cfg(test)]`.
 #[cfg(test)]
@@ -128,6 +143,7 @@ pub(crate) enum Planted {
   IgnoreUnopenedDatagramOctets,
   OldPathNotAskedOnMove,
   ReleaseSharedPeerId,
+  AnswerOmitsLastForgotten,
   LocalChangedForgetsOldId,
   MayChangeAllowsSameAddr,
   MayChangeBeforeConfirmed,
@@ -448,7 +464,7 @@ impl Paths {
   pub(crate) fn validated(&mut self) {
     self.in_use.validation = Validation::Whole;
     self.in_use.clear_round();
-    self.maybe_forget_idle_last();
+    let _ = self.maybe_forget_idle_last();
   }
 
   /// Records that the handshake is confirmed, enabling migration if allowed.
@@ -544,7 +560,7 @@ impl Paths {
 
   /// Processes a received `PATH_RESPONSE` payload against any active validation
   /// round regardless of which path carried the frame.
-  pub(crate) fn answer(&mut self, now: Time, data: &[u8; 8]) -> Option<(Spot, Validation)> {
+  pub(crate) fn answer(&mut self, now: Time, data: &[u8; 8]) -> Option<Answered> {
     #[cfg(test)]
     let restrict_spot = if self.has_planted(Planted::AnswerRequiresSamePath) {
       self.last_came_spot
@@ -553,6 +569,11 @@ impl Paths {
     };
     #[cfg(not(test))]
     let restrict_spot: Option<Spot> = None;
+
+    #[cfg(test)]
+    let hide_last_forgotten = self.has_planted(Planted::AnswerOmitsLastForgotten);
+    #[cfg(not(test))]
+    let hide_last_forgotten = false;
 
     if restrict_spot.is_none_or(|s| s == Spot::InUse)
       && let Some(is_whole) = self.in_use.match_question(data)
@@ -565,15 +586,29 @@ impl Paths {
       if treat_as_whole {
         self.in_use.validation = Validation::Whole;
         self.in_use.clear_round();
-        self.maybe_forget_idle_last();
-        return Some((Spot::InUse, Validation::Whole));
+        let (last_forgotten, gone) = self.maybe_forget_idle_last();
+        return Some(Answered {
+          spot: Spot::InUse,
+          validation: Validation::Whole,
+          last_forgotten: if hide_last_forgotten {
+            false
+          } else {
+            last_forgotten
+          },
+          gone: if hide_last_forgotten { None } else { gone },
+        });
       }
 
       self.in_use.validation = Validation::Address;
       let span = self.in_use.span;
       self.in_use.start_round(now, span);
       self.mark(MARK_PATHS_SMALL_ANSWER_ADDRESS_ONLY_BIT);
-      return Some((Spot::InUse, Validation::Address));
+      return Some(Answered {
+        spot: Spot::InUse,
+        validation: Validation::Address,
+        last_forgotten: false,
+        gone: None,
+      });
     }
 
     if restrict_spot.is_none_or(|s| s == Spot::Last)
@@ -582,8 +617,17 @@ impl Paths {
     {
       self.last.clear_round();
       let val = self.last.validation;
-      self.maybe_forget_idle_last();
-      return Some((Spot::Last, val));
+      let (last_forgotten, gone) = self.maybe_forget_idle_last();
+      return Some(Answered {
+        spot: Spot::Last,
+        validation: val,
+        last_forgotten: if hide_last_forgotten {
+          false
+        } else {
+          last_forgotten
+        },
+        gone: if hide_last_forgotten { None } else { gone },
+      });
     }
 
     None
@@ -750,7 +794,7 @@ impl Paths {
     self.in_use.went = 0;
     self.in_use.clear_round();
     self.in_use.set_theirs(Some(theirs));
-    self.maybe_forget_idle_last();
+    let _ = self.maybe_forget_idle_last();
 
     #[cfg(test)]
     let gone = if self.has_planted(Planted::LocalChangedForgetsOldId) {
@@ -992,14 +1036,17 @@ impl Paths {
     None
   }
 
-  fn maybe_forget_idle_last(&mut self) {
+  fn maybe_forget_idle_last(&mut self) -> (bool, Option<u64>) {
     if self.in_use.validation == Validation::Whole
       && self.last.is_occupied()
       && !self.last.round_active()
     {
+      let old_last_theirs = self.last.theirs();
       self.drop_answers(Spot::Last);
       self.last = Place::empty();
+      return (true, self.gone_if_unused(old_last_theirs));
     }
+    (false, None)
   }
 
   fn gone_if_unused(&self, candidate: Option<u64>) -> Option<u64> {

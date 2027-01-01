@@ -1,6 +1,6 @@
 use core::time::Duration;
 
-use super::{Eight, Planted, Seen, THEIR_IDS, ours, ours_planted, peers, peers_planted, remembered};
+use super::{Eight, Seen, THEIR_IDS, ours, peers, remembered};
 use crate::{
   cid::ConnectionId,
   connection::config::Config,
@@ -512,9 +512,38 @@ fn remembered_decodes_valid_and_rejects_malformed() {
   assert_eq!(remembered(&[0x04, 0x10, 0x01]), None);
 }
 
-// ── All 6 named mistakes + planted-fault verification ────────────────────────
+// ── Regression tests for named mistakes and server 0-RTT acceptance ──────────
 
-fn run_mistake_01(planted: Option<Planted>) -> Result<(), &'static str> {
+#[test]
+fn server_accepts_default_client_when_remembering_100_streams() {
+  let server_cfg = Config::for_server();
+  let client_cfg = Config::for_client();
+  let seen = Seen {
+    first_id: cid(1, 8),
+    retry_id: None,
+    theirs: cid(2, 8),
+  };
+
+  let prev_server_tp = ours(
+    &server_cfg,
+    cid(3, 8),
+    Some((&seen, ResetToken::new([0x33; 16]))),
+  );
+  let prev_server_wire = encode_tp(&prev_server_tp, EndpointRole::Server, 10);
+  let old = remembered(&prev_server_wire).expect("server parameters decode");
+  assert_eq!(old.limits.initial_max_streams_bidi, 100);
+  assert!(server_cfg.keeps(&prev_server_wire));
+
+  // Default client advertises 0 bidirectional streams; server must ignore `then`
+  // because `then` constrains the server's own limits, not the client's.
+  let client_tp = ours(&client_cfg, seen.theirs, None);
+  assert_eq!(client_tp.initial_max_streams_bidi(), 0);
+  let client_wire = encode_tp(&client_tp, EndpointRole::Client, 11);
+  assert_eq!(peers(false, &client_wire, &seen, Some(&old)), Ok(client_tp));
+}
+
+#[test]
+fn mistake_01_retry_source_cid_without_retry_is_rejected() {
   let seen = Seen {
     first_id: cid(1, 8),
     retry_id: None,
@@ -525,15 +554,14 @@ fn run_mistake_01(planted: Option<Planted>) -> Result<(), &'static str> {
     .with_initial_source_connection_id(Some(seen.theirs))
     .with_retry_source_connection_id(Some(cid(3, 8)));
   let wire = encode_tp(&tp, EndpointRole::Server, 1);
-  if peers_planted(true, &wire, &seen, None, planted)
-    != Err(TransportError::TransportParameterError)
-  {
-    return Err("retry_source_connection_id without a Retry was passed over");
-  }
-  Ok(())
+  assert_eq!(
+    peers(true, &wire, &seen, None),
+    Err(TransportError::TransportParameterError)
+  );
 }
 
-fn run_mistake_02(planted: Option<Planted>) -> Result<(), &'static str> {
+#[test]
+fn mistake_02_missing_retry_source_cid_behind_retry_is_rejected() {
   let seen = Seen {
     first_id: cid(1, 8),
     retry_id: Some(cid(3, 8)),
@@ -543,15 +571,14 @@ fn run_mistake_02(planted: Option<Planted>) -> Result<(), &'static str> {
     .with_original_destination_connection_id(Some(seen.first_id))
     .with_initial_source_connection_id(Some(seen.theirs));
   let wire = encode_tp(&tp, EndpointRole::Server, 2);
-  if peers_planted(true, &wire, &seen, None, planted)
-    != Err(TransportError::TransportParameterError)
-  {
-    return Err("missing retry_source_connection_id behind a Retry was passed over");
-  }
-  Ok(())
+  assert_eq!(
+    peers(true, &wire, &seen, None),
+    Err(TransportError::TransportParameterError)
+  );
 }
 
-fn run_mistake_03(planted: Option<Planted>) -> Result<(), &'static str> {
+#[test]
+fn mistake_03_active_cid_limit_cannot_shrink() {
   let seen = Seen {
     first_id: cid(1, 8),
     retry_id: None,
@@ -567,19 +594,15 @@ fn run_mistake_03(planted: Option<Planted>) -> Result<(), &'static str> {
     .unwrap();
   let wire = encode_tp(&new_tp, EndpointRole::Server, 3);
   let old_eight = Eight::of(&old_tp);
-  if peers_planted(true, &wire, &seen, Some(&old_eight), planted)
-    != Err(TransportError::ProtocolViolation)
-  {
-    return Err("active_connection_id_limit was allowed to shrink");
-  }
-  if Eight::of(&new_tp).holds_planted(&old_eight, planted == Some(Planted::AllowCidLimitShrink), false)
-  {
-    return Err("Eight::holds allowed active_connection_id_limit to shrink");
-  }
-  Ok(())
+  assert_eq!(
+    peers(true, &wire, &seen, Some(&old_eight)),
+    Err(TransportError::ProtocolViolation)
+  );
+  assert!(!Eight::of(&new_tp).holds(&old_eight));
 }
 
-fn run_mistake_04(planted: Option<Planted>) -> Result<(), &'static str> {
+#[test]
+fn mistake_04_gone_max_datagram_frame_size_fails_holds() {
   let seen = Seen {
     first_id: cid(1, 8),
     retry_id: None,
@@ -593,33 +616,21 @@ fn run_mistake_04(planted: Option<Planted>) -> Result<(), &'static str> {
     .with_initial_source_connection_id(Some(seen.theirs));
   let wire = encode_tp(&new_tp, EndpointRole::Server, 4);
   let old_eight = Eight::of(&old_tp);
-  if peers_planted(true, &wire, &seen, Some(&old_eight), planted)
-    != Err(TransportError::ProtocolViolation)
-  {
-    return Err("absent max_datagram_frame_size counted as unchanged");
-  }
-  if Eight::of(&new_tp).holds_planted(
-    &old_eight,
-    false,
-    planted == Some(Planted::GoneDatagramUnchanged),
-  ) {
-    return Err("Eight::holds treated gone max_datagram_frame_size as unchanged");
-  }
-  Ok(())
-}
-
-fn run_mistake_05(planted: Option<Planted>) -> Result<(), &'static str> {
-  let cfg = Config::for_client().with_idle_planted(
-    Duration::from_micros(500),
-    planted == Some(Planted::IdleSubMsBecomesNone),
+  assert_eq!(
+    peers(true, &wire, &seen, Some(&old_eight)),
+    Err(TransportError::ProtocolViolation)
   );
-  if cfg.idle() != Duration::from_millis(1) {
-    return Err("idle time below 1 ms became none");
-  }
-  Ok(())
+  assert!(!Eight::of(&new_tp).holds(&old_eight));
 }
 
-fn run_mistake_06(planted: Option<Planted>) -> Result<(), &'static str> {
+#[test]
+fn mistake_05_sub_millisecond_idle_rounds_up_to_1ms() {
+  let cfg = Config::for_client().with_idle(Duration::from_micros(500));
+  assert_eq!(cfg.idle(), Duration::from_millis(1));
+}
+
+#[test]
+fn mistake_06_server_sends_first_id_not_retry_id_as_original_dcid() {
   let first_id = cid(1, 8);
   let retry_id = cid(3, 8);
   let our_id = cid(2, 8);
@@ -628,57 +639,11 @@ fn run_mistake_06(planted: Option<Planted>) -> Result<(), &'static str> {
     retry_id: Some(retry_id),
     theirs: cid(4, 8),
   };
-  let tp = ours_planted(
+  let tp = ours(
     &Config::for_server(),
     our_id,
     Some((&seen, ResetToken::new([0x55; 16]))),
-    planted,
   );
-  if tp.original_destination_connection_id() != Some(first_id) {
-    return Err("server sent Retry ID as original_destination_connection_id");
-  }
-  if tp.retry_source_connection_id() != Some(retry_id) {
-    return Err("server omitted retry_source_connection_id");
-  }
-  Ok(())
-}
-
-#[test]
-fn mistake_01_retry_source_cid_without_retry_is_rejected() {
-  run_mistake_01(None).unwrap();
-}
-
-#[test]
-fn mistake_02_missing_retry_source_cid_behind_retry_is_rejected() {
-  run_mistake_02(None).unwrap();
-}
-
-#[test]
-fn mistake_03_active_cid_limit_cannot_shrink() {
-  run_mistake_03(None).unwrap();
-}
-
-#[test]
-fn mistake_04_gone_max_datagram_frame_size_fails_holds() {
-  run_mistake_04(None).unwrap();
-}
-
-#[test]
-fn mistake_05_sub_millisecond_idle_rounds_up_to_1ms() {
-  run_mistake_05(None).unwrap();
-}
-
-#[test]
-fn mistake_06_server_sends_first_id_not_retry_id_as_original_dcid() {
-  run_mistake_06(None).unwrap();
-}
-
-#[test]
-fn each_planted_mistake_turns_its_test_red() {
-  assert!(run_mistake_01(Some(Planted::IgnoreExtraRetryId)).is_err());
-  assert!(run_mistake_02(Some(Planted::IgnoreMissingRetryId)).is_err());
-  assert!(run_mistake_03(Some(Planted::AllowCidLimitShrink)).is_err());
-  assert!(run_mistake_04(Some(Planted::GoneDatagramUnchanged)).is_err());
-  assert!(run_mistake_05(Some(Planted::IdleSubMsBecomesNone)).is_err());
-  assert!(run_mistake_06(Some(Planted::ServerUsesRetryIdAsFirst)).is_err());
+  assert_eq!(tp.original_destination_connection_id(), Some(first_id));
+  assert_eq!(tp.retry_source_connection_id(), Some(retry_id));
 }

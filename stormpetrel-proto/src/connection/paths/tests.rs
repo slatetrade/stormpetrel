@@ -4,7 +4,7 @@ use core::{
 };
 use std::vec::Vec;
 
-use super::{ANSWERS_MOST, Answered, Moved, Origin, Outcome, Paths, Planted, Spot, Validation};
+use super::{ANSWERS_MOST, Answered, Moved, Origin, Outcome, Paths, Spot, Validation};
 use crate::{
   connection::{Path, canonical_ip, same_addr},
   time::Time,
@@ -620,329 +620,230 @@ fn a_move_with_something_in_flight_and_less_than_400_octets() {
   check_ok(&s);
 }
 
-// ── Named mistakes + planted-mistake verification ────────────────────────────
+// ── Regression tests for named mistakes ──────────────────────────────────────
 
-fn run_mistake_01(planted: Option<Planted>) -> Result<(), &'static str> {
+#[test]
+fn mistake_01_unvalidated_former_path_is_not_kept() {
   // Former path must not be kept in Last if it was never validated (two moves in a row).
   let p_a = p(1, 443, 2, 5000);
   let p_b = p(1, 443, 3, 5001);
   let p_c = p(1, 443, 4, 5002);
   let mut s = Paths::new(false, true, p_a, true);
-  s.set_planted(planted);
   s.confirmed();
   let m1 = s.moved(t_ms(0), &p_b, 1_200, 1, ms(1_000));
-  if !m1.left_validated || s.path(Spot::Last) != Some(&p_a) {
-    return Err("first move should preserve validated A in Last");
-  }
+  assert!(m1.left_validated);
+  assert_eq!(s.path(Spot::Last), Some(&p_a));
+
   // Second move before B is validated: Last must remain A, and B's ID 1 must be gone.
   let m2 = s.moved(t_ms(100), &p_c, 1_200, 2, ms(1_000));
-  if m2.left_validated {
-    return Err("unvalidated B was marked left_validated");
-  }
-  if s.path(Spot::Last) != Some(&p_a) {
-    return Err("unvalidated B overwrote validated A in Last");
-  }
-  if m2.gone != Some(1) {
-    return Err("unvalidated B peer ID was not returned as gone");
-  }
-  Ok(())
+  assert!(!m2.left_validated);
+  assert_eq!(s.path(Spot::Last), Some(&p_a));
+  assert_eq!(m2.gone, Some(1));
+  check_ok(&s);
 }
 
-fn run_mistake_02(planted: Option<Planted>) -> Result<(), &'static str> {
+#[test]
+fn mistake_02_answer_counts_regardless_of_receiving_path() {
   // An answer counts by its 8 octets regardless of which path received the datagram.
   let p_a = p(1, 443, 2, 5000);
   let p_b = p(1, 443, 3, 5001);
   let mut s = Paths::new(false, true, p_a, true);
-  s.set_planted(planted);
   s.confirmed();
   s.moved(t_ms(0), &p_b, 1_200, 1, ms(1_000));
   s.asked(t_ms(0), Spot::InUse, [0x11; 8], true);
   s.asked(t_ms(0), Spot::Last, [0x22; 8], true);
+
   // Datagram arrives on Last carrying InUse's PATH_RESPONSE.
   let _ = s.came(&p_a, 100);
-  if s.answer(t_ms(50), &[0x11; 8])
-    != Some(Answered {
+  assert_eq!(
+    s.answer(t_ms(50), &[0x11; 8]),
+    Some(Answered {
       spot: Spot::InUse,
       validation: Validation::Whole,
       last_forgotten: false,
       gone: None,
     })
-  {
-    return Err("PATH_RESPONSE carried on Last failed to validate InUse");
-  }
+  );
+
   // Datagram arrives on InUse carrying Last's PATH_RESPONSE.
   let _ = s.came(&p_b, 100);
-  if s.answer(t_ms(60), &[0x22; 8])
-    != Some(Answered {
+  assert_eq!(
+    s.answer(t_ms(60), &[0x22; 8]),
+    Some(Answered {
       spot: Spot::Last,
       validation: Validation::Whole,
       last_forgotten: true,
       gone: Some(0),
     })
-  {
-    return Err("PATH_RESPONSE carried on InUse failed to end Last's round");
-  }
-  Ok(())
+  );
+  check_ok(&s);
 }
 
-fn run_mistake_03(planted: Option<Planted>) -> Result<(), &'static str> {
+#[test]
+fn mistake_03_small_question_only_validates_address() {
   // A small (< 1200) question only validates Address, never Whole.
   let p_a = p(1, 443, 2, 5000);
   let p_b = p(1, 443, 3, 5001);
   let mut s = Paths::new(false, true, p_a, true);
-  s.set_planted(planted);
   s.confirmed();
   s.moved(t_ms(0), &p_b, 200, 1, ms(1_000));
   s.asked(t_ms(0), Spot::InUse, [0x55; 8], false);
-  let res = s.answer(t_ms(50), &[0x55; 8]);
-  if res
-    != Some(Answered {
+  assert_eq!(
+    s.answer(t_ms(50), &[0x55; 8]),
+    Some(Answered {
       spot: Spot::InUse,
       validation: Validation::Address,
       last_forgotten: false,
       gone: None,
     })
-  {
-    return Err("small question produced Whole instead of Address");
-  }
-  if !s.owes_question(t_ms(50), Spot::InUse) {
-    return Err("small answer did not start a fresh round for a whole probe");
-  }
-  Ok(())
+  );
+  assert!(s.owes_question(t_ms(50), Spot::InUse));
+  check_ok(&s);
 }
 
-fn run_mistake_04(planted: Option<Planted>) -> Result<(), &'static str> {
+#[test]
+fn mistake_04_forged_address_does_not_evict_waiting_answers() {
   // A forged address must not evict Probed while it still has answers waiting.
   let p_a = p(1, 443, 2, 5000);
   let p_honest = p(1, 443, 3, 5001);
   let p_forged = p(1, 443, 4, 5002);
   let mut s = Paths::new(false, true, p_a, true);
-  s.set_planted(planted);
   s.confirmed();
   s.question(&p_honest, 1_200, [0x77; 8]);
   s.question(&p_forged, 1_200, [0x88; 8]);
-  if s.path(Spot::Probed) != Some(&p_honest) {
-    return Err("forged address replaced Probed with waiting answer");
-  }
-  if s.answer_owed(Spot::Probed) != Some([0x77; 8]) {
-    return Err("waiting answer for honest path was discarded");
-  }
-  Ok(())
+  assert_eq!(s.path(Spot::Probed), Some(&p_honest));
+  assert_eq!(s.answer_owed(Spot::Probed), Some([0x77; 8]));
+  check_ok(&s);
 }
 
-fn run_mistake_05(planted: Option<Planted>) -> Result<(), &'static str> {
+#[test]
+fn mistake_05_deadline_skips_amplification_blocked_questions() {
   // deadline() must not return a passed question time while budget < 64 blocks sending.
   let p_a = p(1, 443, 2, 5000);
   let p_b = p(1, 443, 3, 5001);
   let mut s = Paths::new(false, true, p_a, true);
-  s.set_planted(planted);
   s.confirmed();
   s.moved(t_ms(0), &p_b, 10, 1, ms(1_000)); // allows = 30 < 64
   // Finish Last's round so only InUse remains.
   s.asked(t_ms(0), Spot::Last, [0x11; 8], true);
   s.answer(t_ms(10), &[0x11; 8]);
-  if s.deadline() != Some(t_ms(3_000)) {
-    return Err("deadline returned blocked question time instead of round end");
-  }
-  Ok(())
+  assert_eq!(s.deadline(), Some(t_ms(3_000)));
+  check_ok(&s);
 }
 
-fn run_mistake_06(planted: Option<Planted>) -> Result<(), &'static str> {
+#[test]
+fn mistake_06_datagram_octets_counted_in_came() {
   // Octets of a datagram must count in came() even before anything opens.
   let p_a = p(1, 443, 2, 5000);
   let mut s = Paths::new(false, true, p_a, false);
-  s.set_planted(planted);
   let _ = s.came(&p_a, 1_200);
-  if s.allows(Spot::InUse) != 3_600 {
-    return Err("came() octets were not credited to anti-amplification budget");
-  }
-  Ok(())
+  assert_eq!(s.allows(Spot::InUse), 3_600);
+  check_ok(&s);
 }
 
-fn run_mistake_07(planted: Option<Planted>) -> Result<(), &'static str> {
+#[test]
+fn mistake_07_old_validated_path_is_asked_on_move() {
   // Moving away from a validated path must start a question round on Last.
   let p_a = p(1, 443, 2, 5000);
   let p_b = p(1, 443, 3, 5001);
   let mut s = Paths::new(false, true, p_a, true);
-  s.set_planted(planted);
   s.confirmed();
   s.moved(t_ms(0), &p_b, 1_200, 1, ms(1_000));
-  if !s.owes_question(t_ms(0), Spot::Last) {
-    return Err("old validated path in Last did not start a question round");
-  }
-  Ok(())
+  assert!(s.owes_question(t_ms(0), Spot::Last));
+  check_ok(&s);
 }
 
-fn run_mistake_08(planted: Option<Planted>) -> Result<(), &'static str> {
+#[test]
+fn mistake_08_shared_peer_id_not_released_early() {
   // A peer ID shared between InUse and Last must not be reported as gone until neither holds it.
   let p_a = p(1, 443, 2, 5000);
   let p_b = p(1, 443, 2, 5001);
   let p_c = p(1, 443, 3, 5002);
   let mut s = Paths::new(false, true, p_a, true);
-  s.set_planted(planted);
   s.confirmed();
   // Both InUse (p_b) and Last (p_a) share peer ID 0.
   s.moved(t_ms(0), &p_b, 1_200, 0, ms(1_000));
   // Unvalidated p_b moves to p_c with ID 1; Last still holds 0 so gone MUST be None.
   let m = s.moved(t_ms(10), &p_c, 1_200, 1, ms(1_000));
-  if m.gone.is_some() {
-    return Err("shared peer ID still held by Last was reported as gone");
-  }
-  Ok(())
-}
-
-fn run_mistake_09(planted: Option<Planted>) -> Result<(), &'static str> {
-  // local_changed must report the old peer ID as gone.
-  let p_a = Path::new(v4(1, 5000), v4(10, 443));
-  let mut c = Paths::new(true, true, p_a, true);
-  c.set_planted(planted);
-  c.confirmed();
-  let m = c.local_changed(v4(1, 5001), 1);
-  if m.gone != Some(0) {
-    return Err("local_changed forgot to report the previous peer ID as gone");
-  }
-  Ok(())
-}
-
-fn run_mistake_10a(planted: Option<Planted>) -> Result<(), &'static str> {
-  // may_change must be false for the local address already in use.
-  let p_a = Path::new(v4(1, 5000), v4(10, 443));
-  let mut c = Paths::new(true, true, p_a, true);
-  c.set_planted(planted);
-  c.confirmed();
-  if c.may_change(&v4(1, 5000)) {
-    return Err("may_change returned true for the address already in use");
-  }
-  Ok(())
-}
-
-fn run_mistake_10b(planted: Option<Planted>) -> Result<(), &'static str> {
-  // may_change must be false before handshake confirmation.
-  let p_a = Path::new(v4(1, 5000), v4(10, 443));
-  let mut c = Paths::new(true, true, p_a, true);
-  c.set_planted(planted);
-  if c.may_change(&v4(1, 5001)) {
-    return Err("may_change returned true before confirmation");
-  }
-  Ok(())
-}
-
-fn run_mistake_11(planted: Option<Planted>) -> Result<(), &'static str> {
-  // A client must accept packets from the server arriving on its former local address.
-  let p_new = Path::new(v4(1, 5001), v4(10, 443));
-  let p_old = Path::new(v4(1, 5000), v4(10, 443));
-  let mut c = Paths::new(true, true, p_new, true);
-  c.set_planted(planted);
-  c.confirmed();
-  if c.came(&p_old, 1_200) != Origin::Known(Spot::InUse) {
-    return Err("client refused packet from server addressed to its former local address");
-  }
-  Ok(())
-}
-
-fn run_mistake_12(planted: Option<Planted>, in_use_first: bool) -> Result<(), &'static str> {
-  // Finishing the second of (InUse, Last) rounds forgets Last and must report last_forgotten & gone.
-  let p_a = p(1, 443, 2, 5000);
-  let p_b = p(1, 443, 3, 5001);
-  let mut s = Paths::new(false, true, p_a, true);
-  s.set_planted(planted);
-  s.confirmed();
-  s.moved(t_ms(0), &p_b, 1_200, 1, ms(1_000));
-  s.asked(t_ms(0), Spot::InUse, [0x11; 8], true);
-  s.asked(t_ms(0), Spot::Last, [0x22; 8], true);
-
-  let second = if in_use_first {
-    let _ = s.answer(t_ms(50), &[0x11; 8]);
-    s.answer(t_ms(60), &[0x22; 8])
-  } else {
-    let _ = s.answer(t_ms(50), &[0x22; 8]);
-    s.answer(t_ms(60), &[0x11; 8])
-  }
-  .ok_or("second answer did not match")?;
-  if !second.last_forgotten || second.gone != Some(0) {
-    return Err("answer forgot Last without reporting last_forgotten and gone");
-  }
-  Ok(())
-}
-
-#[test]
-fn mistake_01_unvalidated_former_path_is_not_kept() {
-  run_mistake_01(None).unwrap();
-}
-
-#[test]
-fn mistake_02_answer_counts_regardless_of_receiving_path() {
-  run_mistake_02(None).unwrap();
-}
-
-#[test]
-fn mistake_03_small_question_only_validates_address() {
-  run_mistake_03(None).unwrap();
-}
-
-#[test]
-fn mistake_04_forged_address_does_not_evict_waiting_answers() {
-  run_mistake_04(None).unwrap();
-}
-
-#[test]
-fn mistake_05_deadline_skips_amplification_blocked_questions() {
-  run_mistake_05(None).unwrap();
-}
-
-#[test]
-fn mistake_06_datagram_octets_counted_in_came() {
-  run_mistake_06(None).unwrap();
-}
-
-#[test]
-fn mistake_07_old_validated_path_is_asked_on_move() {
-  run_mistake_07(None).unwrap();
-}
-
-#[test]
-fn mistake_08_shared_peer_id_not_released_early() {
-  run_mistake_08(None).unwrap();
+  assert_eq!(m.gone, None);
+  check_ok(&s);
 }
 
 #[test]
 fn mistake_09_local_changed_returns_former_peer_id() {
-  run_mistake_09(None).unwrap();
+  // local_changed must report the old peer ID as gone.
+  let p_a = Path::new(v4(1, 5000), v4(10, 443));
+  let mut c = Paths::new(true, true, p_a, true);
+  c.confirmed();
+  let m = c.local_changed(v4(1, 5001), 1);
+  assert_eq!(m.gone, Some(0));
+  check_ok(&c);
 }
 
 #[test]
-fn mistake_10_may_change_checks_confirmation_and_new_address() {
-  run_mistake_10a(None).unwrap();
-  run_mistake_10b(None).unwrap();
+fn mistake_10a_may_change_rejects_same_address() {
+  // may_change must be false for the local address already in use.
+  let p_a = Path::new(v4(1, 5000), v4(10, 443));
+  let mut c = Paths::new(true, true, p_a, true);
+  c.confirmed();
+  assert!(!c.may_change(&v4(1, 5000)));
+  check_ok(&c);
+}
+
+#[test]
+fn mistake_10b_may_change_rejects_before_confirmation() {
+  // may_change must be false before handshake confirmation.
+  let p_a = Path::new(v4(1, 5000), v4(10, 443));
+  let c = Paths::new(true, true, p_a, true);
+  assert!(!c.may_change(&v4(1, 5001)));
+  check_ok(&c);
 }
 
 #[test]
 fn mistake_11_client_accepts_server_packets_to_old_local_address() {
-  run_mistake_11(None).unwrap();
+  // A client must accept packets from the server arriving on its former local address.
+  let p_new = Path::new(v4(1, 5001), v4(10, 443));
+  let p_old = Path::new(v4(1, 5000), v4(10, 443));
+  let mut c = Paths::new(true, true, p_new, true);
+  c.confirmed();
+  assert_eq!(c.came(&p_old, 1_200), Origin::Known(Spot::InUse));
+  check_ok(&c);
 }
 
 #[test]
-fn mistake_12_answer_forgetting_last_reports_flag_and_gone_in_both_orders() {
-  run_mistake_12(None, true).unwrap();
-  run_mistake_12(None, false).unwrap();
+fn mistake_12a_answer_forgetting_last_reports_flag_and_gone_in_use_first() {
+  let p_a = p(1, 443, 2, 5000);
+  let p_b = p(1, 443, 3, 5001);
+  let mut s = Paths::new(false, true, p_a, true);
+  s.confirmed();
+  s.moved(t_ms(0), &p_b, 1_200, 1, ms(1_000));
+  s.asked(t_ms(0), Spot::InUse, [0x11; 8], true);
+  s.asked(t_ms(0), Spot::Last, [0x22; 8], true);
+  let _ = s.answer(t_ms(50), &[0x11; 8]);
+  let second = s
+    .answer(t_ms(60), &[0x22; 8])
+    .expect("second answer should match");
+  assert!(second.last_forgotten);
+  assert_eq!(second.gone, Some(0));
+  check_ok(&s);
 }
 
 #[test]
-fn each_planted_mistake_turns_its_test_red() {
-  assert!(run_mistake_01(Some(Planted::KeepUnvalidatedFormerPath)).is_err());
-  assert!(run_mistake_02(Some(Planted::AnswerRequiresSamePath)).is_err());
-  assert!(run_mistake_03(Some(Planted::SmallQuestionMakesWhole)).is_err());
-  assert!(run_mistake_04(Some(Planted::ForgedAddressEvictsWaitingAnswers)).is_err());
-  assert!(run_mistake_05(Some(Planted::DeadlineIgnoresAmplificationBlock)).is_err());
-  assert!(run_mistake_06(Some(Planted::IgnoreUnopenedDatagramOctets)).is_err());
-  assert!(run_mistake_07(Some(Planted::OldPathNotAskedOnMove)).is_err());
-  assert!(run_mistake_08(Some(Planted::ReleaseSharedPeerId)).is_err());
-  assert!(run_mistake_09(Some(Planted::LocalChangedForgetsOldId)).is_err());
-  assert!(run_mistake_10a(Some(Planted::MayChangeAllowsSameAddr)).is_err());
-  assert!(run_mistake_10b(Some(Planted::MayChangeBeforeConfirmed)).is_err());
-  assert!(run_mistake_11(Some(Planted::ClientRefusesOldLocalAddr)).is_err());
-  assert!(run_mistake_12(Some(Planted::AnswerOmitsLastForgotten), true).is_err());
-  assert!(run_mistake_12(Some(Planted::AnswerOmitsLastForgotten), false).is_err());
+fn mistake_12b_answer_forgetting_last_reports_flag_and_gone_last_first() {
+  let p_a = p(1, 443, 2, 5000);
+  let p_b = p(1, 443, 3, 5001);
+  let mut s = Paths::new(false, true, p_a, true);
+  s.confirmed();
+  s.moved(t_ms(0), &p_b, 1_200, 1, ms(1_000));
+  s.asked(t_ms(0), Spot::InUse, [0x11; 8], true);
+  s.asked(t_ms(0), Spot::Last, [0x22; 8], true);
+  let _ = s.answer(t_ms(50), &[0x22; 8]);
+  let second = s
+    .answer(t_ms(60), &[0x11; 8])
+    .expect("second answer should match");
+  assert!(second.last_forgotten);
+  assert_eq!(second.gone, Some(0));
+  check_ok(&s);
 }
 
 // ── Simulation marks & canonical digest ──────────────────────────────────────

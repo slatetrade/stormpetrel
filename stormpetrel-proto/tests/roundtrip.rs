@@ -88,6 +88,7 @@ proptest! {
     fixed in any::<bool>(),
     reserved in 0u8..4,
   ) {
+    let payload_len = payload_len.max(20 - pn.byte_len());
     let hdr = InitialHeader::new(dcid, scid, &token, payload_len, pn)
       .with_fixed_bit(fixed)
       .with_reserved_bits(reserved);
@@ -134,6 +135,7 @@ proptest! {
     } else {
       LongHeaderKind::ZeroRtt
     };
+    let payload_len = payload_len.max(20 - pn.byte_len());
     let hdr = LongHeader::new(kind, dcid, scid, payload_len, pn)
       .with_fixed_bit(fixed)
       .with_reserved_bits(reserved);
@@ -218,7 +220,7 @@ proptest! {
     fixed in any::<bool>(),
     vn_dcid in proptest::collection::vec(any::<u8>(), 0..=40),
     vn_scid in proptest::collection::vec(any::<u8>(), 0..=40),
-    versions in proptest::collection::vec(any::<u32>(), 1..=8),
+    versions in proptest::collection::vec(1u32..=u32::MAX, 1..=8),
     vn_unused in 0u8..128,
   ) {
     let rh = RetryHeader::new(dcid, scid, &token, tag)

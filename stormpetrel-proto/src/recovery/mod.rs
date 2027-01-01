@@ -1059,6 +1059,9 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     confirmed: bool,
     mut settle: impl Settle<T>,
   ) -> Result<(), TransportError> {
+    if self.space(space).discarded {
+      return Ok(());
+    }
     self.record_now(now);
     let eff_now = self.last_now.unwrap_or(now);
 

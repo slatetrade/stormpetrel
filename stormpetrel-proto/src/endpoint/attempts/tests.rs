@@ -872,6 +872,77 @@ fn digest_is_deterministic_and_sensitive_to_state() {
   assert_eq!(a.digest(), b.digest());
 }
 
+#[cfg(feature = "simulation")]
+#[test]
+fn digest_distinguishes_free_list_order() {
+  let limits = AttemptLimits::new().with_attempts(3);
+  let mut a = Attempts::new_in(limits, Global).unwrap();
+  let mut b = Attempts::new_in(limits, Global).unwrap();
+  let path = Path::new(v4(1, 443), v4(2, 5000));
+  let first = First {
+    to: cid(&[1; 8]),
+    from: cid(&[2; 8]),
+  };
+
+  let mut slots_a = [0u32; 3];
+  let mut slots_b = [0u32; 3];
+  for i in 0..3u32 {
+    slots_a[i as usize] = a
+      .begin(
+        t_s(u64::from(i)),
+        100,
+        path,
+        first,
+        Judged::None,
+        1_200,
+        Handle::new(i, 0),
+      )
+      .unwrap();
+    slots_b[i as usize] = b
+      .begin(
+        t_s(u64::from(i)),
+        100,
+        path,
+        first,
+        Judged::None,
+        1_200,
+        Handle::new(i, 0),
+      )
+      .unwrap();
+  }
+
+  // Return the three slots in two orders with the same head (`0`) but different
+  // tails (`0 -> 1 -> 2` vs `0 -> 2 -> 1`).
+  for slot in [slots_a[2], slots_a[1], slots_a[0]] {
+    assert!(a.forget(slot).is_some());
+  }
+  for slot in [slots_b[1], slots_b[2], slots_b[0]] {
+    assert!(b.forget(slot).is_some());
+  }
+  check_ok(&a);
+  check_ok(&b);
+
+  assert_ne!(a.digest(), b.digest());
+
+  // The next two begin() calls hand out different slot pairs because of the
+  // free-list tail order.
+  let a_pair = (
+    a.begin(t_s(10), 100, path, first, Judged::None, 1_200, Handle::new(10, 0))
+      .unwrap(),
+    a.begin(t_s(11), 100, path, first, Judged::None, 1_200, Handle::new(11, 0))
+      .unwrap(),
+  );
+  let b_pair = (
+    b.begin(t_s(10), 100, path, first, Judged::None, 1_200, Handle::new(10, 0))
+      .unwrap(),
+    b.begin(t_s(11), 100, path, first, Judged::None, 1_200, Handle::new(11, 0))
+      .unwrap(),
+  );
+  assert_ne!(a_pair, b_pair);
+  assert_eq!(a_pair.0, b_pair.0);
+  assert_ne!(a_pair.1, b_pair.1);
+}
+
 // ── Independent second model (10,000 seeds × 200 steps) ──────────────────────
 
 struct Rng(u64);

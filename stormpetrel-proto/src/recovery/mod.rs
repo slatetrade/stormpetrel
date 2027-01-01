@@ -1520,7 +1520,9 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       (true, false) => Owed { counts: [2, 0, 0] },
       (false, true) if has_data => Owed { counts: [0, 1, 1] },
       (false, true) => Owed { counts: [0, 2, 0] },
+      (false, false) if k_hs && has_data => Owed { counts: [0, 1, 1] },
       (false, false) if k_hs => Owed { counts: [0, 1, 0] },
+      (false, false) if k_init && has_data => Owed { counts: [1, 0, 1] },
       (false, false) if k_init => Owed { counts: [1, 0, 0] },
       (false, false) => Owed::NONE,
     }

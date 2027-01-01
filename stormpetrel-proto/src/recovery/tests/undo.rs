@@ -12,7 +12,7 @@ use crate::{
 };
 
 use super::{
-  super::{Fate, INITIAL_DATAGRAM, Recovery, Room, Sent, View, undo::Undo},
+  super::{Fate, INITIAL_DATAGRAM, PathState, Recovery, Room, Sent, View, undo::Undo},
   MS, decode_ack_buf, encode_ack_buf, pkt,
 };
 
@@ -130,8 +130,10 @@ fn undo_restores_cubic_and_newreno_and_preserves_datagram_and_idle() {
     );
 
     // Naming p1 clears the last tracked bit -> window restores to pre_cut_window!
+    // Also acknowledge p2 and p3 so no unacknowledged packets remain in flight
+    // when checking that idleness survived take_back below.
     t += 2;
-    let ack_p1 = encode_ack_buf(&[(p4, p4), (p0, p1)], None);
+    let ack_p1 = encode_ack_buf(&[(p0, p4)], None);
     rec
       .handle_ack(
         Time::from_nanos(t * MS),
@@ -196,7 +198,7 @@ fn a_true_loss_behind_an_undo() {
     // truly lost later!), p4, p5.
     let p0 = rec.sent(Time::from_nanos(t * MS), Space::Data, pkt(1_200, true));
     t += 1;
-    let p1 = rec.sent(Time::from_nanos(t * MS), Space::Data, pkt(1_200, true));
+    let _p1 = rec.sent(Time::from_nanos(t * MS), Space::Data, pkt(1_200, true));
     t += 1;
     let p2 = rec.sent(Time::from_nanos(t * MS), Space::Data, pkt(1_200, true));
     t += 1;
@@ -252,7 +254,7 @@ fn a_true_loss_behind_an_undo() {
     let _p6 = rec.sent(Time::from_nanos(t * MS), Space::Data, pkt(1_200, true));
     t += 1;
     let p7 = rec.sent(Time::from_nanos(t * MS), Space::Data, pkt(1_200, true));
-    t += 20;
+    t += 30;
     let ack_p7 = encode_ack_buf(&[(p7, p7), (p5, p5), (p0, p2)], None);
     let mut lost_p3 = false;
     rec
@@ -558,9 +560,226 @@ fn late_ack_for_non_in_flight_or_path_probe_and_loss_timer_isolation() {
   let _ = (p_real, p_keep1, p_keep2);
 }
 
+#[test]
+fn time_loss_disables_three_packet_threshold_grows_k_once_per_rtt_and_resets_after_calm_cuts() {
+  assert!(size_of::<PathState>() <= 344);
+
+  let mut rec = new_rec(CongestionAlgorithm::Cubic);
+  assert_eq!(rec.time_loss_state(), (false, 0, 0, 0));
+  let mut t = grow_window(&mut rec, 10, 4);
+
+  // Trigger first spurious loss: p0, p1 declared lost behind p4, then p0 arrives.
+  let p0 = rec.sent(Time::from_nanos(t * MS), Space::Data, pkt(1_200, true));
+  t += 1;
+  let p1 = rec.sent(Time::from_nanos(t * MS), Space::Data, pkt(1_200, true));
+  t += 1;
+  let _p2 = rec.sent(Time::from_nanos(t * MS), Space::Data, pkt(1_200, true));
+  t += 1;
+  let _p3 = rec.sent(Time::from_nanos(t * MS), Space::Data, pkt(1_200, true));
+  t += 1;
+  let p4 = rec.sent(Time::from_nanos(t * MS), Space::Data, pkt(1_200, true));
+  t += 20;
+  let a4 = encode_ack_buf(&[(p4, p4)], None);
+  rec
+    .handle_ack(
+      Time::from_nanos(t * MS),
+      Space::Data,
+      &decode_ack_buf(&a4),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  assert_eq!(rec.time_loss_state(), (false, 0, 0, 0));
+
+  // Naming p0 activates by_time = true, k = 1, calm = 16, k_from = next.
+  t += 1;
+  let a0 = encode_ack_buf(&[(p4, p4), (p0, p0)], None);
+  rec
+    .handle_ack(
+      Time::from_nanos(t * MS),
+      Space::Data,
+      &decode_ack_buf(&a0),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  let (by_time, k, k_from, calm) = rec.time_loss_state();
+  assert!(by_time);
+  assert_eq!(k, 1);
+  assert_eq!(calm, 16);
+  assert_eq!(k_from, rec.next_packet_number(Space::Data));
+
+  // Naming p1 (which is < k_from, from the same RTT) must NOT grow k!
+  t += 1;
+  let a1 = encode_ack_buf(&[(p4, p4), (p0, p1)], None);
+  rec
+    .handle_ack(
+      Time::from_nanos(t * MS),
+      Space::Data,
+      &decode_ack_buf(&a1),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  assert_eq!(
+    rec.time_loss_state().1,
+    1,
+    "k must not grow for another spurious loss below k_from"
+  );
+
+  // The 3-packet threshold is now disabled: sending 8 packets within 1 ms
+  // and ACKing only the 8th within 10 ms (< loss_delay) declares ZERO lost.
+  let mut batch = Vec::new();
+  for _ in 0..8 {
+    let pn = rec.sent(Time::from_nanos(t * MS), Space::Data, pkt(1_200, true));
+    batch.push(pn);
+  }
+  t += 10;
+  let hi = *batch.last().unwrap();
+  let a_hi = encode_ack_buf(&[(hi, hi)], None);
+  let mut lost_any = false;
+  rec
+    .handle_ack(
+      Time::from_nanos(t * MS),
+      Space::Data,
+      &decode_ack_buf(&a_hi),
+      Duration::ZERO,
+      true,
+      |_, fate| {
+        if fate == Fate::Lost {
+          lost_any = true;
+        }
+      },
+    )
+    .unwrap();
+  assert!(
+    !lost_any,
+    "by_time must not declare packets lost by the 3-packet threshold"
+  );
+
+  // Wait past loss_delay so batch[0] (>= k_from) is declared lost by time, then
+  // acknowledge batch[0] -> k grows from 1 to 2!
+  t += 40;
+  let pn_after = rec.sent(Time::from_nanos(t * MS), Space::Data, pkt(1_200, true));
+  t += 20;
+  let a_after = encode_ack_buf(&[(pn_after, pn_after)], None);
+  rec
+    .handle_ack(
+      Time::from_nanos(t * MS),
+      Space::Data,
+      &decode_ack_buf(&a_after),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  t += 1;
+  let a_late = encode_ack_buf(&[(pn_after, pn_after), (batch[0], batch[0])], None);
+  rec
+    .handle_ack(
+      Time::from_nanos(t * MS),
+      Space::Data,
+      &decode_ack_buf(&a_late),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  assert_eq!(
+    rec.time_loss_state().1,
+    2,
+    "spurious loss >= k_from grows k"
+  );
+  assert_eq!(
+    rec.time_loss_state().3,
+    16,
+    "spurious loss resets calm to 16"
+  );
+
+  // 16 genuine cuts (one per RTT) decrement calm to 0 and reset k back to 1
+  // while keeping by_time = true (count of three never comes back).
+  for cut_idx in 0..16u8 {
+    // Grow window above min_window so each loss genuinely cuts the window.
+    t = grow_window(&mut rec, t + 5, 3);
+    let lost_pn = rec.sent(Time::from_nanos(t * MS), Space::Data, pkt(1_200, true));
+    t += 80;
+    let probe_pn = rec.sent(Time::from_nanos(t * MS), Space::Data, pkt(1_200, true));
+    t += 20;
+    let ack = encode_ack_buf(&[(probe_pn, probe_pn)], None);
+    let w_before = rec.window();
+    rec
+      .handle_ack(
+        Time::from_nanos(t * MS),
+        Space::Data,
+        &decode_ack_buf(&ack),
+        Duration::ZERO,
+        true,
+        |_, _| {},
+      )
+      .unwrap();
+    assert!(
+      rec.window() < w_before,
+      "cut {cut_idx}: expected genuine window cut"
+    );
+    let _ = lost_pn;
+    if cut_idx < 15 {
+      assert_eq!(rec.time_loss_state().1, 2);
+      assert_eq!(rec.time_loss_state().3, 15 - cut_idx);
+    } else {
+      assert!(rec.time_loss_state().0);
+      assert_eq!(rec.time_loss_state().1, 1, "16th calm cut resets k to 1");
+      assert_eq!(rec.time_loss_state().3, 0);
+    }
+  }
+
+  // Verify count-of-three did NOT come back after calm hit 0.
+  let mut check_batch = Vec::new();
+  for _ in 0..6 {
+    let pn = rec.sent(Time::from_nanos(t * MS), Space::Data, pkt(1_200, true));
+    check_batch.push(pn);
+  }
+  t += 5;
+  let last_pn = *check_batch.last().unwrap();
+  let ack_check = encode_ack_buf(&[(last_pn, last_pn)], None);
+  let mut lost_by_3 = false;
+  rec
+    .handle_ack(
+      Time::from_nanos(t * MS),
+      Space::Data,
+      &decode_ack_buf(&ack_check),
+      Duration::ZERO,
+      true,
+      |_, fate| {
+        if fate == Fate::Lost {
+          lost_by_3 = true;
+        }
+      },
+    )
+    .unwrap();
+  assert!(
+    !lost_by_3,
+    "3-packet threshold must NOT return after calm reaches 0"
+  );
+
+  // PathState saves and restores (by_time, k, k_from, calm) per path.
+  let saved_state = rec.time_loss_state();
+  let path = rec.new_path();
+  assert_eq!(rec.time_loss_state(), (false, 0, 0, 0));
+  rec.restore_path(Time::from_nanos((t + 10) * MS), path);
+  assert_eq!(rec.time_loss_state(), saved_state);
+}
+
 // ---- Reordering Bar Simulation over `line::Line` ----
 
-fn run_bar_transfer(plan_fwd: line::Plan, owd: Duration, packets: u32, seed: u64) -> (u64, u64) {
+fn run_bar_transfer(
+  plan_fwd: line::Plan,
+  owd: Duration,
+  packets: u32,
+  seed: u64,
+) -> (u64, u64, u64) {
   let client_addr: SocketAddr = "192.0.2.1:4430".parse().unwrap();
   let server_addr: SocketAddr = "192.0.2.2:443".parse().unwrap();
 
@@ -710,69 +929,85 @@ fn run_bar_transfer(plan_fwd: line::Plan, owd: Duration, packets: u32, seed: u64
   }
   assert_eq!(acked_count, packets);
   let elapsed_ms = (net.now().as_nanos() / 1_000_000) as u64;
-  (elapsed_ms, total_sent)
+  (elapsed_ms, total_sent, net.report().lost())
 }
 
 #[test]
-fn undo_alone_beats_count_of_three_under_reordering() {
+fn undo_and_time_meet_reordering_bar() {
   let packets = if cfg!(miri) { 64 } else { 8_000 };
   let seeds = if cfg!(miri) { 1u64 } else { 10u64 };
-  let lines: &[(&str, u64, u64, u64, u16, u64, u64)] = &[
-    // (name, rate_bps_bytes, owd_ms, jitter_ms, loss_pm, ref_3pkt_jitter, ref_3pkt_burst)
-    ("116M_10ms_0", 14_500_000, 5, 1, 0, 7_296, 2_395),
-    ("928M_10ms_0", 116_000_000, 5, 2, 0, 10_334, 2_526),
-    ("232M_50ms_0", 29_000_000, 25, 10, 0, 51_066, 12_584),
-    ("928M_10ms_0.1", 116_000_000, 5, 2, 1, 10_495, 3_198),
-    ("232M_50ms_0.1", 29_000_000, 25, 10, 1, 52_489, 16_183),
+  let lines: &[(&str, u64, u64, u64, u16, u64)] = &[
+    // (name, rate_bps_bytes, owd_ms, jitter_ms, loss_pm, max_ratio_pct)
+    ("116M_10ms_0", 14_500_000, 5, 1, 0, 115),
+    ("928M_10ms_0", 116_000_000, 5, 2, 0, 115),
+    ("232M_50ms_0", 29_000_000, 25, 10, 0, 115),
+    ("928M_10ms_0.1", 116_000_000, 5, 2, 1, 140),
+    ("232M_50ms_0.1", 29_000_000, 25, 10, 1, 140),
   ];
 
-  for &(name, rate, owd_ms, jit_ms, loss_pm, ref_jit, ref_burst) in lines {
+  for &(name, rate, owd_ms, jit_ms, loss_pm, max_ratio_pct) in lines {
     let owd = Duration::from_millis(owd_ms);
     let jit = Duration::from_millis(jit_ms);
     let mut ord_sum = 0u64;
     let mut jit_sum = 0u64;
     let mut burst_sum = 0u64;
-    let mut jit_sent = 0u64;
-    let mut burst_sent = 0u64;
+    let mut jit_wasted = 0u64;
+    let mut burst_wasted = 0u64;
+
     for s in 0..seeds {
       let plan_ord = line::Plan::new()
         .with_rate(rate)
         .with_delay(owd..owd)
         .with_loss(loss_pm);
-      let (ms_o, _) = run_bar_transfer(plan_ord, owd, packets, 500 + s);
+      let (ms_o, _, _) = run_bar_transfer(plan_ord, owd, packets, 500 + s);
       ord_sum += ms_o;
 
       let plan_jit = line::Plan::new()
         .with_rate(rate)
         .with_delay(owd..owd + jit)
         .with_loss(loss_pm);
-      let (ms_j, sent_j) = run_bar_transfer(plan_jit, owd, packets, 1_000 + s);
+      let (ms_j, sent_j, lost_j) = run_bar_transfer(plan_jit, owd, packets, 1_000 + s);
       jit_sum += ms_j;
-      jit_sent += sent_j;
+      jit_wasted += sent_j.saturating_sub(u64::from(packets).saturating_add(lost_j));
 
       let plan_burst = line::Plan::new()
         .with_rate(rate)
         .with_delay(owd..owd)
         .with_late_bursts(32, 100, jit)
         .with_loss(loss_pm);
-      let (ms_b, sent_b) = run_bar_transfer(plan_burst, owd, packets, 2_000 + s);
+      let (ms_b, sent_b, lost_b) = run_bar_transfer(plan_burst, owd, packets, 2_000 + s);
       burst_sum += ms_b;
-      burst_sent += sent_b;
+      burst_wasted += sent_b.saturating_sub(u64::from(packets).saturating_add(lost_b));
     }
+
     let avg_ord = (ord_sum / seeds).max(1);
     let avg_jit = jit_sum / seeds;
     let avg_burst = burst_sum / seeds;
+    let max_wasted = u64::from(packets) * seeds / 100;
     std::eprintln!(
-      "UNDO_ALONE_BAR {name}: ord={avg_ord}ms jit={avg_jit}ms (ref={ref_jit}ms, sent={jit_sent}) burst={avg_burst}ms (ref={ref_burst}ms, sent={burst_sent})"
+      "UNDO_TIME_BAR {name}: ord={avg_ord}ms jit={avg_jit}ms ({:.3}x, wasted={jit_wasted}/{}) burst={avg_burst}ms ({:.3}x, wasted={burst_wasted}/{})",
+      avg_jit as f64 / avg_ord as f64,
+      u64::from(packets) * seeds,
+      avg_burst as f64 / avg_ord as f64,
+      u64::from(packets) * seeds,
     );
+
     if !cfg!(miri) {
       assert!(
-        avg_jit < ref_jit,
-        "{name} jitter: undo {avg_jit} ms must beat count-of-three {ref_jit} ms"
+        avg_jit * 100 <= avg_ord * max_ratio_pct,
+        "{name} jitter: {avg_jit} ms exceeds {max_ratio_pct}% of in-order {avg_ord} ms"
       );
       assert!(
-        avg_burst < ref_burst,
-        "{name} bursts: undo {avg_burst} ms must beat count-of-three {ref_burst} ms"
+        avg_burst * 100 <= avg_ord * max_ratio_pct,
+        "{name} bursts: {avg_burst} ms exceeds {max_ratio_pct}% of in-order {avg_ord} ms"
+      );
+      assert!(
+        jit_wasted <= max_wasted,
+        "{name} jitter wasted {jit_wasted} packets (> 1% limit {max_wasted})"
+      );
+      assert!(
+        burst_wasted <= max_wasted,
+        "{name} bursts wasted {burst_wasted} packets (> 1% limit {max_wasted})"
       );
     }
   }

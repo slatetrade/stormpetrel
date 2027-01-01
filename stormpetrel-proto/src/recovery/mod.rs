@@ -51,6 +51,7 @@ const MAX_PTO_BACKOFF: u8 = 16;
 const MIN_ITEM_ROOM: usize = 32;
 const PERSISTENT_CONGESTION_THRESHOLD: u32 = 3;
 const ECN_MAX_PTOS_WITHOUT_ACK: u8 = 3;
+const CALM_CUTS: u8 = 16;
 
 const FLAG_ELICITING: u8 = 1 << 0;
 const FLAG_IN_FLIGHT: u8 = 1 << 1;
@@ -137,11 +138,15 @@ pub(crate) struct PathState {
   peer_max_ack_delay: Duration,
   ecn_capable: bool,
   ecn_validated: bool,
+  by_time: bool,
+  k: u16,
+  k_from: u64,
+  calm: u8,
   congestion: Congestion,
   pace: Pacer,
 }
 
-const _: () = assert!(size_of::<PathState>() <= 320);
+const _: () = assert!(size_of::<PathState>() <= 344);
 
 impl PathState {
   /// Returns the base probe timeout for this saved path without backoff.
@@ -456,6 +461,10 @@ pub(crate) struct Recovery<T: Copy + Default, A: Allocator = Global> {
   congestion: Congestion,
   pace: Pacer,
   undo: Undo,
+  by_time: bool,
+  k: u16,
+  k_from: u64,
+  calm: u8,
   wrong_losses: u64,
   #[cfg(feature = "simulation")]
   marks: u128,
@@ -517,6 +526,10 @@ impl<T: Copy + Default, A: Allocator + Clone> Recovery<T, A> {
       congestion: Congestion::new(limits.congestion(), INITIAL_DATAGRAM),
       pace: Pacer::new(INITIAL_DATAGRAM),
       undo: Undo::new(),
+      by_time: false,
+      k: 0,
+      k_from: 0,
+      calm: 0,
       wrong_losses: 0,
       #[cfg(feature = "simulation")]
       marks: 0,
@@ -587,6 +600,10 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.congestion.reset(self.datagram);
     self.pace.reset(self.datagram);
     self.undo.clear();
+    self.by_time = false;
+    self.k = 0;
+    self.k_from = 0;
+    self.calm = 0;
   }
 
   /// Returns the number of Application Data packets declared lost and later
@@ -594,6 +611,12 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
   #[inline]
   pub(crate) const fn wrong_losses(&self) -> u64 {
     self.wrong_losses
+  }
+
+  #[cfg(test)]
+  #[inline]
+  pub(crate) const fn time_loss_state(&self) -> (bool, u16, u64, u8) {
+    (self.by_time, self.k, self.k_from, self.calm)
   }
 
   /// Returns the base probe timeout (`smoothed + max(4 * variance, 1 ms) +
@@ -1113,6 +1136,19 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
         {
           self.congestion.take_back(&back);
         }
+        let data_next = self.space(Space::Data).next;
+        if !self.by_time {
+          self.by_time = true;
+          self.k = 1;
+          self.k_from = data_next;
+          self.calm = CALM_CUTS;
+        } else {
+          self.calm = CALM_CUTS;
+          if named.largest >= self.k_from {
+            self.k = self.k.saturating_add(1);
+            self.k_from = data_next;
+          }
+        }
       }
     }
 
@@ -1131,6 +1167,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     let mut pkt_threshold_lost = false;
     let mut quiet_acked = false;
 
+    let by_time = self.by_time;
     let end_idx = {
       let sp = self.space_mut(space);
       let end = sp.upper_bound(new_largest);
@@ -1181,13 +1218,13 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
               pkt.has(FLAG_CURRENT_PATH) && !pkt.has(FLAG_PATH_PROBE),
             ));
           }
-        } else if new_largest >= pkt.number.saturating_add(PACKET_THRESHOLD) {
+        } else if !by_time && new_largest >= pkt.number.saturating_add(PACKET_THRESHOLD) {
           if let Some(slot) = sp.packets.get_mut(idx) {
             slot.flags |= FLAG_JUST_LOST;
           }
           any_lost = true;
           pkt_threshold_lost = true;
-        } else if let Some(slot) = waiting.get_mut(waiting_len) {
+        } else if !by_time && let Some(slot) = waiting.get_mut(waiting_len) {
           *slot = idx;
           waiting_len = waiting_len.saturating_add(1);
         }
@@ -1270,17 +1307,38 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     {
       let sp = self.space_mut(space);
       sp.loss_at = None;
-      for &pkt_idx in waiting.get(..waiting_len).unwrap_or(&[]) {
-        if let Some(&pkt) = sp.packets.get(pkt_idx) {
+      if by_time {
+        for idx in 0..end_idx {
+          let Some(&pkt) = sp.packets.get(idx) else {
+            break;
+          };
+          if pkt.has(FLAG_SETTLED) || pkt.has(FLAG_JUST_ACKED) {
+            continue;
+          }
           if is_late(pkt, eff_now, loss_delay) {
-            if let Some(slot) = sp.packets.get_mut(pkt_idx) {
+            if let Some(slot) = sp.packets.get_mut(idx) {
               slot.flags |= FLAG_JUST_LOST;
             }
             any_lost = true;
             time_threshold_lost = true;
           } else {
-            let at = pkt.at.saturating_add(loss_delay);
-            sp.loss_at = Some(sp.loss_at.map_or(at, |prev| prev.min(at)));
+            sp.loss_at = Some(pkt.at.saturating_add(loss_delay));
+            break;
+          }
+        }
+      } else {
+        for &pkt_idx in waiting.get(..waiting_len).unwrap_or(&[]) {
+          if let Some(&pkt) = sp.packets.get(pkt_idx) {
+            if is_late(pkt, eff_now, loss_delay) {
+              if let Some(slot) = sp.packets.get_mut(pkt_idx) {
+                slot.flags |= FLAG_JUST_LOST;
+              }
+              any_lost = true;
+              time_threshold_lost = true;
+            } else {
+              let at = pkt.at.saturating_add(loss_delay);
+              sp.loss_at = Some(sp.loss_at.map_or(at, |prev| prev.min(at)));
+            }
           }
         }
       }
@@ -1475,8 +1533,15 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
         {
           self.marks |= MARK_RECOVERY_ECN_CE_CONGESTION;
         }
+        let before_w = self.congestion.window();
         self.congestion.on_congestion_event(sent_at, now);
         self.undo.drop_kept();
+        if self.congestion.window() < before_w && self.by_time {
+          self.calm = self.calm.saturating_sub(1);
+          if self.calm == 0 {
+            self.k = 1;
+          }
+        }
       } else if !in_old_path_window
         && let Ok(kept) = EcnCounts::new(counts.ect0(), counts.ect1(), prev.ecn_ce())
       {
@@ -1488,7 +1553,19 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
   #[inline]
   fn loss_delay(&self) -> Duration {
     let base_ns = self.latest_rtt.max(self.smoothed_rtt).as_nanos();
-    duration_from_ns((base_ns.saturating_mul(9) >> 3).max(GRANULARITY.as_nanos()))
+    let std_ns = (base_ns.saturating_mul(9) >> 3).max(GRANULARITY.as_nanos());
+    if self.by_time {
+      let min_ns = if self.has_rtt_sample {
+        self.min_rtt.as_nanos()
+      } else {
+        self.smoothed_rtt.as_nanos()
+      };
+      let extra_ns =
+        (min_ns.saturating_mul(u128::from(self.k)) >> 2).min(self.smoothed_rtt.as_nanos());
+      let time_ns = base_ns.saturating_add(extra_ns);
+      return duration_from_ns(std_ns.max(time_ns));
+    }
+    duration_from_ns(std_ns)
   }
 
   #[inline]
@@ -1602,8 +1679,16 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     if let Some(sent_at) = newest_lost_for_cc {
       let before = self.congestion;
       self.congestion.on_congestion_event(sent_at, now);
-      if space == Space::Data && self.congestion.window() < before.window() {
-        self.undo.cut(before);
+      if self.congestion.window() < before.window() {
+        if space == Space::Data {
+          self.undo.cut(before);
+        }
+        if self.by_time {
+          self.calm = self.calm.saturating_sub(1);
+          if self.calm == 0 {
+            self.k = 1;
+          }
+        }
       }
     }
     if persistent {
@@ -1759,6 +1844,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       return;
     };
     let loss_delay = self.loss_delay();
+    let by_time = self.by_time;
     let mut any_lost = false;
     let mut pkt_threshold_lost = false;
     let mut time_threshold_lost = false;
@@ -1771,18 +1857,21 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
           break;
         };
         if !pkt.has(FLAG_SETTLED) {
-          let by_pkt = largest >= pkt.number.saturating_add(PACKET_THRESHOLD);
-          let by_time = is_late(pkt, now, loss_delay);
-          if by_pkt || by_time {
+          let by_pkt = !by_time && largest >= pkt.number.saturating_add(PACKET_THRESHOLD);
+          let by_t = is_late(pkt, now, loss_delay);
+          if by_pkt || by_t {
             if let Some(slot) = sp.packets.get_mut(idx) {
               slot.flags |= FLAG_JUST_LOST;
             }
             any_lost = true;
             pkt_threshold_lost |= by_pkt;
-            time_threshold_lost |= by_time;
+            time_threshold_lost |= by_t;
           } else {
             let at = pkt.at.saturating_add(loss_delay);
             sp.loss_at = Some(sp.loss_at.map_or(at, |prev| prev.min(at)));
+            if by_time {
+              break;
+            }
           }
         }
       }
@@ -1891,6 +1980,10 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       peer_max_ack_delay: self.peer_max_ack_delay,
       ecn_capable: self.ecn_capable,
       ecn_validated: self.ecn_validated,
+      by_time: self.by_time,
+      k: self.k,
+      k_from: self.k_from,
+      calm: self.calm,
       congestion: saved_congestion,
       pace: self.pace,
     };
@@ -1932,6 +2025,10 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.congestion = state.congestion;
     self.congestion.set_datagram(self.datagram, false);
     self.pace = state.pace;
+    self.by_time = state.by_time;
+    self.k = state.k;
+    self.k_from = state.k_from;
+    self.calm = state.calm;
     self.undo.clear();
   }
 
@@ -2078,6 +2175,10 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.congestion.digest(&mut h);
     self.pace.digest(&mut h);
     self.undo.digest(&mut h);
+    h.write_bool(self.by_time);
+    h.write_u16(self.k);
+    h.write_u64(self.k_from);
+    h.write_u8(self.calm);
     h.write_u64(self.wrong_losses);
     h.write_u64(self.quiet_marks.floor);
     h.write_u8(self.quiet_marks.len);

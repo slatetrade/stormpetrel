@@ -21,6 +21,9 @@
 //!   infallible traversal of `AckFrame::ranges()` for 1, 8, and 64 ranges.
 //! - `quic_recovery_ack_1000`: `n` packets placed in flight (500 at `lo`, 1,000
 //!   at `hi`) and one `ACK` acknowledging every second packet.
+//! - `quic_recovery_ack_hole_1000`: `n` packets placed in flight in time-based
+//!   loss mode behind an unacknowledged front hole and one `ACK` naming packets
+//!   behind it.
 //! - `quic_recovery_full_ring_1000`: packet ring held at its `8_192` bound while
 //!   `n` rounds (500 at `lo`, 1,000 at `hi`) each acknowledge two packets, send
 //!   two replacements, and query `room` against the full ring.
@@ -426,6 +429,55 @@ pub(super) fn recovery_ack_1000(n: usize, region: &mut Region<'_>) {
 
   region(&mut || {
     black_box(bench.run_ack_every_second(black_box(&ack)));
+  });
+}
+
+pub(super) fn recovery_ack_hole_1000(n: usize, region: &mut Region<'_>) {
+  let mut w3 = [0u8; 32];
+  let l3 = encode_ack(0, &[AckRange::new(3, 3).expect("p3")], None, &mut w3).expect("enc p3");
+  let (_, Frame::Ack(ack_p3)) = decode_frame(&w3[..l3]).expect("dec p3") else {
+    panic!("expected ACK frame");
+  };
+
+  let mut w0 = [0u8; 32];
+  let l0 = encode_ack(
+    0,
+    &[
+      AckRange::new(3, 3).expect("p3"),
+      AckRange::new(0, 0).expect("p0"),
+    ],
+    None,
+    &mut w0,
+  )
+  .expect("enc p0");
+  let (_, Frame::Ack(ack_p0)) = decode_frame(&w0[..l0]).expect("dec p0") else {
+    panic!("expected ACK frame");
+  };
+
+  // Acknowledge every second packet from PN 6 upward, leaving PN 4 as an old hole in front.
+  let mut ranges = Vec::with_capacity(n / 2);
+  let mut pn = 6u64;
+  let end = 4u64 + n as u64;
+  while pn < end {
+    ranges.push(AckRange::new(pn, pn).expect("hole range"));
+    pn += 2;
+  }
+  ranges.reverse();
+  let mut wh = vec![0u8; 16 + ranges.len() * 8];
+  let lh = encode_ack(0, &ranges, None, &mut wh).expect("enc hole");
+  let (_, Frame::Ack(ack_hole)) = decode_frame(&wh[..lh]).expect("dec hole") else {
+    panic!("expected ACK frame");
+  };
+
+  let mut bench = BenchRecovery::new(n + 8).expect("reserve bench recovery");
+  assert!(bench.run_ack_hole_by_time(&ack_p3, &ack_p0, &ack_hole) > 0);
+
+  region(&mut || {
+    black_box(bench.run_ack_hole_by_time(
+      black_box(&ack_p3),
+      black_box(&ack_p0),
+      black_box(&ack_hole),
+    ));
   });
 }
 

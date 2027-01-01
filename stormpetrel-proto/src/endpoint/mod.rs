@@ -137,3 +137,6 @@ impl Accepted {
     self.date
   }
 }
+
+#[cfg(test)]
+mod tests;

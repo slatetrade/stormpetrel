@@ -494,11 +494,11 @@ fn recovery_all_marks_are_reachable_and_named() {
   seen |= st.marks();
 
   // Every named mark of these three in `MARKS` must have been exercised. The keys look after
-  // their own.
+  // their own, and empty strings are reserved slots for upcoming state machines.
   for (bit, name) in MARKS
     .iter()
     .enumerate()
-    .filter(|(_, name)| !name.starts_with("keys."))
+    .filter(|(_, name)| !name.is_empty() && !name.starts_with("keys."))
   {
     assert_ne!(
       seen & (1u128 << bit),
@@ -506,6 +506,13 @@ fn recovery_all_marks_are_reachable_and_named() {
       "simulation mark bit {bit} ({name}) was never hit"
     );
   }
+}
+
+#[test]
+fn reserved_marks_layout() {
+  assert_eq!(MARKS.len(), 114);
+  assert!(MARKS[..34].iter().all(|name| !name.is_empty()));
+  assert!(MARKS[34..].iter().all(|name| name.is_empty()));
 }
 
 #[cfg(any(feature = "alloc", feature = "std"))]

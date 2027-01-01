@@ -115,3 +115,6 @@ pub(crate) fn sip<const C: usize, const D: usize>(key: &[u8; 16], parts: &[&[u8]
 
   v0 ^ v1 ^ v2 ^ v3
 }
+
+#[cfg(test)]
+mod tests;

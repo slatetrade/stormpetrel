@@ -71,3 +71,6 @@ impl PartialEq for Path {
 }
 
 impl Eq for Path {}
+
+#[cfg(test)]
+mod tests;

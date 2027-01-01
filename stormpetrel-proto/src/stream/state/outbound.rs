@@ -40,6 +40,9 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
 
   /// Hands `octets` to `stream` all-or-nothing. Each chunk consumes an item, so
   /// callers producing many tiny pieces should gather them first.
+  ///
+  /// After a refusal no event is armed: ask [`send_room`](Self::send_room). It
+  /// says how much there is, and at nothing it arms the event.
   pub(crate) fn send(&mut self, stream: StreamId, octets: B) -> Result<(), (B, SendError)> {
     let Some(place) = self.stores.find(stream, self.is_client) else {
       return Err((octets, SendError::InvalidState));

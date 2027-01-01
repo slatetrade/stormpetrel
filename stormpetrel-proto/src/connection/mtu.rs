@@ -494,22 +494,21 @@ impl Mtu {
       return;
     }
 
-    // Five candidates: drop the smallest size (tie-break smallest number).
-    let mut min_idx = None;
-    let mut min_size = size;
+    // Five candidates: drop the oldest (smallest packet number), including if
+    // that is the newcomer itself.
+    let mut oldest_idx = None;
     let mut min_num = number;
     let mut k = 0usize;
     while k < TRACK_CAP {
-      if let (Some(&pn), Some(&ps)) = (self.proof_num.get(k), self.proof_size.get(k))
-        && (ps < min_size || (ps == min_size && pn < min_num))
+      if let Some(&pn) = self.proof_num.get(k)
+        && pn < min_num
       {
-        min_size = ps;
         min_num = pn;
-        min_idx = Some(k);
+        oldest_idx = Some(k);
       }
       k = k.saturating_add(1);
     }
-    if let Some(idx) = min_idx {
+    if let Some(idx) = oldest_idx {
       if let Some(dst) = self.proof_num.get_mut(idx) {
         *dst = number;
       }

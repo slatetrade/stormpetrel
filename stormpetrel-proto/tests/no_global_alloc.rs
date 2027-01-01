@@ -10,7 +10,10 @@ mod gate {
     ptr::{self, NonNull},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
   };
-  use std::alloc::{AllocError, Allocator, GlobalAlloc, Layout, System};
+  use std::{
+    alloc::{AllocError, Allocator, GlobalAlloc, Layout, System},
+    sync::Mutex,
+  };
 
   struct CountingGlobal;
 
@@ -71,6 +74,7 @@ mod gate {
   unsafe impl Sync for StaticStorage {}
 
   static STORAGE: StaticStorage = StaticStorage(UnsafeCell::new([0u8; ARENA_BYTES]));
+  static STORAGE_LOCK: Mutex<()> = Mutex::new(());
 
   #[derive(Copy, Clone)]
   struct StaticArena<'a> {
@@ -78,6 +82,8 @@ mod gate {
     cap: usize,
     cursor: &'a Cell<usize>,
     allocs: &'a Cell<usize>,
+    attempts: &'a Cell<usize>,
+    fail_on: Option<usize>,
   }
 
   // SAFETY: `StaticArena` returns disjoint, properly aligned slices inside the
@@ -88,6 +94,11 @@ mod gate {
       if layout.size() == 0 {
         let ptr = NonNull::new(ptr::without_provenance_mut(layout.align())).ok_or(AllocError)?;
         return Ok(NonNull::slice_from_raw_parts(ptr, 0));
+      }
+      let attempt = self.attempts.get();
+      self.attempts.set(attempt + 1);
+      if self.fail_on == Some(attempt) {
+        return Err(AllocError);
       }
       let align = layout.align();
       if align > ARENA_ALIGN {
@@ -133,13 +144,17 @@ mod gate {
 
   #[test]
   fn q2_runs_over_static_array_arena_with_zero_global_allocations() {
+    let _guard = STORAGE_LOCK.lock().unwrap();
     let cursor = Cell::new(0usize);
     let allocs = Cell::new(0usize);
+    let attempts = Cell::new(0usize);
     let arena = StaticArena {
       base: STORAGE.0.get().cast::<u8>(),
       cap: ARENA_BYTES,
       cursor: &cursor,
       allocs: &allocs,
+      attempts: &attempts,
+      fail_on: None,
     };
 
     GLOBAL_ALLOC_CALLS.store(0, Ordering::SeqCst);
@@ -192,13 +207,52 @@ mod gate {
   fn probe_returns_false_when_empty_ring_allocator_refuses() {
     let cursor = Cell::new(0usize);
     let allocs = Cell::new(0usize);
+    let attempts = Cell::new(0usize);
     let empty_arena = StaticArena {
       base: ptr::without_provenance_mut(ARENA_ALIGN),
       cap: 0,
       cursor: &cursor,
       allocs: &allocs,
+      attempts: &attempts,
+      fail_on: None,
     };
     assert!(stormpetrel_proto::__alloc_gate::probe_refuses_when_empty_ring_oom(empty_arena));
     assert_eq!(allocs.get(), 0);
+  }
+
+  #[test]
+  fn recv_make_room_survives_every_kth_allocation_refusal() {
+    let _guard = STORAGE_LOCK.lock().unwrap();
+    let cursor = Cell::new(0usize);
+    let allocs = Cell::new(0usize);
+    let attempts = Cell::new(0usize);
+    let base_arena = StaticArena {
+      base: STORAGE.0.get().cast::<u8>(),
+      cap: ARENA_BYTES,
+      cursor: &cursor,
+      allocs: &allocs,
+      attempts: &attempts,
+      fail_on: None,
+    };
+    stormpetrel_proto::__alloc_gate::exercise_recv_refusal_in(base_arena)
+      .expect("baseline run without refusals must pass");
+    let total_attempts = attempts.get();
+    assert!(
+      total_attempts > 10,
+      "expected paired-block growths, saw {total_attempts}"
+    );
+
+    for k in 0..total_attempts {
+      cursor.set(0);
+      allocs.set(0);
+      attempts.set(0);
+      let refusing = StaticArena {
+        fail_on: Some(k),
+        ..base_arena
+      };
+      if let Err(err) = stormpetrel_proto::__alloc_gate::exercise_recv_refusal_in(refusing) {
+        panic!("refusing allocation k={k} of {total_attempts} failed: {err}");
+      }
+    }
   }
 }

@@ -493,13 +493,11 @@ fn recovery_all_marks_are_reachable_and_named() {
   st.check().unwrap();
   seen |= st.marks();
 
-  // Every named mark of these three in `MARKS` must have been exercised. The keys look after
-  // their own, and empty strings are reserved slots for upcoming state machines.
-  for (bit, name) in MARKS
-    .iter()
-    .enumerate()
-    .filter(|(_, name)| !name.is_empty() && !name.starts_with("keys."))
-  {
+  // Every named mark of these three in `MARKS` must have been exercised. The keys and the
+  // connection/endpoint state machines look after their own.
+  for (bit, name) in MARKS.iter().enumerate().filter(|(_, name)| {
+    name.starts_with("received.") || name.starts_with("recovery.") || name.starts_with("stream.")
+  }) {
     assert_ne!(
       seen & (1u128 << bit),
       0,

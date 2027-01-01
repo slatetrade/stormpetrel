@@ -77,6 +77,12 @@ pub(crate) mod received;
 #[allow(dead_code)]
 pub(crate) mod recovery;
 
+#[allow(dead_code)]
+pub(crate) mod connection;
+
+#[allow(dead_code)]
+pub(crate) mod endpoint;
+
 /// Packet protection, key updates, address tokens and stateless resets, over a cryptographic
 /// library that the caller brings (RFC 9001 §5 and §6; RFC 9000 §8.1 and §10.3).
 pub mod keys;

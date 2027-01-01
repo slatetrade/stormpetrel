@@ -76,8 +76,108 @@ pub const MARKS: &[&str] = &[
   "keys.next_missing",
   "keys.used_up",
   "keys.too_many_failed",
+  // Reserved slots (5 each) for the 16 stateful connection and endpoint units,
+  // in order: calls, undo, streams+, ids, end, paths, mtu, table, nobody,
+  // attempts, packet, handshake, data, moves, rest, endpoint (34..114 of 128).
+  // 34..39: calls
+  "",
+  "",
+  "",
+  "",
+  "",
+  // 39..44: undo
+  "",
+  "",
+  "",
+  "",
+  "",
+  // 44..49: streams+
+  "",
+  "",
+  "",
+  "",
+  "",
+  // 49..54: ids
+  "",
+  "",
+  "",
+  "",
+  "",
+  // 54..59: end
+  "",
+  "",
+  "",
+  "",
+  "",
+  // 59..64: paths
+  "",
+  "",
+  "",
+  "",
+  "",
+  // 64..69: mtu
+  "",
+  "",
+  "",
+  "",
+  "",
+  // 69..74: table
+  "",
+  "",
+  "",
+  "",
+  "",
+  // 74..79: nobody
+  "",
+  "",
+  "",
+  "",
+  "",
+  // 79..84: attempts
+  "",
+  "",
+  "",
+  "",
+  "",
+  // 84..89: packet
+  "",
+  "",
+  "",
+  "",
+  "",
+  // 89..94: handshake
+  "",
+  "",
+  "",
+  "",
+  "",
+  // 94..99: data
+  "",
+  "",
+  "",
+  "",
+  "",
+  // 99..104: moves
+  "",
+  "",
+  "",
+  "",
+  "",
+  // 104..109: rest
+  "",
+  "",
+  "",
+  "",
+  "",
+  // 109..114: endpoint
+  "",
+  "",
+  "",
+  "",
+  "",
 ];
 
+const _: () = assert!(MARKS.len() == 114);
 const _: () = assert!(MARKS.len() <= 128);
 
 #[allow(dead_code)]

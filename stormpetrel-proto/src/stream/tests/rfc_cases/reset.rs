@@ -5,8 +5,8 @@ use super::{
 use crate::{
   Held, TransportError,
   frame::{
-    Frame, MaxDataFrame, MaxStreamsFrame, ResetStreamFrame, StopSendingFrame, StreamDir,
-    StreamFrame,
+    Frame, MaxDataFrame, MaxStreamDataFrame, MaxStreamsFrame, ResetStreamFrame, StopSendingFrame,
+    StreamDir, StreamFrame,
   },
   limits::Limits,
   recovery::Fate,
@@ -2221,4 +2221,165 @@ fn handle_stop_sending_validates_state_limits_and_opens_peer_bidi() {
   check_invariants(&srv);
 }
 
-// ── Flow control: windows, updates, limits, blocking & 0-RTT ────────────────
+#[test]
+fn bidirectional_reset_preserves_flow_control_and_window_updates_on_open_half() {
+  let limits = Limits::new()
+    .with_max_peer_bidi_streams(4)
+    .with_stream_window(100)
+    .with_connection_window(150);
+
+  // Part 1: client resets its send half; server->client half keeps enforcing
+  // stream/connection flow control and emitting MAX_STREAM_DATA + MAX_DATA.
+  let (mut cli, mut srv) = make_pair(limits);
+  let sb = cli.open(StreamDir::Bidi).unwrap();
+  cli.send(sb, vec![0x11; 10]).unwrap();
+  let (w0, it0) = write_new_pkt(&mut cli, Level::Data, 128);
+  deliver_payload(&mut srv, Level::Data, &w0, |_, _, _, _| 0, |_, _| 0).unwrap();
+  assert!(cli.reset(sb, 42));
+  let (rst, rst_it) = take_control(&mut cli);
+  deliver_payload(&mut srv, Level::Data, &rst, |_, _, _, _| 0, |_, _| 0).unwrap();
+  assert!(drain_events(&mut srv).contains(&StreamEvent::Reset {
+    stream: sb,
+    number: None,
+    code: 42,
+  }));
+  for it in it0.into_iter().chain(rst_it) {
+    cli.settle(it, Fate::Acked);
+  }
+
+  // Server fills the exact 100-byte receive window on the unterminated half.
+  assert_eq!(srv.send_room(sb).octets(), 100);
+  srv.send(sb, vec![0xab; 100]).unwrap();
+  assert_eq!(srv.send_room(sb).octets(), 0);
+  assert_eq!(srv.send_room(sb).held(), Some(Held::Stream));
+  assert_eq!(
+    srv.send(sb, vec![0xcd; 1]).unwrap_err().1,
+    SendError::Held(Held::Stream)
+  );
+  let (resp1, resp1_it) = write_new_pkt(&mut srv, Level::Data, 256);
+  deliver_payload(&mut cli, Level::Data, &resp1, |_, _, _, _| 0, |_, _| 0).unwrap();
+  for it in resp1_it {
+    srv.settle(it, Fate::Acked);
+  }
+
+  // Client still enforces flow control on the open receive half after local reset.
+  assert_eq!(
+    cli.receive(
+      &StreamFrame::new(sb.get(), 100, b"x", false).unwrap(),
+      |_| 0
+    ),
+    Err(TransportError::FlowControlError)
+  );
+
+  // Consuming the 100 bytes replenishes both MAX_STREAM_DATA and MAX_DATA.
+  let (got1, end1) = read_all_buffered(&mut cli, sb);
+  assert_eq!(got1, vec![0xab; 100]);
+  assert!(!end1);
+  let (upd, upd_it) = take_control(&mut cli);
+  let upd_frames = decode_frames(&upd);
+  assert!(upd_frames.contains(&Frame::MaxStreamData(
+    MaxStreamDataFrame::new(sb.get(), 200).unwrap()
+  )));
+  assert!(upd_frames.contains(&Frame::MaxData(MaxDataFrame::new(250).unwrap())));
+  let _ = drain_events(&mut srv);
+  deliver_payload(&mut srv, Level::Data, &upd, |_, _, _, _| 0, |_, _| 0).unwrap();
+  for it in upd_it {
+    cli.settle(it, Fate::Acked);
+  }
+  assert!(drain_events(&mut srv).contains(&StreamEvent::StreamRoom {
+    stream: sb,
+    number: None,
+  }));
+  assert_eq!(srv.send_room(sb).octets(), 100);
+
+  // Server sends the remaining payload and FIN cleanly across the replenished window.
+  srv.send(sb, vec![0xef; 60]).unwrap();
+  srv.finish(sb).unwrap();
+  let (resp2, resp2_it) = write_new_pkt(&mut srv, Level::Data, 256);
+  deliver_payload(&mut cli, Level::Data, &resp2, |_, _, _, _| 0, |_, _| 0).unwrap();
+  for it in resp2_it {
+    srv.settle(it, Fate::Acked);
+  }
+  let (got2, end2) = read_all_buffered(&mut cli, sb);
+  assert_eq!(got2, vec![0xef; 60]);
+  assert!(end2);
+  check_invariants(&cli);
+  check_invariants(&srv);
+
+  // Part 2: symmetric — server resets its send half; client->server half keeps
+  // enforcing flow control and replenishing MAX_STREAM_DATA + MAX_DATA.
+  let (mut cli2, mut srv2) = make_pair(limits);
+  let sb2 = cli2.open(StreamDir::Bidi).unwrap();
+  cli2.send(sb2, vec![0x22; 10]).unwrap();
+  let (c1, c1_it) = write_new_pkt(&mut cli2, Level::Data, 128);
+  deliver_payload(&mut srv2, Level::Data, &c1, |_, _, _, _| 0, |_, _| 0).unwrap();
+  for it in c1_it {
+    cli2.settle(it, Fate::Acked);
+  }
+  srv2.send(sb2, vec![0x33; 8]).unwrap();
+  let (s1, s1_it) = write_new_pkt(&mut srv2, Level::Data, 128);
+  deliver_payload(&mut cli2, Level::Data, &s1, |_, _, _, _| 0, |_, _| 0).unwrap();
+  assert!(srv2.reset(sb2, 77));
+  let (srst, srst_it) = take_control(&mut srv2);
+  deliver_payload(&mut cli2, Level::Data, &srst, |_, _, _, _| 0, |_, _| 0).unwrap();
+  assert!(drain_events(&mut cli2).contains(&StreamEvent::Reset {
+    stream: sb2,
+    number: None,
+    code: 77,
+  }));
+  for it in s1_it.into_iter().chain(srst_it) {
+    srv2.settle(it, Fate::Acked);
+  }
+
+  // Client fills the remaining 90 bytes of its 100-byte stream send window.
+  assert_eq!(cli2.send_room(sb2).octets(), 90);
+  cli2.send(sb2, vec![0x55; 90]).unwrap();
+  assert_eq!(cli2.send_room(sb2).octets(), 0);
+  assert_eq!(
+    cli2.send(sb2, vec![0x66; 1]).unwrap_err().1,
+    SendError::Held(Held::Stream)
+  );
+  let (c2, c2_it) = write_new_pkt(&mut cli2, Level::Data, 256);
+  deliver_payload(&mut srv2, Level::Data, &c2, |_, _, _, _| 0, |_, _| 0).unwrap();
+  for it in c2_it {
+    cli2.settle(it, Fate::Acked);
+  }
+
+  // Server still enforces receive flow control on the open direction after sending RESET_STREAM.
+  assert_eq!(
+    srv2.receive(
+      &StreamFrame::new(sb2.get(), 100, b"z", false).unwrap(),
+      |_| 0
+    ),
+    Err(TransportError::FlowControlError)
+  );
+
+  // Server consumes all 100 bytes and replenishes MAX_STREAM_DATA + MAX_DATA.
+  let (sgot1, send1) = read_all_buffered(&mut srv2, sb2);
+  assert_eq!(sgot1.len(), 100);
+  assert!(!send1);
+  let (supd, supd_it) = take_control(&mut srv2);
+  let supd_frames = decode_frames(&supd);
+  assert!(supd_frames.contains(&Frame::MaxStreamData(
+    MaxStreamDataFrame::new(sb2.get(), 200).unwrap()
+  )));
+  assert!(supd_frames.contains(&Frame::MaxData(MaxDataFrame::new(250).unwrap())));
+  deliver_payload(&mut cli2, Level::Data, &supd, |_, _, _, _| 0, |_, _| 0).unwrap();
+  for it in supd_it {
+    srv2.settle(it, Fate::Acked);
+  }
+  assert_eq!(cli2.send_room(sb2).octets(), 100);
+
+  cli2.send(sb2, vec![0x77; 40]).unwrap();
+  cli2.finish(sb2).unwrap();
+  let (c3, c3_it) = write_new_pkt(&mut cli2, Level::Data, 256);
+  deliver_payload(&mut srv2, Level::Data, &c3, |_, _, _, _| 0, |_, _| 0).unwrap();
+  for it in c3_it {
+    cli2.settle(it, Fate::Acked);
+  }
+  let (sgot2, send2) = read_all_buffered(&mut srv2, sb2);
+  assert_eq!(sgot2, vec![0x77; 40]);
+  assert!(send2);
+  check_invariants(&cli2);
+  check_invariants(&srv2);
+}

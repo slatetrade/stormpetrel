@@ -418,6 +418,49 @@ fn mistake_05b_does_not_wait_forever_for_pre_back_probe() {
   check_ok(&m);
 }
 
+#[test]
+fn a_living_size_never_hides_a_dead_one() {
+  let rtt = ms(20);
+  for ack_first in [true, false] {
+    for (first_sz, second_sz) in [(1_452u16, 1_300u16), (1_300u16, 1_452u16)] {
+      let mut m = Mtu::new(0, MTU_MOST);
+      m.begin(true);
+      m.asked(1, 1_452);
+      m.acked(1, 1_452, true);
+      assert_eq!(m.look(t_s(1)), Change::Grown);
+      assert_eq!(m.size(), 1_452);
+
+      // Three separate 1,452-octet loss bursts (> 1 RTT apart).
+      for k in 0u64..3 {
+        let pn = 10 + k * 10;
+        let t = t_s(10 + k);
+        m.lost(pn, t, 1_452, false, rtt);
+        assert_eq!(m.look(t), Change::None);
+      }
+
+      // Next event brings one dead 1,452 loss, one living 1,300 loss, and an ACK
+      // for a later 1,300 packet. Regardless of loss or ACK order, the disproved
+      // 1,300 burst must never displace one of the four suspicious 1,452 bursts.
+      if ack_first {
+        m.acked(42, 1_300, false);
+        m.lost(40, t_s(13), first_sz, false, rtt);
+        m.lost(41, t_s(14), second_sz, false, rtt);
+      } else {
+        m.lost(40, t_s(13), first_sz, false, rtt);
+        m.lost(41, t_s(14), second_sz, false, rtt);
+        m.acked(42, 1_300, false);
+      }
+      assert_eq!(
+        m.look(t_s(15)),
+        Change::Fallen,
+        "ack_first={ack_first} order=({first_sz},{second_sz})"
+      );
+      assert_eq!(m.size(), 1_200);
+      check_ok(&m);
+    }
+  }
+}
+
 // ── Simulation marks & canonical digest ──────────────────────────────────────
 
 #[cfg(feature = "simulation")]
@@ -763,10 +806,25 @@ impl ReferenceMtu {
     };
     if self.bursts.len() < 4 {
       self.bursts.push(nb);
-    } else if let Some(idx) = self.bursts.iter().position(|&b| !self.is_suspicious(b)) {
-      self.bursts[idx] = nb;
-    } else if let Some((idx, _)) = self.bursts.iter().enumerate().min_by_key(|(_, b)| b.begun) {
-      self.bursts[idx] = nb;
+      return;
+    }
+    let kept: Vec<ModelBurst> = self
+      .bursts
+      .iter()
+      .copied()
+      .filter(|&b| self.is_suspicious(b))
+      .collect();
+    self.bursts = kept;
+    self.bursts.push(nb);
+    if self.bursts.len() > 4 {
+      let mut drop_idx = 0usize;
+      for (idx, b) in self.bursts.iter().enumerate().skip(1) {
+        let cur = self.bursts[drop_idx];
+        if b.least < cur.least || (b.least == cur.least && b.last < cur.last) {
+          drop_idx = idx;
+        }
+      }
+      self.bursts.remove(drop_idx);
     }
   }
 

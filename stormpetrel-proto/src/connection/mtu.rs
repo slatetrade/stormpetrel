@@ -335,6 +335,9 @@ impl Mtu {
       self.probe_size = 0;
       self.probe_asked_at = Time::from_nanos(0);
       self.phase = Phase::Ready;
+      if number >= self.first && confirmed > MTU_FLOOR {
+        self.apply_proof(number, confirmed);
+      }
       return;
     }
 
@@ -342,7 +345,7 @@ impl Mtu {
       return;
     }
 
-    self.record_proof(number, size);
+    self.apply_proof(number, size);
   }
 
   /// Processes a lost Application Data packet.
@@ -434,6 +437,58 @@ impl Mtu {
   }
 
   // ── Black-hole burst & proof helpers ───────────────────────────────────────
+
+  fn apply_proof(&mut self, number: u64, size: u16) {
+    self.forget_bursts_disproved_by(number, size);
+    self.record_proof(number, size);
+  }
+
+  fn forget_bursts_disproved_by(&mut self, number: u64, size: u16) {
+    let len = usize::from(self.burst_len).min(TRACK_CAP);
+    let mut write = 0usize;
+    let mut read = 0usize;
+    while read < len {
+      let disproved = match (self.burst_last.get(read), self.burst_least.get(read)) {
+        (Some(&last), Some(&least)) => number > last && size >= least,
+        _ => true,
+      };
+      if !disproved {
+        if write != read
+          && let (Some(&begun), Some(&last), Some(&least)) = (
+            self.burst_begun.get(read),
+            self.burst_last.get(read),
+            self.burst_least.get(read),
+          )
+        {
+          if let Some(dst) = self.burst_begun.get_mut(write) {
+            *dst = begun;
+          }
+          if let Some(dst) = self.burst_last.get_mut(write) {
+            *dst = last;
+          }
+          if let Some(dst) = self.burst_least.get_mut(write) {
+            *dst = least;
+          }
+        }
+        write = write.saturating_add(1);
+      }
+      read = read.saturating_add(1);
+    }
+    let mut clear = write;
+    while clear < len {
+      if let Some(dst) = self.burst_begun.get_mut(clear) {
+        *dst = Time::from_nanos(0);
+      }
+      if let Some(dst) = self.burst_last.get_mut(clear) {
+        *dst = 0;
+      }
+      if let Some(dst) = self.burst_least.get_mut(clear) {
+        *dst = 0;
+      }
+      clear = clear.saturating_add(1);
+    }
+    self.burst_len = write as u8;
+  }
 
   fn record_proof(&mut self, number: u64, size: u16) {
     let len = usize::from(self.proof_len).min(TRACK_CAP);

@@ -1,12 +1,12 @@
 diff --git a/stormpetrel-proto/src/connection/mtu.rs b/stormpetrel-proto/src/connection/mtu.rs
-index d377605..210d169 100644
 --- a/stormpetrel-proto/src/connection/mtu.rs
 +++ b/stormpetrel-proto/src/connection/mtu.rs
-@@ -368,6 +368,9 @@ impl Mtu {
+@@ -387,6 +387,10 @@ impl Mtu {
      }
  
      self.record_burst(number, at, size, rtt);
-+    if usize::from(self.burst_len) > MTU_BURSTS {
++    let open_sus = usize::from(self.flag(FLAG_HAS_OPEN) && self.open_least > MTU_FLOOR);
++    if usize::from(self.burst_len).saturating_add(open_sus) > MTU_BURSTS {
 +      self.size = MTU_FLOOR;
 +    }
    }

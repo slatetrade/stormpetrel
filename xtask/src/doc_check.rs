@@ -970,7 +970,7 @@ pub(crate) mod json {
 
   /// A JSON value, generic enough to read rustdoc's output and nothing more:
   /// no preserved key order, no distinction between integer and fractional
-  /// numbers beyond what [`Value::as_u64`] needs.
+  /// numbers beyond what `Value::as_u64` needs.
   #[allow(dead_code)]
   #[derive(Debug, PartialEq)]
   pub enum Value {
@@ -1007,7 +1007,7 @@ pub(crate) mod json {
     /// A non-negative, integral JSON number. rustdoc's item ids and
     /// `crate_id` are the only numbers this reader looks at, and both are
     /// always this shape.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn as_u64(&self) -> Option<u64> {
       match self {
         Value::Number(value) if *value >= 0.0 && value.fract() == 0.0 => Some(*value as u64),

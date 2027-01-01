@@ -20,7 +20,10 @@ fn empty_and_max_len_cids() {
   let too_long = [0u8; MAX_CID_LEN + 1];
   let err = ConnectionId::from_slice(&too_long).unwrap_err();
   assert_eq!(err.len(), MAX_CID_LEN + 1);
-  assert!(!err.is_empty());
+  assert_eq!(
+    std::format!("{err}"),
+    "connection ID length 21 exceeds maximum 20"
+  );
 }
 
 #[test]

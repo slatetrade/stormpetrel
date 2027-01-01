@@ -1100,37 +1100,58 @@ impl<B, A: Allocator> Streams<B, A> {
 
   // ── Receive Window Updates ─────────────────────────────────────────────────
 
-  fn credit_connection(&mut self, octets: u64) {
+  #[inline]
+  pub(super) fn credit_connection_fields(
+    consumed: &mut u64,
+    max_data: &mut u64,
+    highest: u64,
+    limits: &Limits,
+    control: &mut ControlRing<A>,
+    #[cfg(feature = "simulation")] marks: &mut u128,
+    octets: u64,
+  ) {
     if octets > 0 {
-      self.conn_recv_consumed = self.conn_recv_consumed.saturating_add(octets);
+      *consumed = consumed.saturating_add(octets);
     }
-    self.maybe_update_conn_window();
-  }
-
-  fn maybe_update_conn_window(&mut self) {
-    let cap = self.limits.connection_window();
-    let target = self.conn_recv_consumed.saturating_add(cap).min(varint::MAX);
-    let pending = target.saturating_sub(self.conn_recv_max_data);
+    let cap = limits.connection_window();
+    let target = consumed.saturating_add(cap).min(varint::MAX);
+    let pending = target.saturating_sub(*max_data);
     if pending == 0 {
       return;
     }
-    let avail = self
-      .conn_recv_max_data
-      .saturating_sub(self.conn_recv_highest);
-    if pending >= window_threshold(avail, cap, self.limits.connection_update_threshold()) {
-      self.conn_recv_max_data = target;
-      let _ = self.control.push_window();
+    let avail = max_data.saturating_sub(highest);
+    if pending >= window_threshold(avail, cap, limits.connection_update_threshold()) {
+      *max_data = target;
+      let _ = control.push_window();
       #[cfg(feature = "simulation")]
       {
-        self.marks |= MARK_STREAM_FLOW_WINDOW_UPDATE_QUEUED;
+        *marks |= MARK_STREAM_FLOW_WINDOW_UPDATE_QUEUED;
       }
     }
   }
 
-  fn maybe_update_stream_window(&mut self, place: u32, force: bool) {
-    let Some((_, s)) = self.stores.get_mut(place) else {
-      return;
-    };
+  fn credit_connection(&mut self, octets: u64) {
+    Self::credit_connection_fields(
+      &mut self.conn_recv_consumed,
+      &mut self.conn_recv_max_data,
+      self.conn_recv_highest,
+      &self.limits,
+      &mut self.control,
+      #[cfg(feature = "simulation")]
+      &mut self.marks,
+      octets,
+    );
+  }
+
+  #[inline]
+  pub(super) fn maybe_update_stream_window_entry(
+    s: &mut StreamEntry,
+    place: u32,
+    force: bool,
+    threshold_cfg: u32,
+    control: &mut ControlRing<A>,
+    #[cfg(feature = "simulation")] marks: &mut u128,
+  ) {
     if s.recv_ended || s.stopped_locally || s.recv.final_size.is_some() {
       return;
     }
@@ -1146,12 +1167,12 @@ impl<B, A: Allocator> Streams<B, A> {
       window_threshold(
         s.recv_max_data.saturating_sub(s.recv.highest),
         cap,
-        self.limits.stream_update_threshold(),
+        threshold_cfg,
       )
     };
     if pending >= threshold {
       s.recv_max_data = target;
-      if self.control.push_stream(
+      if control.push_stream(
         &mut s.ctrl_queued,
         CTRL_STREAM_WINDOW,
         Item::StreamWindow(place),
@@ -1159,10 +1180,25 @@ impl<B, A: Allocator> Streams<B, A> {
         s.refs = s.refs.saturating_add(1);
         #[cfg(feature = "simulation")]
         {
-          self.marks |= MARK_STREAM_FLOW_WINDOW_UPDATE_QUEUED;
+          *marks |= MARK_STREAM_FLOW_WINDOW_UPDATE_QUEUED;
         }
       }
     }
+  }
+
+  fn maybe_update_stream_window(&mut self, place: u32, force: bool) {
+    let Some((_, s)) = self.stores.get_mut(place) else {
+      return;
+    };
+    Self::maybe_update_stream_window_entry(
+      s,
+      place,
+      force,
+      self.limits.stream_update_threshold(),
+      &mut self.control,
+      #[cfg(feature = "simulation")]
+      &mut self.marks,
+    );
   }
 
   // ── Control Frame Writing (Non-Allocating) ─────────────────────────────────

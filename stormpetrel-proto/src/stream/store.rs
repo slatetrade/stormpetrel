@@ -88,6 +88,9 @@ pub(crate) const fn memory<S>(most: usize, so_far: Reserved) -> Reserved {
 #[inline]
 fn find(list: &[Entry], cursor: &Cursor, id: StreamId) -> Option<usize> {
   let used = list.get(cursor.front..cursor.back)?;
+  if let [only] = used {
+    return (only.id.get() == id.get() && only.slot != NONE).then_some(cursor.front);
+  }
   let at = used
     .binary_search_by(|entry| entry.id.get().cmp(&id.get()))
     .ok()?;

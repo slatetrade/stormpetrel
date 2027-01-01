@@ -12,7 +12,7 @@ use crate::{
   },
   stream::{
     Needed,
-    types::{Consumed, CryptoPiece, Level, Piece, StreamId, StreamKind, make_place},
+    types::{Consumed, CryptoPiece, Level, NONE, Piece, StreamId, StreamKind, make_place},
   },
   varint,
 };
@@ -274,8 +274,29 @@ impl<B, A: Allocator> Streams<B, A> {
       .unwrap_or(&[]);
     if start != s.recv.ready || s.recv.read != s.recv.ready {
       let stored = slice.is_empty() || self.recv_pool.store_slice(&mut s.recv, None, start, slice);
-      self.maybe_update_conn_window();
-      self.maybe_update_stream_window(place, false);
+      if self.conn_recv_highest == self.conn_recv_max_data {
+        Self::credit_connection_fields(
+          &mut self.conn_recv_consumed,
+          &mut self.conn_recv_max_data,
+          self.conn_recv_highest,
+          &self.limits,
+          &mut self.control,
+          #[cfg(feature = "simulation")]
+          &mut self.marks,
+          0,
+        );
+      }
+      if s.recv.highest == s.recv_max_data {
+        Self::maybe_update_stream_window_entry(
+          s,
+          place,
+          false,
+          self.limits.stream_update_threshold(),
+          &mut self.control,
+          #[cfg(feature = "simulation")]
+          &mut self.marks,
+        );
+      }
       return if stored {
         Ok(())
       } else {
@@ -306,7 +327,9 @@ impl<B, A: Allocator> Streams<B, A> {
     let taken_u64 = taken as u64;
     s.recv.read = s.recv.read.saturating_add(taken_u64);
     s.recv.ready = s.recv.ready.saturating_add(taken_u64);
-    self.recv_pool.free_before_read(&mut s.recv, None);
+    if s.recv.stored_blocks > 0 || s.recv.row != NONE {
+      self.recv_pool.free_before_read(&mut s.recv, None);
+    }
     let store_rem = taken < slice.len();
     let mut stored = true;
     if store_rem {
@@ -316,11 +339,35 @@ impl<B, A: Allocator> Streams<B, A> {
         start.saturating_add(taken_u64),
         slice.get(taken..).unwrap_or(&[]),
       );
-    } else if !piece_end {
+    } else if !piece_end && s.recv.stored_blocks > 0 {
       self.recv_pool.advance_ready(&mut s.recv, None);
     }
-    self.credit_connection(taken_u64);
-    self.maybe_update_stream_window(place, false);
+    Self::credit_connection_fields(
+      &mut self.conn_recv_consumed,
+      &mut self.conn_recv_max_data,
+      self.conn_recv_highest,
+      &self.limits,
+      &mut self.control,
+      #[cfg(feature = "simulation")]
+      &mut self.marks,
+      taken_u64,
+    );
+    let stream_threshold = self.limits.stream_update_threshold();
+    Self::maybe_update_stream_window_entry(
+      s,
+      place,
+      false,
+      stream_threshold,
+      &mut self.control,
+      #[cfg(feature = "simulation")]
+      &mut self.marks,
+    );
+    let has_more_buffered = !store_rem && !piece_end && s.recv.stored_blocks > 0;
+    let end_ready_now = !store_rem
+      && !piece_end
+      && s.recv.read == s.recv.ready
+      && s.recv.final_size == Some(s.recv.read)
+      && !s.recv.end_delivered;
     if store_rem {
       return if stored {
         Ok(())
@@ -332,10 +379,23 @@ impl<B, A: Allocator> Streams<B, A> {
       self.finish_stream_recv(place);
       return Ok(());
     }
+    if !has_more_buffered {
+      if end_ready_now {
+        let _ = on(Piece {
+          stream: id,
+          number,
+          octets: &[],
+          end: true,
+        });
+        self.finish_stream_recv(place);
+      }
+      return Ok(());
+    }
+    let Some((_, s)) = self.stores.get_mut(place) else {
+      return Ok(());
+    };
+    let mut finish_now = false;
     loop {
-      let Some((_, s)) = self.stores.get_mut(place) else {
-        return Ok(());
-      };
       if s.recv.read == s.recv.ready {
         if s.recv.final_size == Some(s.recv.read) && !s.recv.end_delivered {
           let _ = on(Piece {
@@ -344,12 +404,12 @@ impl<B, A: Allocator> Streams<B, A> {
             octets: &[],
             end: true,
           });
-          self.finish_stream_recv(place);
+          finish_now = true;
         }
-        return Ok(());
+        break;
       }
       let Some(chunk) = self.recv_pool.peek_ready(&s.recv, None) else {
-        return Ok(());
+        break;
       };
       let len = chunk.len();
       let pe = s.recv.final_size == Some(s.recv.read.saturating_add(len as u64));
@@ -363,16 +423,37 @@ impl<B, A: Allocator> Streams<B, A> {
       let t_u64 = t as u64;
       s.recv.read = s.recv.read.saturating_add(t_u64);
       self.recv_pool.free_before_read(&mut s.recv, None);
-      self.credit_connection(t_u64);
-      self.maybe_update_stream_window(place, false);
+      Self::credit_connection_fields(
+        &mut self.conn_recv_consumed,
+        &mut self.conn_recv_max_data,
+        self.conn_recv_highest,
+        &self.limits,
+        &mut self.control,
+        #[cfg(feature = "simulation")]
+        &mut self.marks,
+        t_u64,
+      );
+      Self::maybe_update_stream_window_entry(
+        s,
+        place,
+        false,
+        stream_threshold,
+        &mut self.control,
+        #[cfg(feature = "simulation")]
+        &mut self.marks,
+      );
       if t < len {
-        return Ok(());
+        break;
       }
       if pe {
-        self.finish_stream_recv(place);
-        return Ok(());
+        finish_now = true;
+        break;
       }
     }
+    if finish_now {
+      self.finish_stream_recv(place);
+    }
+    Ok(())
   }
 
   fn finish_stream_recv(&mut self, place: u32) {

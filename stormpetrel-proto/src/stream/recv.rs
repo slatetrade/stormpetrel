@@ -571,7 +571,9 @@ impl<A: Allocator> RecvPool<A> {
       };
       if !is_crypto && state.row == NONE {
         let Some(r) = self.alloc_row_no_grow() else {
-          self.advance_ready(state, crypto);
+          if start == state.ready {
+            self.advance_ready(state, crypto);
+          }
           return false;
         };
         state.row = r;
@@ -581,12 +583,16 @@ impl<A: Allocator> RecvPool<A> {
       let mut blk_idx = self.row_get(state, crypto, blk_num);
       if blk_idx == NONE {
         let Some(new_blk) = self.alloc_block_no_grow(is_crypto) else {
-          self.advance_ready(state, crypto);
+          if start == state.ready {
+            self.advance_ready(state, crypto);
+          }
           return false;
         };
         if !self.row_set(state, crypto, blk_num, new_blk) {
           self.free_block(new_blk, is_crypto);
-          self.advance_ready(state, crypto);
+          if start == state.ready {
+            self.advance_ready(state, crypto);
+          }
           return false;
         }
         state.stored_blocks = state.stored_blocks.saturating_add(1);
@@ -597,13 +603,17 @@ impl<A: Allocator> RecvPool<A> {
       {
         stored.write_slice(off_in_blk, chunk);
       } else {
-        self.advance_ready(state, crypto);
+        if start == state.ready {
+          self.advance_ready(state, crypto);
+        }
         return false;
       }
       cursor = cursor.saturating_add(take as u64);
       rem = rest;
     }
-    self.advance_ready(state, crypto);
+    if start == state.ready {
+      self.advance_ready(state, crypto);
+    }
     true
   }
 
@@ -651,6 +661,9 @@ impl<A: Allocator> RecvPool<A> {
 
   /// Frees every stored block at or below `state.read`, returning the stream's row when empty.
   pub(crate) fn free_before_read(&mut self, state: &mut RecvState, crypto: Option<Level>) {
+    if state.stored_blocks == 0 && state.row == NONE {
+      return;
+    }
     let target_blk = state.read >> BLOCK_SHIFT;
     let is_crypto = crypto.is_some();
     let row_len = if is_crypto {

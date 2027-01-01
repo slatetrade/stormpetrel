@@ -1377,6 +1377,188 @@ fn digest_is_canonical_across_ipv4_and_ipv4_mapped_ipv6() {
   assert_eq!(a.digest(), b.digest());
 }
 
+#[test]
+fn a_late_clock_says_what_a_punctual_one_says() {
+  fn drain(paths: &mut Paths, now: Time) -> Vec<Outcome> {
+    let mut out = Vec::new();
+    loop {
+      let o = paths.handle_deadline(now);
+      check_ok(paths);
+      if o == Outcome::Nothing {
+        return out;
+      }
+      out.push(o);
+    }
+  }
+
+  let p_a = p(1, 443, 2, 5000);
+  let p_b = p(1, 443, 3, 5001);
+  let p_c = p(1, 443, 4, 5002);
+  let span = ms(1_000);
+
+  let setup = || {
+    let mut s = Paths::new(false, true, p_a, true);
+    s.confirmed();
+    let _ = s.moved(t_ms(0), &p_b, 1_200, 1, span);
+    let _ = s.moved(t_ms(1_000), &p_c, 1_200, 2, span);
+    s
+  };
+
+  let mut punctual = setup();
+  let mut p_out = drain(&mut punctual, t_ms(3_000));
+  p_out.extend(drain(&mut punctual, t_ms(4_000)));
+  assert_eq!(p_out, [Outcome::LastGone { gone: Some(0) }, Outcome::Lost]);
+  assert_eq!(punctual.path(Spot::InUse), Some(&p_c));
+  assert_eq!(punctual.path(Spot::Last), None);
+
+  let mut late = setup();
+  let l_out = drain(&mut late, t_ms(4_000));
+  assert_eq!(l_out, p_out);
+  assert_eq!(late.path(Spot::InUse), Some(&p_c));
+  assert_eq!(late.path(Spot::Last), None);
+  #[cfg(feature = "simulation")]
+  assert_eq!(punctual.digest(), late.digest());
+
+  // Tie case: both rounds end at the same instant -> InUse is told first (Back).
+  let setup_tie = || {
+    let mut s = Paths::new(false, true, p_a, true);
+    s.confirmed();
+    let _ = s.moved(t_ms(0), &p_b, 1_200, 1, span);
+    s
+  };
+  let mut p_tie = setup_tie();
+  let mut l_tie = setup_tie();
+  assert_eq!(
+    drain(&mut p_tie, t_ms(3_000)),
+    [Outcome::Back { gone: Some(1) }]
+  );
+  assert_eq!(
+    drain(&mut l_tie, t_ms(4_000)),
+    [Outcome::Back { gone: Some(1) }]
+  );
+  #[cfg(feature = "simulation")]
+  assert_eq!(p_tie.digest(), l_tie.digest());
+
+  // Seed loop: punctual 1s ticks vs random late jumps produce the same outcomes and digest.
+  let seeds: u64 = if cfg!(miri) { 32 } else { 2_000 };
+  for seed in 0..seeds {
+    let mut rng = Rng((seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x517c_c1b7_2722_0a95);
+    let span1_s = 1 + rng.range(4);
+    let has_move2 = rng.range(4) != 0;
+    let move2_at_s = rng.range(3 * span1_s);
+    let span2_s = 1 + rng.range(4);
+    let max_t = (3 * span1_s).max(move2_at_s + 3 * span2_s) + 2;
+
+    let build = || {
+      let mut s = Paths::new(false, true, p_a, true);
+      s.confirmed();
+      let _ = s.moved(t_ms(0), &p_b, 1_200, 1, ms(span1_s * 1_000));
+      if has_move2 {
+        let _ = s.moved(
+          t_ms(move2_at_s * 1_000),
+          &p_c,
+          1_200,
+          2,
+          ms(span2_s * 1_000),
+        );
+      }
+      s
+    };
+
+    let mut a = build();
+    let mut oa = Vec::new();
+    for tick in move2_at_s..=max_t {
+      oa.extend(drain(&mut a, t_ms(tick * 1_000)));
+    }
+
+    let mut b = build();
+    let mut ob = Vec::new();
+    let mut cur = move2_at_s;
+    while cur < max_t {
+      cur = (cur + 1 + rng.range(6)).min(max_t);
+      ob.extend(drain(&mut b, t_ms(cur * 1_000)));
+    }
+
+    assert_eq!(oa, ob, "seed={seed}: late clock diverged from punctual");
+    #[cfg(feature = "simulation")]
+    assert_eq!(a.digest(), b.digest(), "seed={seed}: digest diverged");
+  }
+}
+
+#[test]
+fn link_local_addresses_on_two_links_are_two_paths() {
+  let ll = |last: u16, port: u16, scope: u32, flow: u32| {
+    SocketAddr::V6(SocketAddrV6::new(
+      Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, last),
+      port,
+      flow,
+      scope,
+    ))
+  };
+
+  let local_z2 = ll(1, 443, 2, 0);
+  let local_z3 = ll(1, 443, 3, 0);
+  let peer_z2 = ll(2, 5000, 2, 0);
+  let peer_z3 = ll(2, 5000, 3, 0);
+  let peer_z2_p2 = ll(2, 5001, 2, 99);
+  let peer_z3_p2 = ll(2, 5001, 3, 0);
+
+  let p_z2 = Path::new(local_z2, peer_z2);
+  let p_z3 = Path::new(local_z2, peer_z3);
+  let p_local_z3 = Path::new(local_z3, peer_z2);
+  let p_z2_p2 = Path::new(local_z2, peer_z2_p2);
+  let p_z3_p2 = Path::new(local_z2, peer_z3_p2);
+
+  assert_ne!(p_z2, p_z3);
+  assert_ne!(p_z2, p_local_z3);
+  assert!(!same_addr(peer_z2, peer_z3));
+
+  // A question from the other link waits in its own place (Probed), not on InUse.
+  let mut s = Paths::new(false, true, p_z2, true);
+  s.confirmed();
+  assert_eq!(s.question(&p_z3, 1_200, [0xaa; 8]), None);
+  assert_eq!(s.answer_owed(Spot::InUse), None);
+  assert_eq!(s.path(Spot::Probed), Some(&p_z3));
+  assert_eq!(s.answer_owed(Spot::Probed), Some([0xaa; 8]));
+  check_ok(&s);
+
+  // Moving to the other link is not port-only; changing port on the same link is.
+  let m_other_link = s.moved(t_ms(0), &p_z3_p2, 1_200, 1, ms(1_000));
+  assert!(!m_other_link.is_port_only);
+  assert_eq!(s.path(Spot::InUse), Some(&p_z3_p2));
+  check_ok(&s);
+
+  let mut s_same = Paths::new(false, true, p_z2, true);
+  s_same.confirmed();
+  let m_same_link = s_same.moved(t_ms(0), &p_z2_p2, 1_200, 1, ms(1_000));
+  assert!(m_same_link.is_port_only);
+  check_ok(&s_same);
+
+  // Client local_changed across links is not port-only; across ports on the same link is.
+  let mut c = Paths::new(true, true, Path::new(ll(1, 5000, 2, 0), peer_z2), true);
+  c.confirmed();
+  let mc1 = c.local_changed(ll(1, 5000, 3, 0), 1);
+  assert!(!mc1.is_port_only);
+  let mc2 = c.local_changed(ll(1, 5001, 3, 77), 2);
+  assert!(mc2.is_port_only);
+  check_ok(&c);
+
+  #[cfg(feature = "simulation")]
+  {
+    let d_z2 = Paths::new(false, true, p_z2, false).digest();
+    let d_z3 = Paths::new(false, true, p_z3, false).digest();
+    let d_z2_flow = Paths::new(
+      false,
+      true,
+      Path::new(ll(1, 443, 2, 55), ll(2, 5000, 2, 88)),
+      false,
+    )
+    .digest();
+    assert_ne!(d_z2, d_z3);
+    assert_eq!(d_z2, d_z2_flow);
+  }
+}
+
 // ── Independent second model (10,000 seeds × 200 steps) ──────────────────────
 
 struct Rng(u64);

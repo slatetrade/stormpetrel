@@ -1028,6 +1028,61 @@ fn looking_more_often_changes_nothing() {
 }
 
 #[test]
+fn a_proof_counts_in_either_order() {
+  let rtt = ms(10);
+  let setup = || {
+    let mut m = Mtu::new(0, MTU_MOST);
+    m.begin(true);
+    m.asked(t_ms(0), 1, 1_452);
+    m.acked(1, 1_452, true);
+    assert_eq!(m.look(t_ms(1)), Change::Grown);
+    for (i, pn) in [2u64, 4, 6].into_iter().enumerate() {
+      let at = t_ms(100 + (i as u64) * 100);
+      m.lost(pn, at, 1_452, false, rtt);
+      assert_eq!(m.look(t_ms(101 + (i as u64) * 100)), Change::None);
+    }
+    m
+  };
+
+  // Proof arrives first, then loss, then four smaller proofs evict proof 11.
+  let mut proof_first = setup();
+  proof_first.acked(11, 1_400, false);
+  proof_first.lost(10, t_ms(400), 1_400, false, rtt);
+  proof_first.acked(12, 1_399, false);
+  proof_first.acked(13, 1_398, false);
+  proof_first.acked(14, 1_397, false);
+  proof_first.acked(15, 1_396, false);
+  assert_eq!(proof_first.look(t_ms(401)), Change::None);
+  assert_eq!(proof_first.size(), 1_452);
+  check_ok(&proof_first);
+
+  // Loss arrives first, then proof 11, then the same four smaller proofs.
+  let mut loss_first = setup();
+  loss_first.lost(10, t_ms(400), 1_400, false, rtt);
+  loss_first.acked(11, 1_400, false);
+  loss_first.acked(12, 1_399, false);
+  loss_first.acked(13, 1_398, false);
+  loss_first.acked(14, 1_397, false);
+  loss_first.acked(15, 1_396, false);
+  assert_eq!(loss_first.look(t_ms(401)), Change::None);
+  assert_eq!(loss_first.size(), 1_452);
+  check_ok(&loss_first);
+
+  // Held proof disproves the open burst when a second loss grows it to <= 1,400.
+  let mut grow_case = setup();
+  grow_case.acked(11, 1_400, false);
+  grow_case.lost(8, t_ms(400), 1_452, false, rtt);
+  grow_case.lost(10, t_ms(405), 1_400, false, rtt);
+  grow_case.acked(12, 1_399, false);
+  grow_case.acked(13, 1_398, false);
+  grow_case.acked(14, 1_397, false);
+  grow_case.acked(15, 1_396, false);
+  assert_eq!(grow_case.look(t_ms(406)), Change::None);
+  assert_eq!(grow_case.size(), 1_452);
+  check_ok(&grow_case);
+}
+
+#[test]
 fn a_question_that_nobody_settles_is_asked_again_behind_a_minute() {
   let rtt = ms(20);
 

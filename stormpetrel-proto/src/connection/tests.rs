@@ -99,3 +99,44 @@ fn path_inequality_on_port_or_address() {
   assert_ne!(Path::new(l1, p1), Path::new(l1, p2));
   assert_ne!(Path::new(l1, p1), Path::new(l1, p3));
 }
+
+#[test]
+fn a_scope_counts_for_link_local_addresses_alone() {
+  let doc_a = SocketAddr::V6(SocketAddrV6::new(
+    Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
+    8443,
+    1,
+    2,
+  ));
+  let doc_b = SocketAddr::V6(SocketAddrV6::new(
+    Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
+    8443,
+    99,
+    3,
+  ));
+  assert!(same_addr(doc_a, doc_b));
+  assert_eq!(Path::new(doc_a, doc_b), Path::new(doc_b, doc_a));
+
+  let ll_z2_f1 = SocketAddr::V6(SocketAddrV6::new(
+    Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+    8443,
+    1,
+    2,
+  ));
+  let ll_z2_f2 = SocketAddr::V6(SocketAddrV6::new(
+    Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+    8443,
+    99,
+    2,
+  ));
+  let ll_z3 = SocketAddr::V6(SocketAddrV6::new(
+    Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
+    8443,
+    1,
+    3,
+  ));
+  assert!(same_addr(ll_z2_f1, ll_z2_f2));
+  assert_eq!(Path::new(ll_z2_f1, doc_a), Path::new(ll_z2_f2, doc_b));
+  assert!(!same_addr(ll_z2_f1, ll_z3));
+  assert_ne!(Path::new(ll_z2_f1, doc_a), Path::new(ll_z3, doc_a));
+}

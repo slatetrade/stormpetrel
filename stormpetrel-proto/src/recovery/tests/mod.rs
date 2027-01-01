@@ -1,6 +1,7 @@
 mod a_line;
 mod cubic;
 mod every_row;
+mod gaps;
 mod handshakes;
 mod nothing_is_lost;
 mod rfc9002;

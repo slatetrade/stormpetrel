@@ -476,3 +476,220 @@ fn simulation_check_detects_corrupted_received_state() {
     "settled past unsent must fail check()"
   );
 }
+
+#[test]
+fn fault_witness_evicted_33rd_singleton_pulls_settled_below_floor() {
+  let mut rx = Received::new(Space::Data);
+  let t0 = Time::from_nanos(1_000);
+  let mut buf = [0u8; 256];
+
+  for i in 1..=32u64 {
+    assert!(rx.insert(t0, i * 2, true, EcnCodepoint::NotEct));
+  }
+  let (_, largest) = rx.write(t0, 256, &mut buf).unwrap();
+  assert_eq!(largest, 64);
+  rx.ack_acked(64);
+  assert_eq!(rx.settled(), 65);
+  assert!(rx.write(t0, 256, &mut buf).is_none());
+
+  // Packet 0 falls below all 32 stored ranges and is dropped (floor rises to 1),
+  // yet `insert` still drags `settled` and `unsent` down to 0.
+  assert!(rx.insert(t0, 0, false, EcnCodepoint::NotEct));
+  assert_eq!(rx.floor(), 1);
+  assert_eq!(rx.settled(), 0);
+  rx.ack_acked(64);
+  assert_eq!(rx.settled(), 0);
+
+  let (len, reacked_largest) = rx
+    .write(t0, 256, &mut buf)
+    .expect("settled regression forces re-acknowledgement of stored ranges");
+  assert_eq!(reacked_largest, 64);
+  let (_, Frame::Ack(ack)) = decode_frame(&buf[..len]).unwrap() else {
+    panic!("expected ACK");
+  };
+  let ranges: Vec<_> = ack.ranges().collect();
+  assert_eq!(ranges.len(), 32);
+  assert!(ranges.iter().all(|r| r.smallest() >= 2));
+}
+
+#[test]
+fn fault_witness_ack_acked_unclamped_violates_check() {
+  let mut rx = Received::new(Space::Data);
+  rx.ack_acked(0);
+  assert_eq!(rx.largest_seen(), None);
+  assert_eq!(rx.settled(), 1);
+  #[cfg(feature = "simulation")]
+  assert!(rx.check().is_err());
+
+  let mut rx2 = Received::new(Space::Data);
+  let t0 = Time::from_nanos(1_000);
+  let mut buf = [0u8; 64];
+  assert!(rx2.insert(t0, 5, true, EcnCodepoint::NotEct));
+  assert!(rx2.write(t0, 64, &mut buf).is_some());
+  rx2.ack_acked(10);
+  assert_eq!(rx2.largest_seen(), Some(5));
+  assert_eq!(rx2.settled(), 11);
+  #[cfg(feature = "simulation")]
+  assert!(rx2.check().is_err());
+}
+
+#[test]
+fn max_ack_delay_exponent_clamping_and_delay_encoding() {
+  let mut rx = Received::new(Space::Data);
+  rx.set_max_ack_delay(Duration::from_millis(5));
+  rx.set_ack_delay_exponent(25); // clamped to 20 per RFC 9000 §18.2
+  #[cfg(feature = "simulation")]
+  rx.check().unwrap();
+
+  let t0 = Time::from_nanos(100_000_000);
+  assert!(rx.insert(t0, 0, true, EcnCodepoint::NotEct));
+  assert_eq!(
+    rx.ack_deadline(),
+    Some(t0.saturating_add(Duration::from_millis(5)))
+  );
+  assert!(!rx.should_ack(t0.saturating_add(Duration::from_millis(4))));
+  assert!(rx.should_ack(t0.saturating_add(Duration::from_millis(5))));
+
+  // 2_097_152 us >> 20 == 2 ticks.
+  let mut buf = [0u8; 64];
+  let (len, _) = rx
+    .write(
+      t0.saturating_add(Duration::from_micros(2_097_152)),
+      64,
+      &mut buf,
+    )
+    .unwrap();
+  let (_, Frame::Ack(ack)) = decode_frame(&buf[..len]).unwrap() else {
+    panic!("expected ACK");
+  };
+  assert_eq!(ack.ack_delay(), 2);
+
+  // Exponent 0 encodes raw microseconds; now < largest_at saturates delay to 0.
+  let mut rx0 = Received::new(Space::Data);
+  rx0.set_max_ack_delay(Duration::ZERO);
+  rx0.set_ack_delay_exponent(0);
+  assert!(rx0.insert(t0, 0, true, EcnCodepoint::NotEct));
+  assert!(rx0.should_ack(t0));
+  let (len_past, _) = rx0.write(Time::from_nanos(1_000), 64, &mut buf).unwrap();
+  let (_, Frame::Ack(ack_past)) = decode_frame(&buf[..len_past]).unwrap() else {
+    panic!("expected ACK");
+  };
+  assert_eq!(ack_past.ack_delay(), 0);
+
+  let (len_us, _) = rx0
+    .write(t0.saturating_add(Duration::from_micros(123)), 64, &mut buf)
+    .unwrap();
+  let (_, Frame::Ack(ack_us)) = decode_frame(&buf[..len_us]).unwrap() else {
+    panic!("expected ACK");
+  };
+  assert_eq!(ack_us.ack_delay(), 123);
+}
+
+#[test]
+fn ecn_ect1_counted_without_accelerating_ack_and_out_of_range_pn_rejected() {
+  let mut rx = Received::new(Space::Data);
+  let t0 = Time::from_nanos(10_000);
+
+  // Packet numbers above MAX_PACKET_NUMBER are refused without mutating state.
+  assert!(!rx.is_new(MAX_PACKET_NUMBER + 1));
+  assert!(!rx.is_new(u64::MAX));
+  assert!(!rx.insert(t0, MAX_PACKET_NUMBER + 1, true, EcnCodepoint::Ce));
+  assert!(!rx.insert(t0, u64::MAX, true, EcnCodepoint::Ect1));
+  assert_eq!(rx.largest_seen(), None);
+  assert_eq!(rx.ecn_counts(), None);
+  assert_eq!(rx.ack_due(), AckDue::None);
+
+  // ECT(1) increments ect1 counter, encodes ACK_ECN, and does not accelerate ACK.
+  assert!(rx.insert(t0, 0, true, EcnCodepoint::Ect1));
+  assert_eq!(rx.ecn_counts(), Some(EcnCounts::new(0, 1, 0).unwrap()));
+  assert_eq!(
+    rx.ack_due(),
+    AckDue::Delayed(t0.saturating_add(DEFAULT_MAX_ACK_DELAY))
+  );
+  assert!(rx.insert(t0, 1, false, EcnCodepoint::Ect0));
+  assert!(rx.insert(t0, 2, false, EcnCodepoint::Ce));
+  assert_eq!(rx.ecn_counts(), Some(EcnCounts::new(1, 1, 1).unwrap()));
+
+  let mut buf = [0u8; 64];
+  let (len, _) = rx.write(t0, 64, &mut buf).unwrap();
+  let (_, Frame::Ack(ack)) = decode_frame(&buf[..len]).unwrap() else {
+    panic!("expected ACK");
+  };
+  assert_eq!(ack.ecn(), Some(EcnCounts::new(1, 1, 1).unwrap()));
+}
+
+#[test]
+fn partial_write_and_short_out_buffer_preserve_unwritten_ranges_across_ack_acked() {
+  let mut rx = Received::new(Space::Data);
+  let t0 = Time::from_nanos(0);
+  for i in 0..6u64 {
+    assert!(rx.insert(t0, i * 2, true, EcnCodepoint::NotEct)); // 0, 2, 4, 6, 8, 10
+  }
+
+  // `out.len() < room` caps output to `out.len()` without modifying `out` when too small.
+  let mut tiny = [0x55u8; 4];
+  assert!(rx.write(t0, 64, &mut tiny).is_none());
+  assert_eq!(tiny, [0x55u8; 4]);
+
+  // Partial write (room = 6 fits only [10..=10]) keeps `unsent = 0`.
+  let mut buf = [0u8; 64];
+  let (len1, largest1) = rx.write(t0, 6, &mut buf).unwrap();
+  assert_eq!(largest1, 10);
+  let (_, Frame::Ack(ack1)) = decode_frame(&buf[..len1]).unwrap() else {
+    panic!("expected ACK");
+  };
+  assert_eq!(
+    ack1.ranges().collect::<Vec<_>>(),
+    [AckRange::new(10, 10).unwrap()]
+  );
+
+  // Acknowledging that partial ACK must NOT settle unwritten lower ranges 0..=8.
+  rx.ack_acked(largest1);
+  assert_eq!(rx.settled(), 0);
+  let (len2, largest2) = rx.write(t0, 64, &mut buf).unwrap();
+  assert_eq!(largest2, 10);
+  let (_, Frame::Ack(ack2)) = decode_frame(&buf[..len2]).unwrap() else {
+    panic!("expected ACK");
+  };
+  assert_eq!(ack2.ranges().count(), 6);
+  rx.ack_acked(largest2);
+  assert_eq!(rx.settled(), 11);
+  assert!(rx.write(t0, 64, &mut buf).is_none());
+}
+
+#[test]
+fn middle_insertion_eviction_and_all_four_range_merge_shapes() {
+  let mut rx = Received::new(Space::Data);
+  let t0 = Time::from_nanos(0);
+  // Populate 32 disjoint singletons: 0, 2, 4, ..., 60, 66 (gap of 5 between 60 and 66).
+  for i in 0..31u64 {
+    assert!(rx.insert(t0, i * 2, false, EcnCodepoint::NotEct));
+  }
+  assert!(rx.insert(t0, 66, false, EcnCodepoint::NotEct));
+  assert_eq!(rx.range_count(), 32);
+  assert_eq!(rx.floor(), 0);
+
+  // Inserting 63 in the middle of the full 32-range array evicts [0..=0] and raises floor to 1.
+  assert!(rx.insert(t0, 63, false, EcnCodepoint::NotEct));
+  assert_eq!(rx.range_count(), 32);
+  assert_eq!(rx.floor(), 1);
+  assert!(!rx.is_new(0));
+  assert!(!rx.is_new(63));
+  assert!(rx.is_new(62));
+  assert!(rx.is_new(64));
+
+  // Extend upper neighbor down (65 merges into [66..=66] -> [65..=66]).
+  assert!(rx.insert(t0, 65, false, EcnCodepoint::NotEct));
+  assert_eq!(rx.range_count(), 32);
+  // Extend lower neighbor up (61 merges into [60..=60] -> [60..=61]).
+  assert!(rx.insert(t0, 61, false, EcnCodepoint::NotEct));
+  assert_eq!(rx.range_count(), 32);
+  // Bridge [60..=61] and [63..=63] with 62 -> 31 ranges; bridge with 64 -> 30 ranges.
+  assert!(rx.insert(t0, 62, false, EcnCodepoint::NotEct));
+  assert_eq!(rx.range_count(), 31);
+  assert!(rx.insert(t0, 64, false, EcnCodepoint::NotEct));
+  assert_eq!(rx.range_count(), 30);
+
+  #[cfg(feature = "simulation")]
+  rx.check().unwrap();
+}

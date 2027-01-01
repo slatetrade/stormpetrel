@@ -105,3 +105,36 @@ fn max_memory_counts_recovery_and_streams() {
   assert!(total.octets() > rec.octets());
   assert!(total.pieces() > rec.pieces());
 }
+
+#[test]
+fn builders_clamp_varint_and_stream_caps() {
+  let clamped = Limits::new()
+    .with_max_send_octets(u64::MAX)
+    .with_max_crypto_octets(u64::MAX)
+    .with_connection_window(u64::MAX)
+    .with_stream_window(u64::MAX)
+    .with_max_local_bidi_streams(u32::MAX)
+    .with_max_local_uni_streams(u32::MAX)
+    .with_max_peer_bidi_streams(u32::MAX)
+    .with_max_peer_uni_streams(u32::MAX);
+  assert_eq!(clamped.max_send_octets(), varint::MAX);
+  assert_eq!(clamped.max_crypto_octets(), varint::MAX);
+  assert_eq!(clamped.connection_window(), varint::MAX);
+  assert_eq!(clamped.stream_window(), varint::MAX);
+  assert_eq!(
+    clamped.max_local_bidi_streams(),
+    MAX_CONCURRENT_STREAMS_PER_KIND
+  );
+  assert_eq!(
+    clamped.max_local_uni_streams(),
+    MAX_CONCURRENT_STREAMS_PER_KIND
+  );
+  assert_eq!(
+    clamped.max_peer_bidi_streams(),
+    MAX_CONCURRENT_STREAMS_PER_KIND
+  );
+  assert_eq!(
+    clamped.max_peer_uni_streams(),
+    MAX_CONCURRENT_STREAMS_PER_KIND
+  );
+}

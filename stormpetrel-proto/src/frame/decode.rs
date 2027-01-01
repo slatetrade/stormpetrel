@@ -362,12 +362,16 @@ fn decode_ack(input: &[u8], pos: usize, has_ecn: bool) -> Result<(usize, Frame<'
     .ok_or(FrameError::InvalidAckRange)?;
 
   // Each additional range encodes at least two 1-byte varints (gap + range length).
+  // `ack_range_count_u64` is a QUIC varint (< 2^62), so `2 * count` fits in `u64`,
+  // and `count > remaining / 2` guarantees `2 * count - remaining >= 1`.
   let remaining = input.len().saturating_sub(pos);
-  let min_required = ack_range_count_u64.saturating_mul(2);
-  if min_required > (remaining as u64) {
-    let missing = min_required.saturating_sub(remaining as u64);
-    let needed = usize::try_from(missing).unwrap_or(usize::MAX);
-    return Err(FrameError::Truncated(TruncatedDetail::new(needed.max(1))));
+  let max_possible = remaining >> 1;
+  if ack_range_count_u64 > (max_possible as u64) {
+    let needed_bytes = ack_range_count_u64
+      .saturating_mul(2)
+      .saturating_sub(remaining as u64);
+    let needed = usize::try_from(needed_bytes).unwrap_or(usize::MAX);
+    return Err(FrameError::Truncated(TruncatedDetail::new(needed)));
   }
   let additional_ranges =
     usize::try_from(ack_range_count_u64).map_err(|_| TruncatedDetail::new(1))?;

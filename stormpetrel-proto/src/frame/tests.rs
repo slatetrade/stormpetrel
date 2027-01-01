@@ -55,27 +55,96 @@ fn ack_ranges_validate_on_decode_and_iterate_highest_down() {
 }
 
 #[test]
-fn ack_truncated_reports_exact_minimum_missing_octets() {
-  // 1 additional range announced, 0 octets remaining -> needs at least 2.
-  assert_eq!(
-    decode_frame(&[0x02, 0x05, 0x00, 0x01, 0x00]),
-    Err(FrameError::Truncated(TruncatedDetail::new(2)))
-  );
-  // 1 additional range announced, 1 octet remaining -> needs at least 2*1 - 1 = 1.
-  assert_eq!(
-    decode_frame(&[0x02, 0x05, 0x00, 0x01, 0x00, 0x00]),
-    Err(FrameError::Truncated(TruncatedDetail::new(1)))
-  );
-  // 2 additional ranges announced, 3 octets remaining -> needs at least 2*2 - 3 = 1.
-  assert_eq!(
-    decode_frame(&[0x02, 0x0a, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00]),
-    Err(FrameError::Truncated(TruncatedDetail::new(1)))
-  );
-  // 3 additional ranges announced, 1 octet remaining -> needs at least 2*3 - 1 = 5.
-  assert_eq!(
-    decode_frame(&[0x02, 0x10, 0x00, 0x03, 0x00, 0x00]),
-    Err(FrameError::Truncated(TruncatedDetail::new(5)))
-  );
+fn ack_truncation_needed_is_never_too_high() {
+  // count = 1, 1-byte varints (7 bytes total, 2 range bytes after pos = 5).
+  let ack_c1 = [0x02, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00];
+  assert!(decode_frame(&ack_c1).is_ok());
+  for (rem, expected_needed) in [(0usize, 2usize), (1, 1)] {
+    let cut = 5 + rem;
+    let err = decode_frame(&ack_c1[..cut]).unwrap_err();
+    assert_eq!(
+      err,
+      FrameError::Truncated(TruncatedDetail::new(expected_needed))
+    );
+    assert!(cut + expected_needed <= ack_c1.len());
+  }
+
+  // count = 1, 2-byte range varints (9 bytes total, 4 range bytes after pos = 5):
+  // remaining 2 and 3 enter the range loop and report Truncated(1) <= actual remaining.
+  let ack_c1_wide = [0x02, 0x05, 0x00, 0x01, 0x00, 0x40, 0x00, 0x40, 0x00];
+  assert!(decode_frame(&ack_c1_wide).is_ok());
+  for rem in [0usize, 1, 2, 3] {
+    let cut = 5 + rem;
+    let Err(FrameError::Truncated(detail)) = decode_frame(&ack_c1_wide[..cut]) else {
+      panic!("expected Truncated for ack_c1_wide rem={rem}");
+    };
+    assert!(detail.needed() >= 1);
+    assert!(cut + detail.needed() <= ack_c1_wide.len());
+  }
+
+  // count = 1 with ECN counts (10 bytes total): needed is a valid lower bound
+  // (actual remaining bytes include 3 trailing ECN varints).
+  let ack_c1_ecn = [0x03, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03];
+  assert!(decode_frame(&ack_c1_ecn).is_ok());
+  for (rem, expected_needed) in [(0usize, 2usize), (1, 1), (2, 1), (3, 1)] {
+    let cut = 5 + rem;
+    let err = decode_frame(&ack_c1_ecn[..cut]).unwrap_err();
+    assert_eq!(
+      err,
+      FrameError::Truncated(TruncatedDetail::new(expected_needed))
+    );
+    assert!(cut + expected_needed <= ack_c1_ecn.len());
+  }
+
+  // count = 2, 1-byte varints (9 bytes total, 4 range bytes after pos = 5).
+  let ack_c2 = [0x02, 0x09, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00];
+  assert!(decode_frame(&ack_c2).is_ok());
+  for rem in 0usize..=3 {
+    let cut = 5 + rem;
+    let expected_needed = 4 - rem;
+    let err = decode_frame(&ack_c2[..cut]).unwrap_err();
+    assert_eq!(
+      err,
+      FrameError::Truncated(TruncatedDetail::new(expected_needed))
+    );
+    assert!(cut + expected_needed <= ack_c2.len());
+  }
+
+  // count = 2 with ECN counts (12 bytes total).
+  let ack_c2_ecn = [
+    0x03, 0x09, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03,
+  ];
+  assert!(decode_frame(&ack_c2_ecn).is_ok());
+  for rem in 0usize..=3 {
+    let cut = 5 + rem;
+    let expected_needed = 4 - rem;
+    let err = decode_frame(&ack_c2_ecn[..cut]).unwrap_err();
+    assert_eq!(
+      err,
+      FrameError::Truncated(TruncatedDetail::new(expected_needed))
+    );
+    assert!(cut + expected_needed <= ack_c2_ecn.len());
+  }
+
+  // count = 2^62 - 1 (varint::MAX): 2 * count - rem fits in u64 and saturates cleanly to usize.
+  let mut ack_max = [0u8; 15];
+  ack_max[0] = 0x02;
+  ack_max[1] = 0x05;
+  ack_max[2] = 0x00;
+  let w = varint::encode(varint::MAX, &mut ack_max[3..11]).unwrap();
+  assert_eq!(w, 8);
+  ack_max[11] = 0x00; // first_ack_range = 0, pos after header = 12
+  for rem in 0usize..=3 {
+    let cut = 12 + rem;
+    let expected_u64 = varint::MAX * 2 - (rem as u64);
+    let expected_needed = usize::try_from(expected_u64).unwrap_or(usize::MAX);
+    let err = decode_frame(&ack_max[..cut]).unwrap_err();
+    assert_eq!(
+      err,
+      FrameError::Truncated(TruncatedDetail::new(expected_needed))
+    );
+    assert!(expected_needed as u64 <= expected_u64);
+  }
 }
 
 #[test]

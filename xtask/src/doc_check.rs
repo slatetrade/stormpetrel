@@ -973,7 +973,7 @@ pub(crate) mod json {
 
   /// A JSON value, generic enough to read rustdoc's output and nothing more:
   /// no preserved key order, no distinction between integer and fractional
-  /// numbers beyond what [`Value::as_u64`] needs.
+  /// numbers beyond what `Value::as_u64` needs.
   #[allow(dead_code)]
   #[derive(Debug, PartialEq)]
   pub enum Value {

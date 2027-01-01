@@ -1,0 +1,13 @@
+diff --git a/stormpetrel-proto/src/connection/mtu.rs b/stormpetrel-proto/src/connection/mtu.rs
+index d377605..3c0ba40 100644
+--- a/stormpetrel-proto/src/connection/mtu.rs
++++ b/stormpetrel-proto/src/connection/mtu.rs
+@@ -267,7 +267,7 @@ impl Mtu {
+       return Some(self.probe_size);
+     }
+ 
+-    if !tried_top {
++    if false && !tried_top {
+       Some(top)
+     } else {
+       let mid = self

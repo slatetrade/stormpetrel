@@ -1,0 +1,18 @@
+diff --git a/stormpetrel-proto/src/connection/mtu.rs b/stormpetrel-proto/src/connection/mtu.rs
+index d377605..29d37fa 100644
+--- a/stormpetrel-proto/src/connection/mtu.rs
++++ b/stormpetrel-proto/src/connection/mtu.rs
+@@ -205,12 +205,7 @@ impl Mtu {
+     self.proof_num = [0u64; TRACK_CAP];
+     self.proof_size = [0u16; TRACK_CAP];
+ 
+-    if self.phase == Phase::Asked {
+-      self.phase = Phase::Ready;
+-      self.tries = 0;
+-      self.probe_size = 0;
+-      self.clear_flag(FLAG_HAS_ASKED_AT);
+-    }
++    let _ = self.phase;
+   }
+ 
+   /// Enables MTU discovery once the path is `Whole` and the handshake is

@@ -1,0 +1,17 @@
+diff --git a/stormpetrel-proto/src/connection/mtu.rs b/stormpetrel-proto/src/connection/mtu.rs
+index d377605..c6957e1 100644
+--- a/stormpetrel-proto/src/connection/mtu.rs
++++ b/stormpetrel-proto/src/connection/mtu.rs
+@@ -382,12 +382,6 @@ impl Mtu {
+       if !self.flag(FLAG_HAS_ASKED_AT) {
+         self.probe_asked_at = now;
+         self.set_flag(FLAG_HAS_ASKED_AT);
+-      } else if now >= self.probe_asked_at.saturating_add(MTU_REST) {
+-        self.phase = Phase::Ready;
+-        self.tries = 0;
+-        self.probe_size = 0;
+-        self.clear_flag(FLAG_HAS_ASKED_AT);
+-        self.mark(MARK_MTU_PROBE_ORPHANED_CLEARED_BIT);
+       }
+     }
+ 

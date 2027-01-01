@@ -6,7 +6,7 @@
 //! | Family | Rows | What one region does |
 //! |---|---|---|
 //! | wire | `quic_long_header`, `quic_short_header`, `quic_coalesced_3`, `quic_packet_read`, `quic_packet_write`, `quic_params_read`, `quic_params_write`, `quic_stream_frame`, `quic_ack_1`, `quic_ack_8`, `quic_ack_64` | packet header, coalesced datagram, full packet, transport parameter, STREAM, and ACK hot paths |
-//! | recovery | `quic_recovery_ack_1000`, `quic_recovery_ack_hole_1000`, `quic_recovery_full_ring_1000`, `quic_received_in_order`, `quic_received_encoded_len` | 1,000-packet ACK/loss sweep, time-based hole walk, full-ring churn at bound, in-order ACK generation, and ACK length sizing |
+//! | recovery | `quic_recovery_ack_1000`, `quic_recovery_ack_hole_1000`, `quic_recovery_full_ring_1000`, `quic_recovery_new_path`, `quic_received_in_order`, `quic_received_encoded_len` | 1,000-packet ACK/loss sweep, time-based hole walk, full-ring churn at bound, full-ring path move, in-order ACK generation, and ACK length sizing |
 //! | streams | `quic_stream_in_order_take`, `quic_stream_gap_64k`, `quic_stream_send_1m_in_order`, `quic_stream_send_1m_reverse_ack` | stream reassembly and 1 MiB chunked send/ack hot paths |
 //! | keys | `quic_seal_1200`, `quic_open_1200` | 1-RTT packets of 1,200 octets sealed and opened, without the cryptography |
 
@@ -152,6 +152,13 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 500,
     hi: 1_000,
     run: quic::recovery_full_ring_1000,
+  },
+  Workload {
+    name: "quic_recovery_new_path",
+    family: Family::Recovery,
+    lo: 32,
+    hi: 64,
+    run: quic::recovery_new_path,
   },
   Workload {
     name: "quic_received_in_order",

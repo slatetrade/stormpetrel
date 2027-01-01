@@ -27,6 +27,8 @@
 //! - `quic_recovery_full_ring_1000`: packet ring held at its `8_192` bound while
 //!   `n` rounds (500 at `lo`, 1,000 at `hi`) each acknowledge two packets, send
 //!   two replacements, and query `room` against the full ring.
+//! - `quic_recovery_new_path`: `n` calls to `Recovery::new_path` while the
+//!   packet ring sits at its `8_192` bound.
 //! - `quic_received_in_order`: `n` pairs of in-order eliciting packets received,
 //!   each followed by encoding an `ACK` for two and pruning the range.
 //! - `quic_received_encoded_len`: `n` calls to `Received::encoded_len` over a
@@ -487,6 +489,15 @@ pub(super) fn recovery_full_ring_1000(n: usize, region: &mut Region<'_>) {
 
   region(&mut || {
     black_box(bench.run_ack_two_send_two(black_box(n)));
+  });
+}
+
+pub(super) fn recovery_new_path(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchFullRing::new().expect("reserve full-ring recovery");
+  assert!(bench.run_new_path(1) > 0);
+
+  region(&mut || {
+    black_box(bench.run_new_path(black_box(n)));
   });
 }
 

@@ -2241,3 +2241,46 @@ fn send_room_closed_for_unknown_finished_reset_and_stopped_streams() {
     .unwrap();
   assert!(drain_events(&mut s).is_empty());
 }
+
+#[test]
+fn peer_limits_walks_live_streams_not_configured_cap() {
+  // With u32::MAX configured stream limits, calling peer_limits twice
+  // (remembered early-data parameters then handshake parameters) must finish
+  // immediately in O(live) and still wake every blocked live stream.
+  let limits = Limits::new()
+    .with_max_local_bidi_streams(u32::MAX)
+    .with_max_local_uni_streams(u32::MAX)
+    .with_max_peer_bidi_streams(u32::MAX);
+  let mut s: Streams<Vec<u8>, Global> = Streams::new_in(true, limits, Global);
+  s.peer_limits(peer_limits_for(65_536, 0, 8, 8, None))
+    .unwrap();
+  let b0 = s.open(StreamDir::Bidi).unwrap();
+  let b1 = s.open(StreamDir::Bidi).unwrap();
+  let u0 = s.open(StreamDir::Uni).unwrap();
+  assert_eq!(s.send_room(b0).held(), Some(Held::Stream));
+  assert_eq!(s.send_room(b1).held(), Some(Held::Stream));
+  assert_eq!(s.send_room(u0).held(), Some(Held::Stream));
+
+  s.peer_limits(peer_limits_for(65_536, 4_096, 8, 8, None))
+    .unwrap();
+  let events = drain_events(&mut s);
+  assert_eq!(
+    events,
+    vec![
+      StreamEvent::StreamRoom {
+        stream: b0,
+        number: None,
+      },
+      StreamEvent::StreamRoom {
+        stream: b1,
+        number: None,
+      },
+      StreamEvent::StreamRoom {
+        stream: u0,
+        number: None,
+      },
+    ]
+  );
+  #[cfg(feature = "simulation")]
+  s.check().unwrap();
+}

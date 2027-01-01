@@ -574,6 +574,11 @@ impl<B, A: Allocator> Streams<B, A> {
 
   // ── Configuration & Lifecycle ──────────────────────────────────────────────
 
+  /// Applies peer transport-parameter flow-control and stream limits.
+  ///
+  /// Takes effect immediately on all live streams, so after early data it
+  /// must be called only once no more 0-RTT packets are sent (RFC 9000
+  /// Section 7.4.1).
   pub(crate) fn peer_limits(&mut self, next: PeerLimits) -> Result<(), TransportError> {
     if self.peer_limits_applied {
       let p = self.peer_initial;
@@ -612,21 +617,50 @@ impl<B, A: Allocator> Streams<B, A> {
       StreamKind::PeerBidi,
     ] {
       let window = self.initial_send_window(kind);
-      let cap = self
-        .stores
-        .by_kind
-        .get(kind.as_usize())
-        .map_or(0, StreamStore::cap);
-      for slot in 0..u32::try_from(cap).unwrap_or(u32::MAX) {
-        let place = make_place(kind, slot);
-        let Some((_, s)) = self.stores.get_mut(place) else {
-          continue;
-        };
-        s.peer_max_data = s.peer_max_data.max(window);
-        if s.want_stream_room && s.can_accept_send() && s.peer_max_data > s.queued_end {
-          s.want_stream_room = false;
-          self.raise_event(place, EVT_STREAM_ROOM);
+      let mut add_head = NONE;
+      let mut add_tail = NONE;
+      if let Some(st) = self.stores.by_kind.get_mut(kind.as_usize()) {
+        st.for_each_mut(|slot, _, s| {
+          s.peer_max_data = s.peer_max_data.max(window);
+          if s.want_stream_room && s.can_accept_send() && s.peer_max_data > s.queued_end {
+            s.want_stream_room = false;
+            if !s.released {
+              s.events |= EVT_STREAM_ROOM;
+              if !s.in_event_list {
+                let place = make_place(kind, slot);
+                s.in_event_list = true;
+                s.event_prev = add_tail;
+                s.event_next = NONE;
+                if add_head == NONE {
+                  add_head = place;
+                }
+                add_tail = place;
+              }
+            }
+          }
+        });
+      }
+      if add_head != NONE {
+        let mut cur = add_tail;
+        while let Some(prev) = self.stores.get(cur).map(|(_, s)| s.event_prev) {
+          if prev == NONE {
+            break;
+          }
+          if let Some((_, p)) = self.stores.get_mut(prev) {
+            p.event_next = cur;
+          }
+          cur = prev;
         }
+        let old_tail = self.event_tail;
+        if let Some((_, h)) = self.stores.get_mut(add_head) {
+          h.event_prev = old_tail;
+        }
+        if old_tail == NONE {
+          self.event_head = add_head;
+        } else if let Some((_, t)) = self.stores.get_mut(old_tail) {
+          t.event_next = add_head;
+        }
+        self.event_tail = add_tail;
       }
     }
     self.maybe_fire_conn_room();

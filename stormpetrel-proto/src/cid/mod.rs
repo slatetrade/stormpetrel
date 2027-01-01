@@ -54,16 +54,39 @@ impl ConnectionId {
   /// Returns [`CidTooLong`] if `slice.len() > MAX_CID_LEN`.
   #[inline]
   pub fn from_slice(slice: &[u8]) -> Result<Self, CidTooLong> {
-    let len = slice.len();
-    if len > MAX_CID_LEN {
-      return Err(CidTooLong::new(len));
+    if slice.len() > MAX_CID_LEN {
+      return Err(CidTooLong::new(slice.len()));
+    }
+    Ok(Self::from_valid_slice(slice))
+  }
+
+  /// Copies a pre-validated slice (`slice.len() <= MAX_CID_LEN`) into an inline
+  /// [`ConnectionId`].
+  #[inline]
+  pub(crate) const fn from_valid_slice(slice: &[u8]) -> Self {
+    if let [b0, b1, b2, b3, b4, b5, b6, b7] = *slice {
+      return Self {
+        len: 8,
+        bytes: [
+          b0, b1, b2, b3, b4, b5, b6, b7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
+      };
     }
     let mut bytes = [0u8; MAX_CID_LEN];
-    if let Some(dst) = bytes.get_mut(..len) {
-      dst.copy_from_slice(slice);
+    let len = if slice.len() <= MAX_CID_LEN {
+      slice.len()
+    } else {
+      MAX_CID_LEN
+    };
+    if let (Some((src, _)), Some((dst, _))) =
+      (slice.split_at_checked(len), bytes.split_at_mut_checked(len))
+    {
+      dst.copy_from_slice(src);
     }
-    let len_u8 = u8::try_from(len).map_err(|_| CidTooLong::new(len))?;
-    Ok(Self { len: len_u8, bytes })
+    Self {
+      len: len as u8,
+      bytes,
+    }
   }
 
   /// Returns the active connection ID octets.

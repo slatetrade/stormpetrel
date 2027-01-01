@@ -365,7 +365,10 @@ fn run_one_seed(seed: u64) -> (u128, u64) {
     .with_ecn_marks(ecn_ce)
     .with_mtu(1_280);
   if rng.chance(50) {
-    plan = plan.with_reorder(Reorder::new(3 + (rng.next() % 5), 1 + rng.usize(2)));
+    plan = plan.with_reorder(Some(Reorder::new(
+      3 + (rng.next() % 5),
+      1 + rng.usize(2),
+    )));
   }
   line.set_plan(plan);
 
@@ -390,7 +393,7 @@ fn run_one_seed(seed: u64) -> (u128, u64) {
       &mut pair.server
     };
     let c_init: Vec<u8> = (0..(16 + rng.usize(120)))
-      .map(|i| ((seed as u8).wrapping_add(i as u8).wrapping_add(side as u8)))
+      .map(|i| (seed as u8).wrapping_add(i as u8).wrapping_add(side as u8))
       .collect();
     ep.streams_mut()
       .write_crypto(Level::Initial, c_init.clone())
@@ -398,7 +401,7 @@ fn run_one_seed(seed: u64) -> (u128, u64) {
     sent_crypto[side][0].extend_from_slice(&c_init);
 
     let c_hs: Vec<u8> = (0..(16 + rng.usize(120)))
-      .map(|i| ((seed as u8).wrapping_add((i * 3) as u8).wrapping_add(side as u8)))
+      .map(|i| (seed as u8).wrapping_add((i * 3) as u8).wrapping_add(side as u8))
       .collect();
     ep.streams_mut()
       .write_crypto(Level::Handshake, c_hs.clone())
@@ -430,7 +433,7 @@ fn run_one_seed(seed: u64) -> (u128, u64) {
       if let Ok(sid) = ep.streams_mut().open(dir) {
         let len = 32 + rng.usize(2_400);
         let data: Vec<u8> = (0..len)
-          .map(|i| ((seed as u8) ^ (sid.get() as u8) ^ (i as u8)))
+          .map(|i| (seed as u8) ^ (sid.get() as u8) ^ (i as u8))
           .collect();
         if ep.streams_mut().send(sid, data.clone()).is_ok() {
           let reset = rng.chance(15);
@@ -590,8 +593,10 @@ fn run_one_seed(seed: u64) -> (u128, u64) {
     let now = Time::from_nanos(line.now().as_nanos() as u64);
 
     // 4. Deliver arriving datagrams.
-    for mut arr in arrivals {
-      let side = usize::from(arr.to == addr_s);
+    for arr in arrivals {
+      let side = usize::from(arr.to() == addr_s);
+      let ecn = ecn_from_bits(arr.ecn());
+      let mut data = arr.into_data();
       let ep = if side == 0 {
         &mut pair.client
       } else {
@@ -601,8 +606,8 @@ fn run_one_seed(seed: u64) -> (u128, u64) {
         ep,
         &mut ctrls[side],
         now,
-        ecn_from_bits(arr.ecn),
-        &mut arr.data,
+        ecn,
+        &mut data,
         |lent| match lent {
           Lent::Stream(p) => {
             let entry = recv_streams[side]

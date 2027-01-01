@@ -585,7 +585,7 @@ fn read_validates_empty_unknown_forbidden_partial_and_defers_note() {
 
   // RETIRE_CONNECTION_ID in 0-RTT -> PROTOCOL_VIOLATION (RFC 9000 §12.5).
   let mut rcid_buf = [0u8; 16];
-  let rcid_len = Frame::RetireConnectionId(RetireConnectionIdFrame::new(0))
+  let rcid_len = Frame::RetireConnectionId(RetireConnectionIdFrame::new(0).unwrap())
     .encode(&mut rcid_buf)
     .unwrap();
   assert_eq!(
@@ -735,7 +735,7 @@ fn act_covers_datagram_bounds_ack_delay_exponent_key_updates_and_control_frames(
     generation: 0,
     is_confirmed: true,
   };
-  let dg_frame = Frame::Datagram(DatagramFrame::new(b"1234", true));
+  let dg_frame = Frame::Datagram(DatagramFrame::new(b"1234").unwrap());
   assert_eq!(
     p_none.server.act(&arrived, &dg_frame, &mut ctrl, &mut |_| 0),
     Err(TransportError::ProtocolViolation)
@@ -748,7 +748,7 @@ fn act_covers_datagram_bounds_ack_delay_exponent_key_updates_and_control_frames(
   );
 
   let mut p_10 = PlainPair::new(Limits::new(), Some(10), u64::MAX);
-  let dg_exact = Frame::Datagram(DatagramFrame::new(b"12345678", true)); // 1 + 1 + 8 = 10
+  let dg_exact = Frame::Datagram(DatagramFrame::new(b"12345678").unwrap()); // 1 + 1 + 8 = 10
   assert_eq!(dg_exact.encoded_len().unwrap(), 10);
   let mut got_dg = Vec::new();
   assert_eq!(
@@ -761,7 +761,7 @@ fn act_covers_datagram_bounds_ack_delay_exponent_key_updates_and_control_frames(
     Ok(true)
   );
   assert_eq!(got_dg, b"12345678");
-  let dg_over = Frame::Datagram(DatagramFrame::new(b"123456789", true)); // 1 + 1 + 9 = 11 > 10
+  let dg_over = Frame::Datagram(DatagramFrame::new(b"123456789").unwrap()); // 1 + 1 + 9 = 11 > 10
   assert_eq!(
     p_10.server.act(&arrived, &dg_over, &mut ctrl, &mut |_| 0),
     Err(TransportError::ProtocolViolation)
@@ -823,7 +823,7 @@ fn act_covers_datagram_bounds_ack_delay_exponent_key_updates_and_control_frames(
   let conn_frames = [
     Frame::NewToken(NewTokenFrame::new(b"tok").unwrap()),
     Frame::NewConnectionId(ncid),
-    Frame::RetireConnectionId(RetireConnectionIdFrame::new(0)),
+    Frame::RetireConnectionId(RetireConnectionIdFrame::new(0).unwrap()),
     Frame::PathChallenge(PathChallengeFrame::new([1; 8])),
     Frame::PathResponse(PathResponseFrame::new([2; 8])),
     Frame::ConnectionClose(ConnectionCloseFrame::transport(0, 0, b"").unwrap()),
@@ -957,6 +957,7 @@ fn build_order_cancel_end_level_ack_reclaim_padding_skips_and_close() {
     use core::cell::RefCell;
     use std::rc::Rc;
 
+    #[derive(Debug)]
     struct TrackDrop {
       bytes: Vec<u8>,
       log: Rc<RefCell<Vec<&'static str>>>,

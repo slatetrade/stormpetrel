@@ -443,11 +443,7 @@ impl Cubic {
       }
       return;
     }
-    if let Some(since) = self.idle_since.take()
-      && let Some(ep) = self.epoch_start
-    {
-      self.epoch_start = Some(ep.saturating_add(now.since(since)));
-    }
+    let _ = self.idle_since.take();
     if self.in_recovery(sent_at) {
       return;
     }

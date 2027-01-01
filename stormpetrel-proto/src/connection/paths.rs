@@ -130,26 +130,6 @@ pub(crate) struct Answered {
   pub(crate) gone: Option<u64>,
 }
 
-/// Test-only fault injection switches verifying every named mistake turns its
-/// regression test red. Compiles away completely outside `#[cfg(test)]`.
-#[cfg(test)]
-#[derive(Copy, Clone, Eq, PartialEq)]
-pub(crate) enum Planted {
-  KeepUnvalidatedFormerPath,
-  AnswerRequiresSamePath,
-  SmallQuestionMakesWhole,
-  ForgedAddressEvictsWaitingAnswers,
-  DeadlineIgnoresAmplificationBlock,
-  IgnoreUnopenedDatagramOctets,
-  OldPathNotAskedOnMove,
-  ReleaseSharedPeerId,
-  AnswerOmitsLastForgotten,
-  LocalChangedForgetsOldId,
-  MayChangeAllowsSameAddr,
-  MayChangeBeforeConfirmed,
-  ClientRefusesOldLocalAddr,
-}
-
 const PLACE_HAS_THEIRS: u8 = 1 << 0;
 const PLACE_ROUND_ACTIVE: u8 = 1 << 1;
 
@@ -297,13 +277,8 @@ pub(crate) struct Paths {
   state_flags: u8,
   #[cfg(feature = "simulation")]
   marks_bits: u8,
-  #[cfg(test)]
-  planted: Option<Planted>,
-  #[cfg(test)]
-  last_came_spot: Option<Spot>,
 }
 
-#[cfg(not(test))]
 const _: () = assert!(size_of::<Paths>() <= 704);
 
 impl Paths {
@@ -336,21 +311,7 @@ impl Paths {
       state_flags,
       #[cfg(feature = "simulation")]
       marks_bits: 0,
-      #[cfg(test)]
-      planted: None,
-      #[cfg(test)]
-      last_came_spot: None,
     }
-  }
-
-  #[cfg(test)]
-  pub(crate) fn set_planted(&mut self, planted: Option<Planted>) {
-    self.planted = planted;
-  }
-
-  #[cfg(test)]
-  fn has_planted(&self, kind: Planted) -> bool {
-    self.planted == Some(kind)
   }
 
   #[inline]
@@ -412,10 +373,6 @@ impl Paths {
       && let Some(in_use_path) = self.in_use.path
       && same_addr(path.peer(), in_use_path.peer())
     {
-      #[cfg(test)]
-      if self.has_planted(Planted::ClientRefusesOldLocalAddr) {
-        return Origin::Refused;
-      }
       self.credit_came(Spot::InUse, octets);
       self.mark(MARK_PATHS_CLIENT_PACKET_TO_OLD_LOCAL_BIT);
       return Origin::Known(Spot::InUse);
@@ -428,13 +385,6 @@ impl Paths {
   }
 
   fn credit_came(&mut self, spot: Spot, octets: usize) {
-    #[cfg(test)]
-    {
-      self.last_came_spot = Some(spot);
-      if self.has_planted(Planted::IgnoreUnopenedDatagramOctets) {
-        return;
-      }
-    }
     let place = self.place_mut(spot);
     place.came = place.came.saturating_add(octets as u64);
   }
@@ -487,26 +437,8 @@ impl Paths {
 
   /// Returns `true` if a client may actively migrate to `local`.
   pub(crate) fn may_change(&self, local: &SocketAddr) -> bool {
-    if !self.is_client() {
+    if !self.is_client() || !self.may_move() {
       return false;
-    }
-
-    #[cfg(test)]
-    let move_ok = if self.has_planted(Planted::MayChangeBeforeConfirmed) {
-      (self.state_flags & STATE_ALLOW_MOVES) != 0 && (self.state_flags & STATE_MOVES_FORBIDDEN) == 0
-    } else {
-      self.may_move()
-    };
-    #[cfg(not(test))]
-    let move_ok = self.may_move();
-
-    if !move_ok {
-      return false;
-    }
-
-    #[cfg(test)]
-    if self.has_planted(Planted::MayChangeAllowsSameAddr) {
-      return true;
     }
 
     self
@@ -529,23 +461,14 @@ impl Paths {
       return None;
     }
 
-    #[cfg(test)]
-    let allow_evict_waiting = self.has_planted(Planted::ForgedAddressEvictsWaitingAnswers);
-    #[cfg(not(test))]
-    let allow_evict_waiting = false;
-
-    if self.probed.is_occupied() && self.has_answer(Spot::Probed) && !allow_evict_waiting {
+    if self.probed.is_occupied() && self.has_answer(Spot::Probed) {
       self.mark(MARK_PATHS_PROBED_KEPT_UNDER_FLOOD_BIT);
       return None;
     }
 
-    if usize::from(self.answer_len) >= ANSWERS_MOST && !allow_evict_waiting {
+    if usize::from(self.answer_len) >= ANSWERS_MOST {
       self.mark(MARK_PATHS_PROBED_KEPT_UNDER_FLOOD_BIT);
       return None;
-    }
-
-    if allow_evict_waiting && self.probed.is_occupied() {
-      self.drop_answers(Spot::Probed);
     }
 
     let evicted_theirs = self.probed.theirs();
@@ -561,41 +484,16 @@ impl Paths {
   /// Processes a received `PATH_RESPONSE` payload against any active validation
   /// round regardless of which path carried the frame.
   pub(crate) fn answer(&mut self, now: Time, data: &[u8; 8]) -> Option<Answered> {
-    #[cfg(test)]
-    let restrict_spot = if self.has_planted(Planted::AnswerRequiresSamePath) {
-      self.last_came_spot
-    } else {
-      None
-    };
-    #[cfg(not(test))]
-    let restrict_spot: Option<Spot> = None;
-
-    #[cfg(test)]
-    let hide_last_forgotten = self.has_planted(Planted::AnswerOmitsLastForgotten);
-    #[cfg(not(test))]
-    let hide_last_forgotten = false;
-
-    if restrict_spot.is_none_or(|s| s == Spot::InUse)
-      && let Some(is_whole) = self.in_use.match_question(data)
-    {
-      #[cfg(test)]
-      let treat_as_whole = is_whole || self.has_planted(Planted::SmallQuestionMakesWhole);
-      #[cfg(not(test))]
-      let treat_as_whole = is_whole;
-
-      if treat_as_whole {
+    if let Some(is_whole) = self.in_use.match_question(data) {
+      if is_whole {
         self.in_use.validation = Validation::Whole;
         self.in_use.clear_round();
         let (last_forgotten, gone) = self.maybe_forget_idle_last();
         return Some(Answered {
           spot: Spot::InUse,
           validation: Validation::Whole,
-          last_forgotten: if hide_last_forgotten {
-            false
-          } else {
-            last_forgotten
-          },
-          gone: if hide_last_forgotten { None } else { gone },
+          last_forgotten,
+          gone,
         });
       }
 
@@ -611,22 +509,15 @@ impl Paths {
       });
     }
 
-    if restrict_spot.is_none_or(|s| s == Spot::Last)
-      && self.last.is_occupied()
-      && self.last.match_question(data).is_some()
-    {
+    if self.last.is_occupied() && self.last.match_question(data).is_some() {
       self.last.clear_round();
       let val = self.last.validation;
       let (last_forgotten, gone) = self.maybe_forget_idle_last();
       return Some(Answered {
         spot: Spot::Last,
         validation: val,
-        last_forgotten: if hide_last_forgotten {
-          false
-        } else {
-          last_forgotten
-        },
-        gone: if hide_last_forgotten { None } else { gone },
+        last_forgotten,
+        gone,
       });
     }
 
@@ -707,11 +598,6 @@ impl Paths {
 
     let from_probed = self.probed.path.is_some_and(|p| p == *path);
     let old_in_use = self.in_use;
-
-    #[cfg(test)]
-    let save_old_in_use = old_in_use.validation == Validation::Whole
-      || self.has_planted(Planted::KeepUnvalidatedFormerPath);
-    #[cfg(not(test))]
     let save_old_in_use = old_in_use.validation == Validation::Whole;
 
     let evicted_theirs = if save_old_in_use {
@@ -719,16 +605,7 @@ impl Paths {
       self.drop_answers(Spot::Last);
       self.remap_answers(Spot::InUse, Spot::Last);
       self.last = old_in_use;
-      #[cfg(test)]
-      let skip_old_round = self.has_planted(Planted::OldPathNotAskedOnMove);
-      #[cfg(not(test))]
-      let skip_old_round = false;
-
-      if skip_old_round {
-        self.last.clear_round();
-      } else {
-        self.last.start_round(now, span);
-      }
+      self.last.start_round(now, span);
       old_last_theirs
     } else {
       self.drop_answers(Spot::InUse);
@@ -796,13 +673,6 @@ impl Paths {
     self.in_use.set_theirs(Some(theirs));
     let _ = self.maybe_forget_idle_last();
 
-    #[cfg(test)]
-    let gone = if self.has_planted(Planted::LocalChangedForgetsOldId) {
-      None
-    } else {
-      self.gone_if_unused(old_theirs)
-    };
-    #[cfg(not(test))]
     let gone = self.gone_if_unused(old_theirs);
 
     Moved {
@@ -848,8 +718,7 @@ impl Paths {
   /// skipping any slot whose send budget is below 64 octets.
   pub(crate) fn owed_alone(&self, now: Time) -> Option<Spot> {
     let in_use_allows = self.allows(Spot::InUse);
-    if in_use_allows >= PROBE_MIN_ALLOWS
-      && in_use_allows < WHOLE_MIN_ALLOWS
+    if (PROBE_MIN_ALLOWS..WHOLE_MIN_ALLOWS).contains(&in_use_allows)
       && (self.has_answer(Spot::InUse) || self.owes_question(now, Spot::InUse))
     {
       return Some(Spot::InUse);
@@ -962,13 +831,7 @@ impl Paths {
         _ => end,
       });
 
-      #[cfg(test)]
-      let budget_ok = self.has_planted(Planted::DeadlineIgnoresAmplificationBlock)
-        || self.allows(spot) >= PROBE_MIN_ALLOWS;
-      #[cfg(not(test))]
-      let budget_ok = self.allows(spot) >= PROBE_MIN_ALLOWS;
-
-      if budget_ok
+      if self.allows(spot) >= PROBE_MIN_ALLOWS
         && usize::from(place.next_slot) < QUESTIONS_PER_ROUND
         && usize::from(place.sent_count) < QUESTIONS_PER_ROUND
       {
@@ -1051,10 +914,6 @@ impl Paths {
 
   fn gone_if_unused(&self, candidate: Option<u64>) -> Option<u64> {
     let number = candidate?;
-    #[cfg(test)]
-    if self.has_planted(Planted::ReleaseSharedPeerId) {
-      return Some(number);
-    }
     if self.in_use.is_occupied() && self.in_use.theirs() == Some(number) {
       return None;
     }

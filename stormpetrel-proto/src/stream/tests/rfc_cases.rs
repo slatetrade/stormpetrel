@@ -2885,9 +2885,9 @@ fn non_overlapping_and_overlapping_ooo_fc_counts_highest_offset_only() {
     .receive(&StreamFrame::new(4, 1, b"123", false).unwrap(), |_| 0)
     .unwrap();
   assert_eq!(srv.conn_recv_highest(), 16);
-  // [7..10) charges +4 (20), dup inside non-first [8..9) charges +0, 1-byte bridge [6..7) charges +0.
+  // [7..10) with FIN charges +4 (20), dup inside non-first [8..9) charges +0, 1-byte bridge [6..7) charges +0.
   srv
-    .receive(&StreamFrame::new(4, 7, b"789", false).unwrap(), |_| 0)
+    .receive(&StreamFrame::new(4, 7, b"789", true).unwrap(), |_| 0)
     .unwrap();
   assert_eq!(srv.conn_recv_highest(), 20);
   srv
@@ -2895,7 +2895,7 @@ fn non_overlapping_and_overlapping_ooo_fc_counts_highest_offset_only() {
     .unwrap();
   assert_eq!(srv.conn_recv_highest(), 20);
   srv
-    .receive(&StreamFrame::new(4, 6, b"6", true).unwrap(), |_| 0)
+    .receive(&StreamFrame::new(4, 6, b"6", false).unwrap(), |_| 0)
     .unwrap();
   assert_eq!(srv.conn_recv_highest(), 20);
   // Duplicate [2..9) spanning prior chunks charges +0.

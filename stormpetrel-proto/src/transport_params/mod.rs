@@ -143,6 +143,10 @@ impl core::fmt::Debug for PreferredAddress {
 impl PreferredAddress {
   /// Creates a [`PreferredAddress`], rejecting a zero-length connection ID per
   /// RFC 9000 §18.2.
+  ///
+  /// The IPv6 `flowinfo` and `scope_id` fields are not carried on the wire
+  /// (RFC 9000 §18.2 Figure 22) and are cleared to `0` on construction so what
+  /// is read matches what was written.
   #[inline]
   pub const fn new(
     ipv4: SocketAddrV4,
@@ -153,6 +157,7 @@ impl PreferredAddress {
     if cid.is_empty() {
       return Err(TransportParamsError::InvalidValue(PARAM_PREFERRED_ADDRESS));
     }
+    let ipv6 = SocketAddrV6::new(*ipv6.ip(), ipv6.port(), 0, 0);
     Ok(Self {
       ipv4,
       ipv6,
@@ -439,7 +444,8 @@ impl TransportParameters {
 
   /// Returns `max_datagram_frame_size` (`0x20`, RFC 9221 §3).
   ///
-  /// `None` means the peer omitted the parameter (datagrams disabled).
+  /// Both `None` (parameter omitted) and `Some(0)` mean the peer does not
+  /// accept `DATAGRAM` frames.
   #[inline]
   pub const fn max_datagram_frame_size(&self) -> Option<u64> {
     self.max_datagram_frame_size

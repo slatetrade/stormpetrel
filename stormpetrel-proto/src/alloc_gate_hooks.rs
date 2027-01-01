@@ -96,7 +96,7 @@ pub fn exercise_q3_in<A: Allocator + Clone>(alloc: A) -> Result<usize, &'static 
     .with_stream_window(4_096)
     .with_stream_update_threshold(64)
     .with_connection_update_threshold(64);
-  let bound = limits.max_memory().octets();
+  let bound = limits.max_memory::<&'static [u8]>().octets();
 
   let mut reserved = Streams::<&'static [u8], A>::with_reserved(true, limits, alloc.clone())
     .map_err(|_| "Streams::with_reserved failed on static arena")?;

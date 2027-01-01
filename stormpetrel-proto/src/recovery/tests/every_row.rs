@@ -2389,22 +2389,37 @@ fn sec4_row4_client_anti_deadlock_and_not_confirmed_until_flag() {
   let mut view = base_view(true, false);
   view.keys = [false, true, true];
   view.heard = ms(200);
-  // Client has nothing in flight/waiting in Initial/Handshake and no HS ACK yet,
-  // even if Data has packets in flight -> anti-deadlock probe (1 in Handshake).
-  let _ = rec.sent(ms(150), Space::Data, pkt(1200, true));
-  let due = rec.deadline(&view).unwrap();
+  // Client with nothing in flight in any space and no HS ACK yet -> pure
+  // anti-deadlock probe (1 in Handshake).
+  let due_empty = rec.deadline(&view).unwrap();
+  assert_eq!(
+    due_empty,
+    ms(200).saturating_add(Duration::from_millis(999))
+  );
+  let owed_empty = rec.handle_deadline(due_empty, &view, |_, _| {});
+  assert_eq!(owed_empty.get(Space::Initial), 0);
+  assert_eq!(owed_empty.get(Space::Handshake), 1);
+  assert_eq!(owed_empty.get(Space::Data), 0);
+
+  // With client early Data in flight and empty Initial/Handshake spaces,
+  // confirmation is still false (anti-deadlock clock stays anchored on heard)
+  // and the client probes both Handshake and Data ([0, 1, 1]).
+  let mut rec_data = new_rec(true, Limits::new());
+  let _ = rec_data.sent(ms(150), Space::Data, pkt(1200, true));
+  let due = rec_data.deadline(&view).unwrap();
   assert_eq!(due, ms(200).saturating_add(Duration::from_millis(999)));
-  let owed = rec.handle_deadline(due, &view, |_, _| {});
+  let owed = rec_data.handle_deadline(due, &view, |_, _| {});
   assert_eq!(owed.get(Space::Initial), 0);
   assert_eq!(owed.get(Space::Handshake), 1);
-  assert_eq!(owed.get(Space::Data), 0);
+  assert_eq!(owed.get(Space::Data), 1);
 
-  // Without Handshake keys, anti-deadlock probe goes to Initial.
+  // Without Handshake or Data keys, anti-deadlock probe goes to Initial alone.
   view.keys = [true, false, false];
-  let due2 = rec.deadline(&view).unwrap();
-  let owed2 = rec.handle_deadline(due2, &view, |_, _| {});
+  let due2 = rec_data.deadline(&view).unwrap();
+  let owed2 = rec_data.handle_deadline(due2, &view, |_, _| {});
   assert_eq!(owed2.get(Space::Initial), 1);
   assert_eq!(owed2.get(Space::Handshake), 0);
+  assert_eq!(owed2.get(Space::Data), 0);
 }
 
 #[test]
@@ -2845,4 +2860,125 @@ fn sec3_point4_ecn_validation_fails_when_ect0_plus_ce_exceeds_marked() {
     .unwrap();
   assert!(rec3.ecn_capable());
   assert_eq!(rec3.window(), w3 / 2);
+}
+
+#[test]
+fn sec3_point3_old_path_ack_only_not_dated_by_new_path_quiet_marks() {
+  for marks in [3u64, 15, 16, 30] {
+    let mut rec = new_rec(true, Limits::new());
+    assert!(rec.item(Space::Data, 0));
+    let p0 = rec.sent(ms(0), Space::Data, pkt(1200, true));
+    let ack0 = encode_ack_buf(&[(p0, p0)], None);
+    rec
+      .handle_ack(
+        ms(50),
+        Space::Data,
+        &decode_ack_buf(&ack0),
+        Duration::ZERO,
+        true,
+        |_, _| {},
+      )
+      .unwrap();
+
+    // Send one eliciting packet and one ACK-only packet on the old path.
+    assert!(rec.item(Space::Data, 1));
+    let _p1 = rec.sent(ms(1_000), Space::Data, pkt(60, true));
+    let p2 = rec.sent(ms(1_001), Space::Data, pkt(40, false));
+    assert_eq!(p2, 2);
+
+    // Migrate to a new path and fill QuietMarks with ACK-only packets there.
+    rec.new_path();
+    let mut t = 1_002u64;
+    for _ in 0..marks {
+      let _ = rec.sent(ms(t), Space::Data, pkt(40, false));
+      t += 43;
+    }
+
+    // Late ACK of old-path packets 0..=2 must not sample RTT from the new path's marks.
+    let late = encode_ack_buf(&[(0, p2)], None);
+    rec
+      .handle_ack(
+        ms(t),
+        Space::Data,
+        &decode_ack_buf(&late),
+        Duration::ZERO,
+        true,
+        |_, _| {},
+      )
+      .unwrap();
+    assert_eq!(
+      rec.min_rtt(),
+      None,
+      "marks={marks}: old-path ACK-only packet must not produce a new-path RTT sample"
+    );
+    assert_eq!(rec.rtt(), Duration::from_millis(333));
+
+    // A new-path eliciting packet acknowledged alongside a new-path ACK-only packet
+    // still produces a normal RTT sample.
+    assert!(rec.item(Space::Data, 2));
+    let p_new = rec.sent(ms(t + 1), Space::Data, pkt(60, true));
+    let q_new = rec.sent(ms(t + 2), Space::Data, pkt(40, false));
+    let _ = rec.sent(ms(t + 3), Space::Data, pkt(40, false));
+    let ack_new = encode_ack_buf(&[(p_new, q_new)], None);
+    rec
+      .handle_ack(
+        ms(t + 22),
+        Space::Data,
+        &decode_ack_buf(&ack_new),
+        Duration::ZERO,
+        true,
+        |_, _| {},
+      )
+      .unwrap();
+    assert!(
+      rec.min_rtt().is_some(),
+      "marks={marks}: new-path ACK-only packet must still yield an RTT sample"
+    );
+  }
+}
+
+#[test]
+fn sec4_owed_client_probes_early_data_when_handshake_spaces_empty() {
+  // Client with early Data in flight and nothing in flight in Initial or
+  // Handshake owes both the handshake anti-deadlock probe and a Data probe.
+  let mut rec = new_rec(true, Limits::new());
+  let _ = rec.sent(ms(10), Space::Data, pkt(1200, true));
+
+  // Handshake keys available -> [0, 1, 1].
+  let hs_view = View {
+    client: true,
+    confirmed: false,
+    keys: [true, true, true],
+    waiting: [None, None],
+    heard: ms(5),
+    may_send: true,
+  };
+  let due_hs = rec.deadline(&hs_view).expect("anti-deadlock pto");
+  let owed_hs = rec.handle_deadline(due_hs, &hs_view, |_, _| {});
+  assert_eq!(owed_hs.get(Space::Initial), 0);
+  assert_eq!(owed_hs.get(Space::Handshake), 1);
+  assert_eq!(owed_hs.get(Space::Data), 1);
+
+  // Initial keys only (no Handshake keys yet) -> [1, 0, 1].
+  let init_view = View {
+    client: true,
+    confirmed: false,
+    keys: [true, false, true],
+    waiting: [None, None],
+    heard: ms(5),
+    may_send: true,
+  };
+  let due_init = rec.deadline(&init_view).expect("anti-deadlock pto");
+  let owed_init = rec.handle_deadline(due_init, &init_view, |_, _| {});
+  assert_eq!(owed_init.get(Space::Initial), 1);
+  assert_eq!(owed_init.get(Space::Handshake), 0);
+  assert_eq!(owed_init.get(Space::Data), 1);
+
+  // Without early Data in flight, only the single handshake probe is owed.
+  let mut rec_empty = new_rec(true, Limits::new());
+  let due_e = rec_empty.deadline(&hs_view).expect("anti-deadlock pto");
+  let owed_e = rec_empty.handle_deadline(due_e, &hs_view, |_, _| {});
+  assert_eq!(owed_e.get(Space::Initial), 0);
+  assert_eq!(owed_e.get(Space::Handshake), 1);
+  assert_eq!(owed_e.get(Space::Data), 0);
 }

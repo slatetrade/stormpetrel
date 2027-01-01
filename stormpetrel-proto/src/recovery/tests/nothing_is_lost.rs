@@ -125,8 +125,8 @@ fn verify_sequence(client: bool, alg: CongestionAlgorithm, reserved: bool, ops: 
     .with_max_items(64);
 
   // Verify item and packet bounds against `Limits::max_memory`.
-  assert!(limits.recovery_memory::<u32>().octets() <= limits.max_memory().octets());
-  assert!(limits.recovery_memory::<u32>().pieces() <= limits.max_memory().pieces());
+  assert!(limits.recovery_memory::<u32>().octets() <= limits.max_memory::<[usize; 4]>().octets());
+  assert!(limits.recovery_memory::<u32>().pieces() <= limits.max_memory::<[usize; 4]>().pieces());
 
   let mut rec = if reserved {
     Recovery::<u32>::with_reserved(client, limits, std::alloc::Global).expect("reserve")
@@ -339,7 +339,7 @@ fn verify_sequence(client: bool, alg: CongestionAlgorithm, reserved: bool, ops: 
       assert!(len <= cap_pkts[si], "packet ring exceeded cap in {sp:?}");
       used = used.and::<[u8; PACKET_RECORD_BYTES]>(len);
     }
-    assert!(used.octets() <= limits.max_memory().octets());
+    assert!(used.octets() <= limits.max_memory::<[usize; 4]>().octets());
   }
 
   // Drain all remaining spaces and assert EVERY accepted item was settled

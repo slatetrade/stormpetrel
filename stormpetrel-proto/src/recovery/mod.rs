@@ -281,6 +281,7 @@ struct QuietMarks {
   marks: [(u64, Time); 16],
   len: u8,
   next: u8,
+  floor: u64,
 }
 
 impl QuietMarks {
@@ -290,13 +291,15 @@ impl QuietMarks {
       marks: [(0, Time::from_nanos(0)); 16],
       len: 0,
       next: 0,
+      floor: 0,
     }
   }
 
   #[inline]
-  fn clear(&mut self) {
+  fn clear_from(&mut self, floor: u64) {
     self.len = 0;
     self.next = 0;
+    self.floor = floor;
   }
 
   /// A packet with an ACK alone has left.
@@ -324,6 +327,9 @@ impl QuietMarks {
   /// marks, the time of the oldest one once all sixteen are in use; `None` while fewer exist.
   #[inline]
   fn when(&self, number: u64) -> Option<Time> {
+    if number < self.floor {
+      return None;
+    }
     let count = usize::from(self.len);
     if count == 0 {
       return None;
@@ -360,6 +366,8 @@ pub(crate) struct Recovery<T: Copy + Default, A: Allocator = Global> {
   round_start: Option<Time>,
   most_in_flight: u64,
   prev_most_in_flight: u64,
+  window_limited: bool,
+  prev_window_limited: bool,
   has_sent: bool,
   has_rtt_sample: bool,
   first_rtt_sample: Option<Time>,
@@ -413,6 +421,8 @@ impl<T: Copy + Default, A: Allocator + Clone> Recovery<T, A> {
       round_start: None,
       most_in_flight: 0,
       prev_most_in_flight: 0,
+      window_limited: false,
+      prev_window_limited: false,
       has_sent: false,
       has_rtt_sample: false,
       first_rtt_sample: None,
@@ -477,6 +487,8 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.round_start = None;
     self.most_in_flight = 0;
     self.prev_most_in_flight = 0;
+    self.window_limited = false;
+    self.prev_window_limited = false;
     self.has_rtt_sample = false;
     self.first_rtt_sample = None;
     self.latest_rtt = Duration::ZERO;
@@ -488,7 +500,8 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.ecn_validated = false;
     self.ecn_marked_on_path = false;
     self.ecn_pto_count = 0;
-    self.quiet_marks.clear();
+    let data_next = self.space(Space::Data).next;
+    self.quiet_marks.clear_from(data_next);
     self.congestion.reset(self.datagram);
     self.pace.reset(self.datagram);
   }
@@ -574,6 +587,12 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
   #[inline]
   pub(crate) const fn ssthresh(&self) -> u64 {
     self.congestion.ssthresh()
+  }
+
+  #[cfg(test)]
+  #[inline]
+  pub(crate) const fn recovery_start(&self) -> Option<Time> {
+    self.congestion.recovery_start()
   }
 
   #[cfg(test)]
@@ -727,9 +746,14 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
           self.round_start = Some(now);
           self.prev_most_in_flight = self.most_in_flight;
           self.most_in_flight = 0;
+          self.prev_window_limited = self.window_limited;
+          self.window_limited = false;
         }
         self.most_in_flight = self.most_in_flight.max(self.in_flight);
         let window = self.congestion.window();
+        if self.in_flight.saturating_add(self.datagram) > window {
+          self.window_limited = true;
+        }
         self
           .pace
           .on_sent(now, size, window, self.smoothed_rtt, self.datagram);
@@ -753,7 +777,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       base_window
     };
     if self.in_flight.saturating_add(self.datagram) > eff_window {
-      self.congestion.clear_idle(now);
+      self.congestion.clear_idle();
       return Room::Window;
     }
     let bucket = match self
@@ -766,7 +790,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
         {
           self.marks |= MARK_RECOVERY_PACER_THROTTLED;
         }
-        self.congestion.clear_idle(now);
+        self.congestion.clear_idle();
         return Room::Pace(until);
       }
     };
@@ -1107,7 +1131,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
             let underused = if window < self.congestion.ssthresh() {
               window >= used.saturating_mul(2)
             } else {
-              used.saturating_add(self.datagram) <= window
+              !(self.window_limited || self.prev_window_limited)
             };
             if underused {
               self.congestion.on_unused_ack(now);
@@ -1496,7 +1520,9 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       (true, false) => Owed { counts: [2, 0, 0] },
       (false, true) if has_data => Owed { counts: [0, 1, 1] },
       (false, true) => Owed { counts: [0, 2, 0] },
+      (false, false) if k_hs && has_data => Owed { counts: [0, 1, 1] },
       (false, false) if k_hs => Owed { counts: [0, 1, 0] },
+      (false, false) if k_init && has_data => Owed { counts: [1, 0, 1] },
       (false, false) if k_init => Owed { counts: [1, 0, 0] },
       (false, false) => Owed::NONE,
     }
@@ -1572,7 +1598,8 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
         self.pto_count = 0;
       }
     } else {
-      self.quiet_marks.clear();
+      let data_next = self.space(Space::Data).next;
+      self.quiet_marks.clear_from(data_next);
     }
   }
 
@@ -1739,6 +1766,8 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     h.write_opt_time(self.round_start);
     h.write_u64(self.most_in_flight);
     h.write_u64(self.prev_most_in_flight);
+    h.write_bool(self.window_limited);
+    h.write_bool(self.prev_window_limited);
     h.write_bool(self.has_sent);
     h.write_bool(self.has_rtt_sample);
     h.write_opt_time(self.first_rtt_sample);
@@ -1756,6 +1785,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     h.write_opt_time(self.last_now);
     self.congestion.digest(&mut h);
     self.pace.digest(&mut h);
+    h.write_u64(self.quiet_marks.floor);
     h.write_u8(self.quiet_marks.len);
     for i in 0..usize::from(self.quiet_marks.len) {
       let idx = usize::from(

@@ -49,6 +49,12 @@ impl FloatCubic {
     }
   }
 
+  fn on_unused_ack(&mut self, now_ns: u64) {
+    if self.idle_since.is_none() {
+      self.idle_since = Some(now_ns);
+    }
+  }
+
   fn set_idle(&mut self, now_ns: u64) {
     self.app_limited = true;
     if self.idle_since.is_none() {
@@ -56,13 +62,8 @@ impl FloatCubic {
     }
   }
 
-  fn clear_idle(&mut self, now_ns: u64) {
+  fn clear_idle(&mut self) {
     self.app_limited = false;
-    if let Some(since) = self.idle_since.take()
-      && let Some(ep) = self.epoch_start
-    {
-      self.epoch_start = Some(ep.saturating_add(now_ns.saturating_sub(since)));
-    }
   }
 
   fn on_ack(&mut self, bytes: u64, sent_ns: u64, now_ns: u64, rtt_ns: u64) {
@@ -71,6 +72,11 @@ impl FloatCubic {
         self.idle_since = Some(now_ns);
       }
       return;
+    }
+    if let Some(since) = self.idle_since.take()
+      && let Some(ep) = self.epoch_start
+    {
+      self.epoch_start = Some(ep.saturating_add(now_ns.saturating_sub(since)));
     }
     if self.recovery_start.is_some_and(|s| sent_ns <= s) {
       return;
@@ -231,13 +237,24 @@ fn cubic_matches_rfc9438_float_model_over_10_000_histories() {
         flt_cc.on_persistent_congestion();
         after_pc_ss = true;
         ss_flip = false;
-      } else if roll < 95 {
+      } else if roll < 92 {
         int_cc.set_idle(Some(Time::from_nanos(now_ns)));
         flt_cc.set_idle(now_ns);
         // Advance through an idle pause (100 ms .. 3 s) before resuming.
         now_ns += (100 + rng.range(2_900)) * MS;
-        int_cc.clear_idle(Time::from_nanos(now_ns));
-        flt_cc.clear_idle(now_ns);
+        int_cc.clear_idle();
+        flt_cc.clear_idle();
+      } else if roll < 96 {
+        // Underutilized ACKs interleaved with pacer-style clear_idle calls must
+        // keep epoch_start frozen until the next utilized ACK.
+        int_cc.on_unused_ack(Time::from_nanos(now_ns));
+        flt_cc.on_unused_ack(now_ns);
+        now_ns += (100 + rng.range(2_900)) * MS;
+        int_cc.clear_idle();
+        flt_cc.clear_idle();
+        now_ns += (50 + rng.range(500)) * MS;
+        int_cc.on_unused_ack(Time::from_nanos(now_ns));
+        flt_cc.on_unused_ack(now_ns);
       } else {
         // Explicit app-limited ACK followed by resume.
         int_cc.set_idle(Some(Time::from_nanos(now_ns)));
@@ -251,8 +268,8 @@ fn cubic_matches_rfc9438_float_model_over_10_000_histories() {
         );
         flt_cc.on_ack(datagram, now_ns.saturating_sub(rtt_ns), now_ns, rtt_ns);
         now_ns += 250 * MS;
-        int_cc.clear_idle(Time::from_nanos(now_ns));
-        flt_cc.clear_idle(now_ns);
+        int_cc.clear_idle();
+        flt_cc.clear_idle();
       }
 
       let int_w = int_cc.window() as f64;
@@ -277,5 +294,61 @@ fn cubic_matches_rfc9438_float_model_over_10_000_histories() {
   assert!(
     flip_histories * 200 <= histories,
     "too many SS-exit boundary flips: {flip_histories} / {histories} (> 0.5%)"
+  );
+}
+
+#[test]
+fn cubic_unused_ack_keeps_epoch_frozen_across_clear_idle() {
+  let d = 1_200u64;
+  let rtt = Duration::from_millis(100);
+  let mut cc = Cubic::new(d);
+
+  // Grow window in slow start, then enter congestion avoidance via a loss.
+  for i in 0..400u64 {
+    cc.on_ack(
+      d,
+      Time::from_nanos(i * MS),
+      Time::from_nanos((i + 100) * MS),
+      rtt,
+    );
+  }
+  let t_loss = 1_000 * MS;
+  cc.on_congestion_event(Time::from_nanos(t_loss), Time::from_nanos(t_loss));
+  // First post-recovery ACK starts the CUBIC epoch at t = 2 s.
+  let t_ep = 2_000 * MS;
+  cc.on_ack(
+    d,
+    Time::from_nanos(t_loss + 100 * MS),
+    Time::from_nanos(t_ep),
+    rtt,
+  );
+  let w_at_ep = cc.window();
+
+  // Simulate 600 s of underutilized bursts where each burst hits clear_idle()
+  // (e.g. pacer throttling) after on_unused_ack() marked the window unused.
+  let mut now = t_ep + 100 * MS;
+  for _ in 0..6_000 {
+    cc.on_unused_ack(Time::from_nanos(now));
+    now += 20 * MS;
+    cc.clear_idle();
+    now += 80 * MS;
+  }
+  assert_eq!(cc.window(), w_at_ep);
+
+  // First utilized ACK after 600 s must shift epoch_start by the entire unused
+  // span rather than jumping into steep concave/convex growth.
+  let w_before = cc.window();
+  for _ in 0..10 {
+    cc.on_ack(
+      d,
+      Time::from_nanos(now - 100 * MS),
+      Time::from_nanos(now),
+      rtt,
+    );
+  }
+  assert!(
+    cc.window() <= w_before + 2 * d,
+    "CUBIC epoch advanced during unused ACKs: w_before={w_before}, w_after={}",
+    cc.window()
   );
 }

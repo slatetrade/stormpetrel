@@ -334,15 +334,9 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
     mut item: impl FnMut(Item) -> bool,
   ) -> usize {
     let mut pos = 0usize;
-    loop {
+    while self.can_write_crypto_new(level) {
       let c = *self.crypto.get(level);
-      if c.discarded || c.unsent_head == NONE {
-        break;
-      }
       let budget = HANDSHAKE_MAX_ITEMS.saturating_sub(c.live_items);
-      if budget == 0 {
-        break;
-      }
       let more = MAX_COALESCED_PICKS.min(budget);
       let need_wait = if level == Level::Data {
         self.data_places(more)
@@ -352,8 +346,7 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
       if self.wait.ensure_cap(level, need_wait).is_err() {
         break;
       }
-      let max_pay =
-        max_crypto_payload(c.send_sent_end, out.len().saturating_sub(pos)).min(MAX_CRYPTO_ITEM_LEN);
+      let max_pay = max_crypto_payload(c.send_sent_end, out.len().saturating_sub(pos));
       let unsent = c.send_queued_end.saturating_sub(c.send_sent_end);
       if max_pay == 0 || (max_pay < MIN_NEW_FRAME_ROOM && unsent > (max_pay as u64)) {
         break;
@@ -395,7 +388,10 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
     if level != Level::Data {
       return pos;
     }
-    while let Some((rank, place)) = self.ranks.front() {
+    while self.can_write_stream_new() {
+      let Some((rank, place)) = self.ranks.front() else {
+        break;
+      };
       let places = self.data_places(MAX_COALESCED_PICKS);
       if self.wait.ensure_cap(Level::Data, places).is_err() {
         break;
@@ -428,7 +424,7 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
       if budget == 0 {
         break;
       }
-      let max_pay = max_stream_payload(id.get(), s_copy.sent_end, rem).min(MAX_STREAM_ITEM_LEN);
+      let max_pay = max_stream_payload(id.get(), s_copy.sent_end, rem);
       let unsent = s_copy.queued_end.saturating_sub(s_copy.sent_end);
       if max_pay == 0 || (max_pay < MIN_NEW_FRAME_ROOM && unsent > (max_pay as u64)) {
         break;

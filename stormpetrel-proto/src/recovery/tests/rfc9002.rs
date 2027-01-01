@@ -129,6 +129,8 @@ struct Rfc9002Model {
   round_start: Option<f64>,
   most_in_flight: u64,
   prev_most_in_flight: u64,
+  window_limited: bool,
+  prev_window_limited: bool,
   cap_pkts: [usize; 3],
 }
 
@@ -161,6 +163,8 @@ impl Rfc9002Model {
       round_start: None,
       most_in_flight: 0,
       prev_most_in_flight: 0,
+      window_limited: false,
+      prev_window_limited: false,
       cap_pkts: [
         limits.handshake_packet_cap(),
         limits.handshake_packet_cap(),
@@ -205,8 +209,13 @@ impl Rfc9002Model {
         self.round_start = Some(now_ns);
         self.prev_most_in_flight = self.most_in_flight;
         self.most_in_flight = 0;
+        self.prev_window_limited = self.window_limited;
+        self.window_limited = false;
       }
       self.most_in_flight = self.most_in_flight.max(self.in_flight);
+      if self.in_flight.saturating_add(INITIAL_DATAGRAM) > self.cwnd_bc {
+        self.window_limited = true;
+      }
     }
     num
   }
@@ -417,7 +426,7 @@ impl Rfc9002Model {
         let underused = if self.cwnd_bc < self.ssthresh_bc {
           self.cwnd_bc >= used.saturating_mul(2)
         } else {
-          used.saturating_add(INITIAL_DATAGRAM) <= self.cwnd_bc
+          !(self.window_limited || self.prev_window_limited)
         };
         if !underused && !self.recovery_start.is_some_and(|s| p.sent_ns <= s) {
           if self.cwnd < self.ssthresh {

@@ -158,10 +158,8 @@ impl Congestion {
   /// (RFC 9438 §4.6, §5.8).
   #[inline]
   pub(crate) fn on_unused_ack(&mut self, now: Time) {
-    if let Self::Cubic(c) = self
-      && c.idle_since.is_none()
-    {
-      c.idle_since = Some(now);
+    if let Self::Cubic(c) = self {
+      c.on_unused_ack(now);
     }
   }
 
@@ -174,13 +172,22 @@ impl Congestion {
     }
   }
 
-  /// Clears the application-limited flag and shifts CUBIC's epoch by any idle
-  /// duration (RFC 9438 §5.8).
+  /// Clears the application-limited flag without shifting CUBIC's epoch;
+  /// the epoch shifts on the next utilized acknowledgement (RFC 9438 §5.8).
   #[inline]
-  pub(crate) fn clear_idle(&mut self, now: Time) {
+  pub(crate) fn clear_idle(&mut self) {
     match self {
-      Self::Cubic(c) => c.clear_idle(now),
+      Self::Cubic(c) => c.clear_idle(),
       Self::NewReno(r) => r.app_limited = false,
+    }
+  }
+
+  #[cfg(test)]
+  #[inline]
+  pub(crate) const fn recovery_start(&self) -> Option<Time> {
+    match self {
+      Self::Cubic(c) => c.recovery_start,
+      Self::NewReno(r) => r.recovery_start,
     }
   }
 
@@ -409,6 +416,13 @@ impl Cubic {
   }
 
   #[inline]
+  pub(crate) fn on_unused_ack(&mut self, now: Time) {
+    if self.idle_since.is_none() {
+      self.idle_since = Some(now);
+    }
+  }
+
+  #[inline]
   pub(crate) fn set_idle(&mut self, now: Option<Time>) {
     self.app_limited = true;
     if self.idle_since.is_none() {
@@ -417,13 +431,8 @@ impl Cubic {
   }
 
   #[inline]
-  pub(crate) fn clear_idle(&mut self, now: Time) {
+  pub(crate) fn clear_idle(&mut self) {
     self.app_limited = false;
-    if let Some(since) = self.idle_since.take()
-      && let Some(ep) = self.epoch_start
-    {
-      self.epoch_start = Some(ep.saturating_add(now.since(since)));
-    }
   }
 
   #[inline]
@@ -433,6 +442,11 @@ impl Cubic {
         self.idle_since = Some(now);
       }
       return;
+    }
+    if let Some(since) = self.idle_since.take()
+      && let Some(ep) = self.epoch_start
+    {
+      self.epoch_start = Some(ep.saturating_add(now.since(since)));
     }
     if self.in_recovery(sent_at) {
       return;

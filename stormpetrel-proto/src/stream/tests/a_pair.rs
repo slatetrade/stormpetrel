@@ -38,6 +38,9 @@ struct InFlightPkt {
 struct SideData {
   to_send: BTreeMap<StreamId, (Vec<u8>, usize, bool)>,
   received: BTreeMap<StreamId, (Vec<u8>, bool)>,
+  /// Octets previously shown by `on` (or `read`) and left unread so the
+  /// application can later call `consume` directly without re-peeking `read`.
+  shown_unread: BTreeMap<StreamId, Vec<u8>>,
   expected_recv: BTreeMap<StreamId, Vec<u8>>,
   send_aborted: BTreeSet<StreamId>,
   recv_aborted: BTreeSet<StreamId>,
@@ -49,6 +52,7 @@ impl SideData {
     Self {
       to_send: BTreeMap::new(),
       received: BTreeMap::new(),
+      shown_unread: BTreeMap::new(),
       expected_recv: BTreeMap::new(),
       send_aborted: BTreeSet::new(),
       recv_aborted: BTreeSet::new(),
@@ -160,6 +164,12 @@ fn deliver_with_make_room(
               .entry(p.stream)
               .or_insert_with(|| (Vec::new(), false));
             entry.0.extend_from_slice(&p.octets[..take]);
+            if take < p.octets.len() {
+              let shown = side.shown_unread.entry(p.stream).or_default();
+              if shown.is_empty() {
+                shown.extend_from_slice(&p.octets[take..]);
+              }
+            }
             if take == p.octets.len() && p.end {
               assert!(!entry.1, "stream {} end delivered twice", p.stream);
               entry.1 = true;
@@ -183,6 +193,9 @@ fn deliver_with_make_room(
       }
       Frame::ResetStream(rf) => {
         dst.handle_reset_stream(&rf).unwrap();
+        if let Some(id) = StreamId::new(rf.stream_id()) {
+          side.shown_unread.remove(&id);
+        }
         check_side(dst, seed, who, "handle_reset_stream");
       }
       Frame::StopSending(ss) => {
@@ -210,11 +223,50 @@ fn drain_reads(
   dst: &mut Streams<Vec<u8>, Global>,
   side: &mut SideData,
   rng: &mut Rng,
+  allow_defer: bool,
   seed: u64,
   who: &str,
 ) {
   let ids: Vec<StreamId> = side.expected_recv.keys().copied().collect();
   for id in ids {
+    // Exercise an application that leaves one stream alone while working on others.
+    if allow_defer && rng.pct(40) {
+      continue;
+    }
+    // Exercise consuming previously shown octets directly without re-calling `read()`,
+    // relying on `Consumed::ended()` when a FIN arrived in the meantime.
+    if let Some(shown) = side.shown_unread.get_mut(&id)
+      && !shown.is_empty()
+      && rng.pct(50)
+    {
+      let want = if shown.len() > 1 && rng.pct(40) {
+        1 + rng.usize(shown.len() - 1)
+      } else {
+        shown.len()
+      };
+      let c = dst.consume(id, want);
+      check_side(dst, seed, who, "consume_direct");
+      assert_eq!(c.octets(), want);
+      let entry = side
+        .received
+        .entry(id)
+        .or_insert_with(|| (Vec::new(), false));
+      entry.0.extend_from_slice(&shown[..want]);
+      shown.drain(..want);
+      if c.ended() {
+        assert!(
+          !entry.1,
+          "stream {id} end delivered twice via direct consume"
+        );
+        entry.1 = true;
+        shown.clear();
+        continue;
+      }
+      if allow_defer && rng.pct(50) {
+        continue;
+      }
+    }
+
     while let Some(piece) = dst.read(id) {
       let plen = piece.octets.len();
       let pend = piece.end;
@@ -223,9 +275,12 @@ fn drain_reads(
           .received
           .entry(id)
           .or_insert_with(|| (Vec::new(), false));
+        let c = dst.consume(id, 0);
+        assert_eq!(c.octets(), 0);
+        assert!(c.ended());
         assert!(!entry.1, "stream {id} empty end delivered twice");
         entry.1 = true;
-        let _ = dst.consume(id, 0);
+        side.shown_unread.remove(&id);
         check_side(dst, seed, who, "consume_empty");
         break;
       }
@@ -234,16 +289,34 @@ fn drain_reads(
       } else {
         plen
       };
-      let entry = side
+      side
         .received
         .entry(id)
-        .or_insert_with(|| (Vec::new(), false));
-      entry.0.extend_from_slice(&piece.octets[..take]);
-      if take == plen && pend {
+        .or_insert_with(|| (Vec::new(), false))
+        .0
+        .extend_from_slice(&piece.octets[..take]);
+      if let Some(shown) = side.shown_unread.get_mut(&id) {
+        let drop_n = take.min(shown.len());
+        shown.drain(..drop_n);
+      }
+      if take < plen {
+        let shown = side.shown_unread.entry(id).or_default();
+        if shown.is_empty() {
+          shown.extend_from_slice(&piece.octets[take..]);
+        }
+      }
+      let c = dst.consume(id, take);
+      assert_eq!(c.octets(), take);
+      assert_eq!(c.ended(), take == plen && pend);
+      if c.ended() {
+        let entry = side
+          .received
+          .entry(id)
+          .or_insert_with(|| (Vec::new(), false));
         assert!(!entry.1, "stream {id} end delivered twice via read");
         entry.1 = true;
+        side.shown_unread.remove(&id);
       }
-      assert_eq!(dst.consume(id, take), take);
       check_side(dst, seed, who, "consume");
       if take < plen {
         break;
@@ -317,6 +390,7 @@ fn maybe_stop_or_reset(
     if (has_gap && rng.pct(20)) || (!has_gap && side.recv_aborted.len() < 2 && rng.pct(1)) {
       if st.stop(id, 0x11) {
         side.recv_aborted.insert(id);
+        side.shown_unread.remove(&id);
       }
       check_side(st, seed, who, if has_gap { "stop_gap" } else { "stop" });
       break;
@@ -348,6 +422,7 @@ fn drain_events(st: &mut Streams<Vec<u8>, Global>, side: &mut SideData, seed: u6
       }
       StreamEvent::Reset { stream, .. } => {
         side.recv_aborted.insert(stream);
+        side.shown_unread.remove(&stream);
       }
       _ => {}
     }
@@ -527,8 +602,23 @@ fn run_pair_seed(seed: u64, reserved: bool) {
       }
     }
 
-    drain_reads(&mut client, &mut c_data, &mut rng, seed, "client");
-    drain_reads(&mut server, &mut s_data, &mut rng, seed, "server");
+    let allow_defer = tick < 450;
+    drain_reads(
+      &mut client,
+      &mut c_data,
+      &mut rng,
+      allow_defer,
+      seed,
+      "client",
+    );
+    drain_reads(
+      &mut server,
+      &mut s_data,
+      &mut rng,
+      allow_defer,
+      seed,
+      "server",
+    );
     drain_events(&mut client, &mut c_data, seed, "client");
     drain_events(&mut server, &mut s_data, seed, "server");
 

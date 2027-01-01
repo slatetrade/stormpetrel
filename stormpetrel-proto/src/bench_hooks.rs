@@ -9,7 +9,7 @@ use std::{alloc::Global, vec::Vec};
 
 use crate::{
   cid::ConnectionId,
-connection::{end::End, ids::Ids, paths::{Origin, Paths}, Path}, frame::{AckFrame, AckRange, Frame, NewConnectionIdFrame, StreamDir, StreamFrame, decode_frame, encode_ack}, endpoint::{table::{TOKENS_EACH, Table}, attempts::{AttemptLimits, Attempts, First, Judged}, Handle},
+connection::{end::End, ids::Ids, paths::{Origin, Paths}, mtu::Mtu, Path}, frame::{AckFrame, AckRange, Frame, NewConnectionIdFrame, StreamDir, StreamFrame, decode_frame, encode_ack}, endpoint::{table::{TOKENS_EACH, Table}, attempts::{AttemptLimits, Attempts, First, Judged}, Handle},
   keys::{
     ResetToken,
     hollow::{Hollow, HollowKeys},
@@ -845,6 +845,56 @@ impl BenchAttempts {
           acc = acc.wrapping_add(accepted.at().as_nanos());
         }
       }
+    }
+    acc
+  }
+}
+
+/// Zero-allocation `Mtu::acked` + `Mtu::look` benchmark harness.
+pub struct BenchMtu {
+  mtu: Mtu,
+  next_pn: u64,
+  now_ns: u64,
+}
+
+impl Default for BenchMtu {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl BenchMtu {
+  /// Creates an `Mtu` already converged at 1,452 octets for steady-state ACK
+  /// accounting benchmarks.
+  pub fn new() -> Self {
+    let mut mtu = Mtu::new(0, 1_452);
+    mtu.begin(true);
+    if let Some(sz) = mtu.owed(Time::from_nanos(1)) {
+      mtu.asked(Time::from_nanos(1), 0, sz);
+      mtu.acked(0, sz, true);
+      let _ = mtu.look(Time::from_nanos(2));
+    }
+    Self {
+      mtu,
+      next_pn: 1,
+      now_ns: 1_000_000,
+    }
+  }
+
+  /// Runs `n` non-probe `acked` calls at 1,452 octets with periodic `look` calls.
+  #[inline]
+  pub fn run_acked(&mut self, n: usize) -> u64 {
+    let mut acc = 0u64;
+    for i in 0..n {
+      let pn = self.next_pn;
+      self.next_pn = pn.saturating_add(1);
+      self.mtu.acked(pn, 1_452, false);
+      if (i & 15) == 15 {
+        self.now_ns = self.now_ns.saturating_add(1_000_000);
+        let _ = self.mtu.look(Time::from_nanos(self.now_ns));
+      }
+      acc = acc.wrapping_add(u64::from(self.mtu.size()));
     }
     acc
   }

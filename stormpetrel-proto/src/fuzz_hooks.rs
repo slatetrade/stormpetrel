@@ -1742,7 +1742,94 @@ pub fn fuzz_paths(data: &[u8]) -> Result<(), &'static str> {
 }
 
 /// Fuzzes the path MTU discovery and blackhole detection state machine.
-pub fn fuzz_mtu(_data: &[u8]) -> Result<(), &'static str> {
+pub fn fuzz_mtu(data: &[u8]) -> Result<(), &'static str> {
+  use crate::connection::mtu::Mtu;
+
+  let Some((&cfg, mut rest)) = data.split_first() else {
+    return Ok(());
+  };
+  let most = 1_200u16.saturating_add(u16::from(cfg).saturating_mul(2));
+  let mut cur_first = u64::from(cfg & 7);
+  let mut mtu = Mtu::new(cur_first, most);
+  let mut now_ns = 1_000_000u64;
+  let mut next_pn = cur_first;
+  let mut last_lost_pn: Option<u64> = None;
+  let mut last_lost_at_ns = 0u64;
+
+  while let Some((&op, tail)) = rest.split_first() {
+    let a = tail.first().copied().unwrap_or(0);
+    let b = tail.get(1).copied().unwrap_or(0);
+    let step = if tail.len() >= 2 { 2 } else { tail.len() };
+    rest = tail.get(step..).unwrap_or(&[]);
+
+    now_ns = now_ns.saturating_add(u64::from(a).saturating_mul(500_000_000));
+    let now = Time::from_nanos(now_ns);
+    let sz = 1_180u16.saturating_add(u16::from(b).saturating_mul(2));
+
+    match op & 0x07 {
+      0 => mtu.peer_most(u64::from(sz)),
+      1 => {
+        next_pn = next_pn.saturating_add(1);
+        cur_first = next_pn;
+        last_lost_pn = None;
+        last_lost_at_ns = 0;
+        mtu.back(next_pn);
+      }
+      2 => mtu.begin((op & 8) != 0),
+      3 => {
+        if let Some(p_sz) = mtu.owed(now) {
+          let pn = next_pn;
+          next_pn = next_pn.saturating_add(1);
+          mtu.asked(now, pn, p_sz);
+        }
+      }
+      4 => mtu.sent_full(),
+      5 => {
+        let pn = next_pn.saturating_sub(u64::from(a & 7));
+        mtu.acked(pn, sz, (op & 8) != 0);
+      }
+      6 => {
+        let is_probe = (op & 8) != 0;
+        let rtt = Duration::from_millis(u64::from(a & 0x3f).saturating_add(1));
+        if is_probe {
+          let pn = next_pn.saturating_sub(u64::from(a & 7));
+          let sent_at =
+            Time::from_nanos(now_ns.saturating_sub(u64::from(b).saturating_mul(1_000_000)));
+          mtu.lost(pn, sent_at, sz, true, rtt);
+        } else {
+          let pn = match last_lost_pn {
+            Some(prev) => prev
+              .max(cur_first)
+              .saturating_add(1)
+              .saturating_add(u64::from(a & 3)),
+            None => cur_first.saturating_add(u64::from(a & 3)),
+          };
+          if last_lost_pn.is_none_or(|prev| pn > prev) {
+            let sent_at_ns = last_lost_at_ns
+              .saturating_add(u64::from(b).saturating_mul(2_000_000))
+              .min(now_ns);
+            last_lost_pn = Some(pn);
+            last_lost_at_ns = sent_at_ns;
+            next_pn = next_pn.max(pn.saturating_add(1));
+            mtu.lost(pn, Time::from_nanos(sent_at_ns), sz, false, rtt);
+          }
+        }
+      }
+      _ => {
+        let _ = mtu.look(now);
+      }
+    }
+    let _ = mtu.size();
+
+    #[cfg(feature = "simulation")]
+    {
+      if mtu.check().is_err() {
+        return Err("mtu invariant broken");
+      }
+      let _ = mtu.digest();
+      let _ = mtu.marks();
+    }
+  }
   Ok(())
 }
 

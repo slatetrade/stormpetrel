@@ -42,11 +42,11 @@ use stormpetrel_proto::{
   TransportParameters, TruncatedDetail, VERSION_1, VersionNegotiationHeader,
   frame::{ack_encoded_len, decode_frame, decode_payload, encode_ack},
   no_panic_internals::{
-    NoPanicAttempts, NoPanicEnd, NoPanicIds, NoPanicKeys, NoPanicPaths, NoPanicRecovery,
-    NoPanicStreams, NoPanicTable, NoPanicTwoPeriods, RESET_CHANCE, attempts_judge_and_refuse,
-    attempts_packet_ops, end_packet_ops, ids_packet_ops, keys_move_on, keys_open, keys_seal,
-    params_config_keeps, params_peers, params_remembered, paths_packet_ops,
-    received_insert_and_write, recovery_handle_ack, recovery_handle_deadline,
+    NoPanicAttempts, NoPanicEnd, NoPanicIds, NoPanicKeys, NoPanicMtu, NoPanicPaths,
+    NoPanicRecovery, NoPanicStreams, NoPanicTable, NoPanicTwoPeriods, RESET_CHANCE,
+    attempts_judge_and_refuse, attempts_packet_ops, end_packet_ops, ids_packet_ops, keys_move_on,
+    keys_open, keys_seal, mtu_packet_ops, params_config_keeps, params_peers, params_remembered,
+    paths_packet_ops, received_insert_and_write, recovery_handle_ack, recovery_handle_deadline,
     recovery_lifecycle_ops, recovery_sent, reset_write_and_find, retry_write_and_check,
     streams_receive, streams_settle, streams_write_control, streams_write_octets, table_packet_ops,
     token_read, token_write,
@@ -1501,6 +1501,41 @@ fn attempts_is_panic_free() {
     black_box([7u8; 16]),
     black_box(out.as_mut_slice()),
   ));
+}
+
+// ── MTU discovery & black-hole detector ──────────────────────────────────────
+
+no_panic_shim! {
+  #[allow(clippy::too_many_arguments)]
+  fn shim_mtu_packet_ops(
+    mtu: &mut NoPanicMtu,
+    now_ns: u64,
+    at_ns: u64,
+    number: u64,
+    size: u16,
+    rtt_ms: u64,
+    is_probe: bool,
+    op: u8,
+  ) -> u64 {
+    mtu_packet_ops(mtu, now_ns, at_ns, number, size, rtt_ms, is_probe, op)
+  }
+}
+
+#[test]
+fn mtu_is_panic_free() {
+  let mut mtu = NoPanicMtu::new(0, 1_452);
+  for op in 0u8..32 {
+    black_box(shim_mtu_packet_ops(
+      black_box(&mut mtu),
+      black_box(u64::from(op).saturating_mul(1_000_000_000)),
+      black_box(u64::from(op).saturating_mul(500_000_000)),
+      black_box(u64::from(op)),
+      black_box(1_452),
+      black_box(50),
+      black_box((op & 1) != 0),
+      black_box(op),
+    ));
+  }
 }
 
 // ── the lie-check: this file's own guard against going vacuous ────────────────

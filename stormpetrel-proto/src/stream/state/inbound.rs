@@ -503,7 +503,7 @@ impl<B, A: Allocator> Streams<B, A> {
     let Some((_, s)) = self.stores.get_mut(place) else {
       return Ok(());
     };
-    if next > s.peer_max_data {
+    if next != s.peer_max_data {
       s.peer_max_data = next;
       if s.want_stream_room && s.can_accept_send() && s.peer_max_data > s.queued_end {
         s.want_stream_room = false;

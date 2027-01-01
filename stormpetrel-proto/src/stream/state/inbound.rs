@@ -510,7 +510,7 @@ impl<B, A: Allocator> Streams<B, A> {
 
   pub(crate) fn handle_max_data(&mut self, frame: &MaxDataFrame) {
     let next = frame.max_data().min(varint::MAX);
-    if next > self.peer_max_data {
+    if next != self.peer_max_data {
       self.peer_max_data = next;
       self.maybe_fire_conn_room();
     }

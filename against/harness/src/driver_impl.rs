@@ -45,12 +45,14 @@ fn bits_to_ecn(bits: u8) -> Option<qp::EcnCodepoint> {
 pub enum Row {
   Handshake,
   Bulk,
+  BulkBatched,
   BulkSmallWrites,
   BulkLossy,
   BulkReordered,
   Exchanges,
   Streams1000,
   Datagrams,
+  DatagramsBatched,
   Idle1000,
   HandshakeRustls,
   BulkRustls,
@@ -61,12 +63,14 @@ impl Row {
     match name {
       "handshake" => Some(Self::Handshake),
       "bulk" => Some(Self::Bulk),
+      "bulk_batched" => Some(Self::BulkBatched),
       "bulk_small_writes" => Some(Self::BulkSmallWrites),
       "bulk_lossy" => Some(Self::BulkLossy),
       "bulk_reordered" => Some(Self::BulkReordered),
       "exchanges" => Some(Self::Exchanges),
       "streams_1000" => Some(Self::Streams1000),
       "datagrams" => Some(Self::Datagrams),
+      "datagrams_batched" => Some(Self::DatagramsBatched),
       "idle_1000" => Some(Self::Idle1000),
       "handshake_rustls" => Some(Self::HandshakeRustls),
       "bulk_rustls" => Some(Self::BulkRustls),
@@ -78,12 +82,14 @@ impl Row {
     match self {
       Self::Handshake => "handshake",
       Self::Bulk => "bulk",
+      Self::BulkBatched => "bulk_batched",
       Self::BulkSmallWrites => "bulk_small_writes",
       Self::BulkLossy => "bulk_lossy",
       Self::BulkReordered => "bulk_reordered",
       Self::Exchanges => "exchanges",
       Self::Streams1000 => "streams_1000",
       Self::Datagrams => "datagrams",
+      Self::DatagramsBatched => "datagrams_batched",
       Self::Idle1000 => "idle_1000",
       Self::HandshakeRustls => "handshake_rustls",
       Self::BulkRustls => "bulk_rustls",
@@ -93,6 +99,34 @@ impl Row {
   fn uses_rustls(self) -> bool {
     matches!(self, Self::HandshakeRustls | Self::BulkRustls)
   }
+
+  fn is_batched(self) -> bool {
+    matches!(self, Self::BulkBatched | Self::DatagramsBatched)
+  }
+}
+
+const BATCH_MAX_DATAGRAMS: usize = 10;
+
+#[inline]
+fn tx_datagram_count(tx: &qp::Transmit) -> u64 {
+  if tx.size == 0 {
+    return 0;
+  }
+  match tx.segment_size {
+    Some(seg) if seg > 0 => tx.size.div_ceil(seg) as u64,
+    _ => 1,
+  }
+}
+
+#[inline]
+fn rx_datagram_count(data_len: usize, stride: Option<usize>) -> u64 {
+  if data_len == 0 {
+    return 0;
+  }
+  match stride {
+    Some(seg) if seg > 0 => data_len.div_ceil(seg) as u64,
+    _ => 1,
+  }
 }
 
 fn build_transport(row: Row) -> Arc<qp::TransportConfig> {
@@ -100,12 +134,13 @@ fn build_transport(row: Row) -> Arc<qp::TransportConfig> {
   t.initial_mtu(1_452);
   t.min_mtu(1_452);
   t.mtu_discovery_config(None);
-  t.enable_segmentation_offload(false);
+  t.enable_segmentation_offload(row.is_batched());
   t.max_idle_timeout(Some(
     qp::IdleTimeout::try_from(Duration::from_secs(300)).expect("idle timeout"),
   ));
   match row {
     Row::Bulk
+    | Row::BulkBatched
     | Row::BulkSmallWrites
     | Row::BulkLossy
     | Row::BulkReordered
@@ -129,7 +164,7 @@ fn build_transport(row: Row) -> Arc<qp::TransportConfig> {
       t.stream_receive_window(qp::VarInt::from_u32(64 * 1024));
       t.send_window(32 * 1024 * 1024);
     }
-    Row::Datagrams => {
+    Row::Datagrams | Row::DatagramsBatched => {
       t.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
       t.datagram_send_buffer_size(4 * 1024 * 1024);
     }
@@ -183,6 +218,7 @@ fn build_plan(row: Row) -> Plan {
   match row {
     Row::BulkLossy => base.with_loss(10),
     Row::BulkReordered => base.with_reorder(Some(Reorder::new(16, 8))),
+    Row::BulkBatched | Row::DatagramsBatched => base.with_gro(BATCH_MAX_DATAGRAMS),
     _ => base,
   }
 }
@@ -570,13 +606,15 @@ impl App {
         server_connected: false,
         post_server_rx: 0,
       },
-      Row::Bulk | Row::BulkLossy | Row::BulkReordered | Row::BulkRustls => {
-        Self::Bulk(BulkApp::new(16 * 1024 * 1024, 64 * 1024))
-      }
+      Row::Bulk
+      | Row::BulkBatched
+      | Row::BulkLossy
+      | Row::BulkReordered
+      | Row::BulkRustls => Self::Bulk(BulkApp::new(16 * 1024 * 1024, 64 * 1024)),
       Row::BulkSmallWrites => Self::Bulk(BulkApp::new(16 * 1024 * 1024, 512)),
       Row::Exchanges => Self::Exchanges(ExchangesApp::new(10_000, 100)),
       Row::Streams1000 => Self::Streams1000(Streams1000App::new(1_000, 16 * 1024)),
-      Row::Datagrams => Self::Datagrams(DatagramsApp::new(100_000, 1_200)),
+      Row::Datagrams | Row::DatagramsBatched => Self::Datagrams(DatagramsApp::new(100_000, 1_200)),
       Row::Idle1000 => unreachable!("idle_1000 uses its own runner"),
     }
   }
@@ -611,11 +649,12 @@ fn client_drive_step(conn: &mut qp::Connection, app: &mut App) {
 fn client_send_step(
   conn: &mut qp::Connection,
   now: Instant,
+  max_datagrams: usize,
   tx_buf: &mut Vec<u8>,
 ) -> Option<qp::Transmit> {
   counting::in_bucket(Bucket::Client, || {
     tx_buf.clear();
-    conn.poll_transmit(now, 1, tx_buf)
+    conn.poll_transmit(now, max_datagrams, tx_buf)
   })
 }
 
@@ -628,6 +667,7 @@ fn client_recv_step(
   now: Instant,
   from: SocketAddr,
   ecn: u8,
+  stride: Option<usize>,
   raw: &[u8],
   resp_buf: &mut Vec<u8>,
   client_connected: &mut bool,
@@ -635,17 +675,34 @@ fn client_recv_step(
   client_needs_drive: &mut bool,
 ) -> Option<qp::Transmit> {
   counting::in_bucket(Bucket::Client, || {
-    let data = BytesMut::from(raw);
-    resp_buf.clear();
-    let out = match ep.handle(now, from, None, bits_to_ecn(ecn), data, resp_buf) {
-      Some(qp::DatagramEvent::ConnectionEvent(h, ev)) => {
-        debug_assert_eq!(h, ch);
-        conn.handle_event(ev);
-        None
+    let mut data = BytesMut::from(raw);
+    let ecn_cp = bits_to_ecn(ecn);
+    let mut out = None;
+    let mut handle_chunk = |chunk: BytesMut| {
+      if out.is_none() {
+        resp_buf.clear();
       }
-      Some(qp::DatagramEvent::Response(tx)) => Some(tx),
-      Some(qp::DatagramEvent::NewConnection(_)) | None => None,
+      match ep.handle(now, from, None, ecn_cp, chunk, resp_buf) {
+        Some(qp::DatagramEvent::ConnectionEvent(h, ev)) => {
+          debug_assert_eq!(h, ch);
+          conn.handle_event(ev);
+        }
+        Some(qp::DatagramEvent::Response(tx)) => {
+          out = Some(tx);
+        }
+        Some(qp::DatagramEvent::NewConnection(_)) | None => {}
+      }
     };
+    match stride {
+      Some(seg) if seg > 0 && seg < data.len() => {
+        while !data.is_empty() {
+          let take = seg.min(data.len());
+          let chunk = data.split_to(take);
+          handle_chunk(chunk);
+        }
+      }
+      _ => handle_chunk(data),
+    }
     while let Some(ev) = conn.poll_endpoint_events() {
       if let Some(cev) = ep.handle_event(ch, ev) {
         conn.handle_event(cev);
@@ -698,11 +755,12 @@ fn server_drive_step(conn: &mut qp::Connection, app: &mut App) {
 fn server_send_step(
   conn: &mut qp::Connection,
   now: Instant,
+  max_datagrams: usize,
   tx_buf: &mut Vec<u8>,
 ) -> Option<qp::Transmit> {
   counting::in_bucket(Bucket::Server, || {
     tx_buf.clear();
-    conn.poll_transmit(now, 1, tx_buf)
+    conn.poll_transmit(now, max_datagrams, tx_buf)
   })
 }
 
@@ -714,30 +772,47 @@ fn server_recv_step(
   now: Instant,
   from: SocketAddr,
   ecn: u8,
+  stride: Option<usize>,
   raw: &[u8],
   resp_buf: &mut Vec<u8>,
   server_connected: &mut bool,
   server_needs_drive: &mut bool,
 ) -> Option<qp::Transmit> {
   counting::in_bucket(Bucket::Server, || {
-    let data = BytesMut::from(raw);
-    resp_buf.clear();
-    let out = match ep.handle(now, from, None, bits_to_ecn(ecn), data, resp_buf) {
-      Some(qp::DatagramEvent::NewConnection(inc)) => {
-        let (h, c) = ep.accept(inc, now, resp_buf, None).expect("server accept");
-        *server_slot = Some((h, c));
-        None
+    let mut data = BytesMut::from(raw);
+    let ecn_cp = bits_to_ecn(ecn);
+    let mut out = None;
+    let mut handle_chunk = |chunk: BytesMut| {
+      if out.is_none() {
+        resp_buf.clear();
       }
-      Some(qp::DatagramEvent::ConnectionEvent(h, ev)) => {
-        if let Some((sh, sc)) = server_slot.as_mut() {
-          debug_assert_eq!(h, *sh);
-          sc.handle_event(ev);
+      match ep.handle(now, from, None, ecn_cp, chunk, resp_buf) {
+        Some(qp::DatagramEvent::NewConnection(inc)) => {
+          let (h, c) = ep.accept(inc, now, resp_buf, None).expect("server accept");
+          *server_slot = Some((h, c));
         }
-        None
+        Some(qp::DatagramEvent::ConnectionEvent(h, ev)) => {
+          if let Some((sh, sc)) = server_slot.as_mut() {
+            debug_assert_eq!(h, *sh);
+            sc.handle_event(ev);
+          }
+        }
+        Some(qp::DatagramEvent::Response(tx)) => {
+          out = Some(tx);
+        }
+        None => {}
       }
-      Some(qp::DatagramEvent::Response(tx)) => Some(tx),
-      None => None,
     };
+    match stride {
+      Some(seg) if seg > 0 && seg < data.len() => {
+        while !data.is_empty() {
+          let take = seg.min(data.len());
+          let chunk = data.split_to(take);
+          handle_chunk(chunk);
+        }
+      }
+      _ => handle_chunk(data),
+    }
     if let Some((sh, sc)) = server_slot.as_mut() {
       while let Some(ev) = sc.poll_endpoint_events() {
         if let Some(cev) = ep.handle_event(*sh, ev) {
@@ -993,8 +1068,18 @@ pub fn run(engine: &'static str, row: Row) -> Metrics {
   let mut client_needs_drive = false;
   let mut server_needs_drive = false;
 
-  let mut c_tx_buf = Vec::with_capacity(2_048);
-  let mut s_tx_buf = Vec::with_capacity(2_048);
+  let max_datagrams = if row.is_batched() {
+    BATCH_MAX_DATAGRAMS
+  } else {
+    1
+  };
+  let tx_cap = if row.is_batched() {
+    BATCH_MAX_DATAGRAMS * 1_500
+  } else {
+    2_048
+  };
+  let mut c_tx_buf = Vec::with_capacity(tx_cap);
+  let mut s_tx_buf = Vec::with_capacity(tx_cap);
   let mut resp_buf = Vec::with_capacity(2_048);
 
   let mut c_tx = 0u64;
@@ -1020,9 +1105,9 @@ pub fn run(engine: &'static str, row: Row) -> Metrics {
         client_drive_step(&mut c_conn, &mut app);
       }
       let mut sent_any = false;
-      while let Some(tx) = client_send_step(&mut c_conn, now, &mut c_tx_buf) {
+      while let Some(tx) = client_send_step(&mut c_conn, now, max_datagrams, &mut c_tx_buf) {
         sent_any = true;
-        c_tx += 1;
+        c_tx += tx_datagram_count(&tx);
         line.send(
           client_addr,
           tx.destination,
@@ -1050,8 +1135,8 @@ pub fn run(engine: &'static str, row: Row) -> Metrics {
         server_needs_drive = false;
         server_drive_step(sc, &mut app);
       }
-      while let Some(tx) = server_send_step(sc, now, &mut s_tx_buf) {
-        s_tx += 1;
+      while let Some(tx) = server_send_step(sc, now, max_datagrams, &mut s_tx_buf) {
+        s_tx += tx_datagram_count(&tx);
         line.send(
           server_addr,
           tx.destination,
@@ -1100,8 +1185,9 @@ pub fn run(engine: &'static str, row: Row) -> Metrics {
 
     // Deliver arrivals.
     for arr in arrivals {
+      let rx_count = rx_datagram_count(arr.data().len(), arr.stride());
       if arr.to() == server_addr {
-        s_rx += 1;
+        s_rx += rx_count;
         if let Some(tx) = server_recv_step(
           &mut s_ep,
           &mut server_slot,
@@ -1109,12 +1195,13 @@ pub fn run(engine: &'static str, row: Row) -> Metrics {
           now,
           arr.from(),
           arr.ecn(),
+          arr.stride(),
           arr.data(),
           &mut resp_buf,
           &mut server_connected,
           &mut server_needs_drive,
         ) {
-          s_tx += 1;
+          s_tx += tx_datagram_count(&tx);
           line.send(
             server_addr,
             tx.destination,
@@ -1124,7 +1211,7 @@ pub fn run(engine: &'static str, row: Row) -> Metrics {
           );
         }
       } else {
-        c_rx += 1;
+        c_rx += rx_count;
         if let Some(tx) = client_recv_step(
           &mut c_ep,
           c_handle,
@@ -1133,13 +1220,14 @@ pub fn run(engine: &'static str, row: Row) -> Metrics {
           now,
           arr.from(),
           arr.ecn(),
+          arr.stride(),
           arr.data(),
           &mut resp_buf,
           &mut client_connected,
           server_connected,
           &mut client_needs_drive,
         ) {
-          c_tx += 1;
+          c_tx += tx_datagram_count(&tx);
           line.send(
             client_addr,
             tx.destination,

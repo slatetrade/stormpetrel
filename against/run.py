@@ -191,6 +191,10 @@ def render_markdown(data, elapsed_s):
                 f"| {m['line_sent']:,} / {m['line_lost']:,} "
                 f"| {m['sim_time_ns'] / 1e6:,.1f} | {m['wall_time_ns'] / 1e6:,.1f} |"
             )
+    lines.append(
+        "\nquinn-proto takes each datagram as a buffer of its own, so an allocation "
+        "and a copy for each are part of its receiving rows; every user of it pays them."
+    )
     return "\n".join(lines) + "\n"
 
 
@@ -239,14 +243,16 @@ def main():
     weight = {
         "bulk_rustls": 0,
         "datagrams": 1,
-        "bulk_lossy": 2,
-        "streams_1000": 3,
-        "exchanges": 4,
-        "bulk_reordered": 5,
-        "bulk_small_writes": 6,
-        "bulk": 7,
-        "handshake_rustls": 8,
-        "handshake": 9,
+        "datagrams_batched": 2,
+        "bulk_lossy": 3,
+        "streams_1000": 4,
+        "exchanges": 5,
+        "bulk_reordered": 6,
+        "bulk_small_writes": 7,
+        "bulk": 8,
+        "bulk_batched": 9,
+        "handshake_rustls": 10,
+        "handshake": 11,
     }
     conn_sorted = sorted(
         [(eng, row) for eng, row in conn_items if row != "idle_1000"],
@@ -256,6 +262,7 @@ def main():
         ("quinn_0_11_19", "handshake"),
         ("quinn_0_11_19", "bulk_lossy"),
         ("quinn_main", "bulk_reordered"),
+        ("quinn_main", "bulk_batched"),
         ("quinn_main", "handshake_rustls"),
     ]
     with tempfile.TemporaryDirectory() as scratch:

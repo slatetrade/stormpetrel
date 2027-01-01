@@ -637,7 +637,7 @@ pub fn mtu_packet_ops(
     3 => {
       if let Some(s) = mtu.0.owed(now) {
         acc = acc.wrapping_add(u64::from(s));
-        mtu.0.asked(number, s);
+        mtu.0.asked(now, number, s);
       }
     }
     4 => mtu.0.sent_full(),

@@ -74,7 +74,7 @@ fn row_asked_acked_lost_retries_done_and_reprobe_after_mtu_again() {
 
   // One probe at a time.
   assert_eq!(m.owed(t_s(0)), Some(1_452));
-  m.asked(10, 1_452);
+  m.asked(t_s(0), 10, 1_452);
   assert_eq!(m.owed(t_s(0)), None);
 
   // Delayed/mismatched probe ack for wrong number does not confirm 1,452.
@@ -86,17 +86,17 @@ fn row_asked_acked_lost_retries_done_and_reprobe_after_mtu_again() {
   m.lost(10, t_s(0), 1_452, true, ms(50));
   assert_eq!(m.look(t_s(1)), Change::None);
   assert_eq!(m.owed(t_s(1)), Some(1_452));
-  m.asked(11, 1_452);
+  m.asked(t_s(1), 11, 1_452);
   m.lost(11, t_s(1), 1_452, true, ms(50));
   assert_eq!(m.look(t_s(2)), Change::None);
   assert_eq!(m.owed(t_s(2)), Some(1_452));
-  m.asked(12, 1_452);
+  m.asked(t_s(2), 12, 1_452);
 
   // 3rd loss lowers high to 1,451; next probe is midpoint (1200 + 1451) / 2 = 1325.
   m.lost(12, t_s(2), 1_452, true, ms(50));
   assert_eq!(m.look(t_s(3)), Change::None);
   assert_eq!(m.owed(t_s(3)), Some(1_325));
-  m.asked(13, 1_325);
+  m.asked(t_s(3), 13, 1_325);
   m.acked(13, 1_325, true);
   assert_eq!(m.look(t_s(4)), Change::Grown);
   assert_eq!(m.size(), 1_325);
@@ -105,7 +105,7 @@ fn row_asked_acked_lost_retries_done_and_reprobe_after_mtu_again() {
   let mut pn = 14u64;
   let mut now = 5u64;
   while let Some(sz) = m.owed(t_s(now)) {
-    m.asked(pn, sz);
+    m.asked(t_s(now), pn, sz);
     m.lost(pn, t_s(now), sz, true, ms(50));
     let _ = m.look(t_s(now));
     pn += 1;
@@ -130,13 +130,13 @@ fn row_peer_most_clamps_mid_search_without_panic() {
   let mut m = Mtu::new(0, 1_500);
   m.begin(true);
   assert_eq!(m.owed(t_s(0)), Some(1_500));
-  m.asked(1, 1_500);
+  m.asked(t_s(0), 1, 1_500);
 
   // Peer advertises max_udp_payload_size = 1,350 mid-probe: clears oversized probe cleanly.
   m.peer_most(1_350);
   assert_eq!(m.size(), 1_200);
   assert_eq!(m.owed(t_s(1)), Some(1_350));
-  m.asked(2, 1_350);
+  m.asked(t_s(1), 2, 1_350);
   m.acked(2, 1_350, true);
   assert_eq!(m.look(t_s(2)), Change::Grown);
   assert_eq!(m.size(), 1_350);
@@ -160,7 +160,7 @@ fn simulated_line_every_mtu_1200_to_1500_converges_within_15_questions() {
     let mut pn = 1u64;
     let mut q = 0usize;
     while let Some(sz) = m.owed(t_s(pn)) {
-      m.asked(pn, sz);
+      m.asked(t_s(pn), pn, sz);
       q += 1;
       if sz <= line_mtu {
         m.acked(pn, sz, true);
@@ -183,7 +183,7 @@ fn simulated_line_every_mtu_1200_to_1500_converges_within_15_questions() {
     let mut pn = 1u64;
     let mut q = 0usize;
     while let Some(sz) = m.owed(t_s(pn)) {
-      m.asked(pn, sz);
+      m.asked(t_s(pn), pn, sz);
       q += 1;
       if sz <= line_mtu {
         m.acked(pn, sz, true);
@@ -214,7 +214,7 @@ fn simulated_line_falls_from_1452_to_1300_behind_fourth_burst() {
   m.begin(true);
   let sz = m.owed(t_s(0)).unwrap();
   assert_eq!(sz, 1_452);
-  m.asked(1, sz);
+  m.asked(t_s(0), 1, sz);
   m.acked(1, sz, true);
   assert_eq!(m.look(t_s(1)), Change::Grown);
   assert_eq!(m.size(), 1_452);
@@ -246,7 +246,7 @@ fn simulated_line_falls_from_1452_to_1300_behind_fourth_burst() {
   let mut pn = 100u64;
   let mut t = resume;
   while let Some(psz) = m.owed(t) {
-    m.asked(pn, psz);
+    m.asked(t, pn, psz);
     if psz <= 1_300 {
       m.acked(pn, psz, true);
     } else {
@@ -266,7 +266,7 @@ fn simulated_line_falls_from_1452_to_1300_behind_fourth_burst() {
 fn false_alarm_steady_loss_of_five_percent_with_few_largest_packets() {
   let mut m = Mtu::new(0, MTU_MOST);
   m.begin(true);
-  m.asked(1, 1_452);
+  m.asked(t_s(0), 1, 1_452);
   m.acked(1, 1_452, true);
   assert_eq!(m.look(t_s(1)), Change::Grown);
   assert_eq!(m.size(), 1_452);
@@ -293,7 +293,7 @@ fn false_alarm_steady_loss_of_five_percent_with_few_largest_packets() {
 fn false_alarm_lost_packets_of_exactly_1200_octets() {
   let mut m = Mtu::new(0, MTU_MOST);
   m.begin(true);
-  m.asked(1, 1_452);
+  m.asked(t_s(0), 1, 1_452);
   m.acked(1, 1_452, true);
   assert_eq!(m.look(t_s(1)), Change::Grown);
   assert_eq!(m.size(), 1_452);
@@ -313,7 +313,7 @@ fn false_alarm_lost_packets_of_exactly_1200_octets() {
 fn false_alarm_one_ack_with_four_old_holes_and_full_datagrams_behind_them() {
   let mut m = Mtu::new(0, MTU_MOST);
   m.begin(true);
-  m.asked(1, 1_452);
+  m.asked(t_s(0), 1, 1_452);
   m.acked(1, 1_452, true);
   assert_eq!(m.look(t_s(1)), Change::Grown);
   assert_eq!(m.size(), 1_452);
@@ -339,7 +339,7 @@ fn mistake_01_lost_waits_for_acked_before_look_decides() {
   // lost() must not decide Fallen before the same ACK's acked() delivers proof.
   let mut m = Mtu::new(0, MTU_MOST);
   m.begin(true);
-  m.asked(1, 1_452);
+  m.asked(t_s(0), 1, 1_452);
   m.acked(1, 1_452, true);
   let _ = m.look(t_s(1));
 
@@ -369,7 +369,7 @@ fn mistake_03_lost_probe_does_not_count_as_burst() {
   let mut m = Mtu::new(0, 1_500);
   m.begin(true);
   // First establish 1,400 as active size.
-  m.asked(1, 1_400);
+  m.asked(t_s(0), 1, 1_400);
   m.acked(1, 1_400, true);
   let _ = m.look(t_s(1));
 
@@ -377,7 +377,7 @@ fn mistake_03_lost_probe_does_not_count_as_burst() {
   let rtt = ms(50);
   for i in 0u64..6 {
     let t = t_s(10 + i);
-    m.asked(10 + i, 1_500);
+    m.asked(t, 10 + i, 1_500);
     m.lost(10 + i, t, 1_500, true, rtt);
     assert_ne!(m.look(t), Change::Fallen);
   }
@@ -400,7 +400,7 @@ fn mistake_05a_does_not_wait_forever_for_evicted_probe() {
   let mut m = Mtu::new(0, MTU_MOST);
   m.begin(true);
   let _ = m.look(t_s(0));
-  m.asked(10, MTU_MOST);
+  m.asked(t_s(0), 10, MTU_MOST);
   // Advance past MTU_REST without reporting acked or lost for packet 10.
   let _ = m.look(t_s(61));
   assert!(m.owed(t_s(61)).is_some());
@@ -412,7 +412,7 @@ fn mistake_05b_does_not_wait_forever_for_pre_back_probe() {
   // Must not wait forever for a probe sent before back(first) returned to this path.
   let mut m = Mtu::new(0, MTU_MOST);
   m.begin(true);
-  m.asked(10, MTU_MOST);
+  m.asked(t_s(0), 10, MTU_MOST);
   m.back(50);
   assert!(m.owed(t_s(1)).is_some());
   check_ok(&m);
@@ -425,7 +425,7 @@ fn a_living_size_never_hides_a_dead_one() {
     for (first_sz, second_sz) in [(1_452u16, 1_300u16), (1_300u16, 1_452u16)] {
       let mut m = Mtu::new(0, MTU_MOST);
       m.begin(true);
-      m.asked(1, 1_452);
+      m.asked(t_s(0), 1, 1_452);
       m.acked(1, 1_452, true);
       assert_eq!(m.look(t_s(1)), Change::Grown);
       assert_eq!(m.size(), 1_452);
@@ -469,7 +469,7 @@ fn a_question_lives_a_whole_rest_from_when_it_went() {
 
   // Wait longer than MTU_REST before actually sending the probe at t = 61s.
   assert_eq!(m.owed(t_s(61)), Some(1_452));
-  m.asked(10, 1_452);
+  m.asked(t_s(61), 10, 1_452);
 
   // An unrelated look 1 ms later must NOT expire the fresh probe.
   assert_eq!(m.look(t_ms(61_001)), Change::None);
@@ -487,7 +487,7 @@ fn a_question_lives_a_whole_rest_from_when_it_went() {
   let mut m2 = Mtu::new(0, MTU_MOST);
   m2.begin(true);
   assert_eq!(m2.look(t_s(0)), Change::None);
-  m2.asked(20, 1_452);
+  m2.asked(t_s(61), 20, 1_452);
   assert_eq!(m2.look(t_ms(120_999)), Change::None);
   assert_eq!(m2.owed(t_ms(120_999)), None);
   assert_eq!(m2.look(t_s(121)), Change::None);
@@ -506,14 +506,14 @@ fn all_five_mtu_marks_are_reachable_and_named() {
   m.begin(true);
   let _ = m.look(t_s(0));
   // 1. probe_retried
-  m.asked(1, 1_452);
+  m.asked(t_s(0), 1, 1_452);
   m.lost(1, t_s(0), 1_452, true, ms(50));
   let _ = m.look(t_s(1));
   // 2. probe_orphaned_cleared
-  m.asked(2, 1_452);
+  m.asked(t_s(1), 2, 1_452);
   let _ = m.look(t_s(62));
   // 3. grown
-  m.asked(3, 1_452);
+  m.asked(t_s(62), 3, 1_452);
   m.acked(3, 1_452, true);
   assert_eq!(m.look(t_s(63)), Change::Grown);
   // 4. fallen + 5. reprobe_after_again (resting -> ready)
@@ -604,8 +604,7 @@ struct ReferenceMtu {
   full_sent: u8,
   probe_number: u64,
   probe_size: u16,
-  probe_asked_at: Option<Time>,
-  last_now: Option<Time>,
+  probe_asked_at: Time,
   wait_until: Time,
   grown: bool,
   bursts: Vec<ModelBurst>,
@@ -627,8 +626,7 @@ impl ReferenceMtu {
       full_sent: 0,
       probe_number: 0,
       probe_size: 0,
-      probe_asked_at: None,
-      last_now: None,
+      probe_asked_at: Time::from_nanos(0),
       wait_until: Time::from_nanos(0),
       grown: false,
       bursts: Vec::new(),
@@ -650,7 +648,7 @@ impl ReferenceMtu {
       self.tries = 0;
       self.probe_size = 0;
       self.tried_top = false;
-      self.probe_asked_at = None;
+      self.probe_asked_at = Time::from_nanos(0);
     }
   }
 
@@ -662,7 +660,7 @@ impl ReferenceMtu {
       self.phase = ModelPhase::Ready;
       self.tries = 0;
       self.probe_size = 0;
-      self.probe_asked_at = None;
+      self.probe_asked_at = Time::from_nanos(0);
     }
   }
 
@@ -720,7 +718,7 @@ impl ReferenceMtu {
     }
   }
 
-  fn asked(&mut self, number: u64, size: u16) {
+  fn asked(&mut self, now: Time, number: u64, size: u16) {
     let t = self.top();
     let bounded = size.clamp(1_200, t);
     if matches!(self.phase, ModelPhase::Done | ModelPhase::Resting) {
@@ -733,8 +731,8 @@ impl ReferenceMtu {
     }
     self.probe_number = number;
     self.probe_size = bounded;
+    self.probe_asked_at = now;
     self.phase = ModelPhase::Asked;
-    self.probe_asked_at = self.last_now;
   }
 
   fn sent_full(&mut self) {
@@ -769,7 +767,7 @@ impl ReferenceMtu {
       }
       self.tries = 0;
       self.probe_size = 0;
-      self.probe_asked_at = None;
+      self.probe_asked_at = Time::from_nanos(0);
       self.phase = ModelPhase::Ready;
       return;
     }
@@ -808,7 +806,7 @@ impl ReferenceMtu {
   fn lost(&mut self, number: u64, at: Time, size: u16, is_probe: bool, rtt: Duration) {
     if self.phase == ModelPhase::Asked && number == self.probe_number {
       self.tries += 1;
-      self.probe_asked_at = None;
+      self.probe_asked_at = Time::from_nanos(0);
       if self.tries >= MTU_TRIES {
         self.high = self.probe_size.saturating_sub(1).max(self.size);
         self.tries = 0;
@@ -863,18 +861,11 @@ impl ReferenceMtu {
   }
 
   fn look(&mut self, now: Time) -> Change {
-    self.last_now = Some(now);
-    if self.phase == ModelPhase::Asked {
-      match self.probe_asked_at {
-        None => self.probe_asked_at = Some(now),
-        Some(at) if now >= at.saturating_add(MTU_REST) => {
-          self.phase = ModelPhase::Ready;
-          self.tries = 0;
-          self.probe_size = 0;
-          self.probe_asked_at = None;
-        }
-        Some(_) => {}
-      }
+    if self.phase == ModelPhase::Asked && now >= self.probe_asked_at.saturating_add(MTU_REST) {
+      self.phase = ModelPhase::Ready;
+      self.tries = 0;
+      self.probe_size = 0;
+      self.probe_asked_at = Time::from_nanos(0);
     }
     let proofs = self.proofs.clone();
     self
@@ -882,7 +873,7 @@ impl ReferenceMtu {
       .retain(|b| b.least > 1_200 && !proofs.iter().any(|&(pn, ps)| pn > b.last && ps >= b.least));
     if self.bursts.len() > MTU_BURSTS {
       self.grown = false;
-      self.probe_asked_at = None;
+      self.probe_asked_at = Time::from_nanos(0);
       self.size = 1_200;
       self.high = self.top();
       self.tries = 0;
@@ -964,8 +955,8 @@ fn second_model_equivalence_over_ten_thousand_seeds() {
           if let Some(psz) = ro {
             let pn = next_pn;
             next_pn += 1;
-            real.asked(pn, psz);
-            model.asked(pn, psz);
+            real.asked(now, pn, psz);
+            model.asked(now, pn, psz);
           }
         }
         4 => {

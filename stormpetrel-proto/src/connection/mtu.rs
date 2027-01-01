@@ -67,8 +67,6 @@ enum Phase {
 
 const FLAG_TRIED_TOP: u8 = 1 << 0;
 const FLAG_GROWN_PENDING: u8 = 1 << 1;
-const FLAG_HAS_ASKED_AT: u8 = 1 << 2;
-const FLAG_HAS_LAST_NOW: u8 = 1 << 3;
 
 /// DPLPMTUD search and burst-based black-hole detector (<= 224 octets inline).
 pub(crate) struct Mtu {
@@ -76,7 +74,6 @@ pub(crate) struct Mtu {
   probe_number: u64,
   wait_until: Time,
   probe_asked_at: Time,
-  last_now: Time,
   burst_begun: [Time; TRACK_CAP],
   burst_last: [u64; TRACK_CAP],
   proof_num: [u64; TRACK_CAP],
@@ -109,7 +106,6 @@ impl Mtu {
       probe_number: 0,
       wait_until: Time::from_nanos(0),
       probe_asked_at: Time::from_nanos(0),
-      last_now: Time::from_nanos(0),
       burst_begun: [Time::from_nanos(0); TRACK_CAP],
       burst_last: [0u64; TRACK_CAP],
       proof_num: [0u64; TRACK_CAP],
@@ -188,8 +184,8 @@ impl Mtu {
       self.phase = Phase::Ready;
       self.tries = 0;
       self.probe_size = 0;
+      self.probe_asked_at = Time::from_nanos(0);
       self.clear_flag(FLAG_TRIED_TOP);
-      self.clear_flag(FLAG_HAS_ASKED_AT);
     }
   }
 
@@ -209,7 +205,7 @@ impl Mtu {
       self.phase = Phase::Ready;
       self.tries = 0;
       self.probe_size = 0;
-      self.clear_flag(FLAG_HAS_ASKED_AT);
+      self.probe_asked_at = Time::from_nanos(0);
     }
   }
 
@@ -281,9 +277,9 @@ impl Mtu {
     }
   }
 
-  /// Records that a probe packet of `size` octets was transmitted with packet
-  /// number `number`.
-  pub(crate) fn asked(&mut self, number: u64, size: u16) {
+  /// Records that a probe packet of `size` octets was transmitted at `now` with
+  /// packet number `number`.
+  pub(crate) fn asked(&mut self, now: Time, number: u64, size: u16) {
     let top = self.top();
     let bounded = size.clamp(MTU_FLOOR, top);
     if matches!(self.phase, Phase::Done | Phase::Resting) {
@@ -297,13 +293,8 @@ impl Mtu {
     }
     self.probe_number = number;
     self.probe_size = bounded;
+    self.probe_asked_at = now;
     self.phase = Phase::Asked;
-    if self.flag(FLAG_HAS_LAST_NOW) {
-      self.probe_asked_at = self.last_now;
-      self.set_flag(FLAG_HAS_ASKED_AT);
-    } else {
-      self.clear_flag(FLAG_HAS_ASKED_AT);
-    }
   }
 
   /// Records a non-probe datagram transmitted at the full current [`size`](Self::size).
@@ -334,7 +325,7 @@ impl Mtu {
       }
       self.tries = 0;
       self.probe_size = 0;
-      self.clear_flag(FLAG_HAS_ASKED_AT);
+      self.probe_asked_at = Time::from_nanos(0);
       self.phase = Phase::Ready;
       return;
     }
@@ -350,7 +341,7 @@ impl Mtu {
   pub(crate) fn lost(&mut self, number: u64, at: Time, size: u16, is_probe: bool, rtt: Duration) {
     if self.phase == Phase::Asked && number == self.probe_number {
       self.tries = self.tries.saturating_add(1);
-      self.clear_flag(FLAG_HAS_ASKED_AT);
+      self.probe_asked_at = Time::from_nanos(0);
       if self.tries >= MTU_TRIES {
         self.high = self.probe_size.saturating_sub(1).max(self.size);
         self.tries = 0;
@@ -373,29 +364,21 @@ impl Mtu {
   /// Evaluates pending search transitions and suspicious loss bursts after all
   /// `acked` and `lost` callbacks for an event have been delivered.
   pub(crate) fn look(&mut self, now: Time) -> Change {
-    self.last_now = now;
-    self.set_flag(FLAG_HAS_LAST_NOW);
-
     // Clear an orphaned in-flight probe (e.g., evicted from a full recovery ring
-    // without settlement) once MTU_REST has elapsed with no fate reported.
-    if self.phase == Phase::Asked {
-      if !self.flag(FLAG_HAS_ASKED_AT) {
-        self.probe_asked_at = now;
-        self.set_flag(FLAG_HAS_ASKED_AT);
-      } else if now >= self.probe_asked_at.saturating_add(MTU_REST) {
-        self.phase = Phase::Ready;
-        self.tries = 0;
-        self.probe_size = 0;
-        self.clear_flag(FLAG_HAS_ASKED_AT);
-        self.mark(MARK_MTU_PROBE_ORPHANED_CLEARED_BIT);
-      }
+    // without settlement) once MTU_REST has elapsed since it was asked.
+    if self.phase == Phase::Asked && now >= self.probe_asked_at.saturating_add(MTU_REST) {
+      self.phase = Phase::Ready;
+      self.tries = 0;
+      self.probe_size = 0;
+      self.probe_asked_at = Time::from_nanos(0);
+      self.mark(MARK_MTU_PROBE_ORPHANED_CLEARED_BIT);
     }
 
     // Prune non-suspicious bursts and check for black-hole (> MTU_BURSTS = 4+).
     self.prune_non_suspicious_bursts();
     if usize::from(self.burst_len) > MTU_BURSTS {
       self.clear_flag(FLAG_GROWN_PENDING);
-      self.clear_flag(FLAG_HAS_ASKED_AT);
+      self.probe_asked_at = Time::from_nanos(0);
       self.size = MTU_FLOOR;
       self.high = self.top();
       self.tries = 0;
@@ -780,7 +763,6 @@ impl Mtu {
     h.write_u16(self.probe_size);
     h.write_time(self.wait_until);
     h.write_time(self.probe_asked_at);
-    h.write_time(self.last_now);
     h.write_u8(self.burst_len);
     let blen = usize::from(self.burst_len).min(TRACK_CAP);
     let mut i = 0usize;

@@ -508,7 +508,7 @@ impl BenchMtu {
     let mut mtu = Mtu::new(0, 1_452);
     mtu.begin(true);
     if let Some(sz) = mtu.owed(Time::from_nanos(1)) {
-      mtu.asked(0, sz);
+      mtu.asked(Time::from_nanos(1), 0, sz);
       mtu.acked(0, sz, true);
       let _ = mtu.look(Time::from_nanos(2));
     }

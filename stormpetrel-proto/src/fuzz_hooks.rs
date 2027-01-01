@@ -1313,7 +1313,7 @@ pub fn fuzz_mtu(data: &[u8]) -> Result<(), &'static str> {
         if let Some(p_sz) = mtu.owed(now) {
           let pn = next_pn;
           next_pn = next_pn.saturating_add(1);
-          mtu.asked(pn, p_sz);
+          mtu.asked(now, pn, p_sz);
         }
       }
       4 => mtu.sent_full(),

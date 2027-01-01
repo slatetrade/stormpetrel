@@ -134,11 +134,11 @@ pub const MARKS: &[&str] = &[
   "",
   "",
   // 79..84: attempts
-  "",
-  "",
-  "",
-  "",
-  "",
+  "attempts.rejected_no_room",
+  "attempts.more_rejected",
+  "attempts.expired",
+  "attempts.retry_validated",
+  "attempts.forgotten",
   // 84..89: packet
   "",
   "",
@@ -248,6 +248,16 @@ pub(crate) const MARK_KEYS_NEXT_MISSING: u128 = 1 << 31;
 pub(crate) const MARK_KEYS_USED_UP: u128 = 1 << 32;
 #[allow(dead_code)]
 pub(crate) const MARK_KEYS_TOO_MANY_FAILED: u128 = 1 << 33;
+#[allow(dead_code)]
+pub(crate) const MARK_ATTEMPTS_REJECTED_NO_ROOM: u128 = 1 << 79;
+#[allow(dead_code)]
+pub(crate) const MARK_ATTEMPTS_MORE_REJECTED: u128 = 1 << 80;
+#[allow(dead_code)]
+pub(crate) const MARK_ATTEMPTS_EXPIRED: u128 = 1 << 81;
+#[allow(dead_code)]
+pub(crate) const MARK_ATTEMPTS_RETRY_VALIDATED: u128 = 1 << 82;
+#[allow(dead_code)]
+pub(crate) const MARK_ATTEMPTS_FORGOTTEN: u128 = 1 << 83;
 
 /// Architecture-independent 64-bit FNV-1a state digester.
 ///

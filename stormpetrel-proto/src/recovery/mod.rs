@@ -432,6 +432,10 @@ pub(crate) struct Recovery<T: Copy + Default, A: Allocator = Global> {
   prev_most_in_flight: u64,
   window_limited: bool,
   prev_window_limited: bool,
+  paced: bool,
+  prev_paced: bool,
+  dry: bool,
+  prev_dry: bool,
   has_sent: bool,
   has_rtt_sample: bool,
   first_rtt_sample: Option<Time>,
@@ -487,6 +491,10 @@ impl<T: Copy + Default, A: Allocator + Clone> Recovery<T, A> {
       prev_most_in_flight: 0,
       window_limited: false,
       prev_window_limited: false,
+      paced: false,
+      prev_paced: false,
+      dry: false,
+      prev_dry: false,
       has_sent: false,
       has_rtt_sample: false,
       first_rtt_sample: None,
@@ -553,6 +561,10 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.prev_most_in_flight = 0;
     self.window_limited = false;
     self.prev_window_limited = false;
+    self.paced = false;
+    self.prev_paced = false;
+    self.dry = false;
+    self.prev_dry = false;
     self.has_rtt_sample = false;
     self.first_rtt_sample = None;
     self.latest_rtt = Duration::ZERO;
@@ -829,15 +841,20 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
           self.most_in_flight = 0;
           self.prev_window_limited = self.window_limited;
           self.window_limited = false;
+          self.prev_paced = self.paced;
+          self.paced = false;
+          self.prev_dry = self.dry;
+          self.dry = false;
         }
         self.most_in_flight = self.most_in_flight.max(self.in_flight);
         let window = self.congestion.window();
         if self.in_flight.saturating_add(self.datagram) > window {
           self.window_limited = true;
         }
+        let smoothed = self.has_rtt_sample.then_some(self.smoothed_rtt);
         self
           .pace
-          .on_sent(now, size, window, self.smoothed_rtt, self.datagram);
+          .on_sent(now, size, window, smoothed, self.datagram);
       }
     }
     number
@@ -848,6 +865,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.record_now(now);
     let sp = self.space_mut(space);
     if !sp.packets.has_places(1) || !sp.items.has_places(MIN_ITEM_ROOM) {
+      self.dry = true;
       self.congestion.set_idle(Some(now));
       return Room::Full;
     }
@@ -861,16 +879,15 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       self.congestion.clear_idle();
       return Room::Window;
     }
-    let bucket = match self
-      .pace
-      .check(now, base_window, self.smoothed_rtt, self.datagram)
-    {
+    let smoothed = self.has_rtt_sample.then_some(self.smoothed_rtt);
+    let bucket = match self.pace.check(now, base_window, smoothed, self.datagram) {
       Ok(tokens) => tokens,
       Err(until) => {
         #[cfg(feature = "simulation")]
         {
           self.marks |= MARK_RECOVERY_PACER_THROTTLED;
         }
+        self.paced = true;
         self.congestion.clear_idle();
         return Room::Pace(until);
       }
@@ -882,6 +899,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
   /// Marks the sender as idle (had room to send, but no data available).
   #[inline]
   pub(crate) fn idle(&mut self) {
+    self.dry = true;
     self.congestion.set_idle(self.last_now);
   }
 
@@ -1284,11 +1302,13 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
             self.in_flight = self.in_flight.saturating_sub(size);
             let used = self.most_in_flight.max(self.prev_most_in_flight);
             let window = self.congestion.window();
-            let underused = if window < self.congestion.ssthresh() {
-              window >= used.saturating_mul(2)
-            } else {
-              !(self.window_limited || self.prev_window_limited)
-            };
+            let paced_used = (self.paced || self.prev_paced) && !(self.dry || self.prev_dry);
+            let underused = !paced_used
+              && if window < self.congestion.ssthresh() {
+                window >= used.saturating_mul(2)
+              } else {
+                !(self.window_limited || self.prev_window_limited)
+              };
             if underused {
               self.congestion.on_unused_ack(eff_now);
             } else {
@@ -1851,6 +1871,10 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.prev_most_in_flight = 0;
     self.window_limited = false;
     self.prev_window_limited = false;
+    self.paced = false;
+    self.prev_paced = false;
+    self.dry = false;
+    self.prev_dry = false;
     self.pto_count = 0;
     let data_next = self.space(Space::Data).next;
     self.quiet_marks.clear_from(data_next);
@@ -1991,6 +2015,10 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     h.write_u64(self.prev_most_in_flight);
     h.write_bool(self.window_limited);
     h.write_bool(self.prev_window_limited);
+    h.write_bool(self.paced);
+    h.write_bool(self.prev_paced);
+    h.write_bool(self.dry);
+    h.write_bool(self.prev_dry);
     h.write_bool(self.has_sent);
     h.write_bool(self.has_rtt_sample);
     h.write_opt_time(self.first_rtt_sample);

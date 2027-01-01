@@ -929,9 +929,25 @@ impl<B, A: Allocator> Streams<B, A> {
     let dir = kind.dir();
     let gone = self.peer_gone.get(dir).saturating_add(1);
     *self.peer_gone.get_mut(dir) = gone;
+    self.maybe_advertise_peer_streams(dir);
+  }
+
+  fn maybe_advertise_peer_streams(&mut self, dir: StreamDir) {
     let max_open = *self.peer_max_open.get(dir);
+    let gone = *self.peer_gone.get(dir);
     let target = gone.saturating_add(max_open).min(MAX_STREAMS_LIMIT);
-    if target.saturating_sub(*self.peer_advertised_streams.get(dir)) >= (max_open >> 2).max(1) {
+    let advertised = *self.peer_advertised_streams.get(dir);
+    let pending = target.saturating_sub(advertised);
+    if pending == 0 {
+      return;
+    }
+    let avail = advertised.saturating_sub(*self.next_peer_seq.get(dir));
+    let threshold = if avail == 0 {
+      1
+    } else {
+      (max_open >> 2).max(1)
+    };
+    if pending >= threshold {
       *self.peer_advertised_streams.get_mut(dir) = target;
       let _ = self.control.push_streams(dir);
       #[cfg(feature = "simulation")]

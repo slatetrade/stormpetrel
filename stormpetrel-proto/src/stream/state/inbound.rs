@@ -29,8 +29,10 @@ use crate::{
 use super::{EVT_OPENED, EVT_RESET, EVT_STOPPED, EVT_STREAM_ROOM, StreamEntry, Streams};
 #[cfg(test)]
 use super::{NONE, StreamSnapshot};
+#[cfg(any(test, feature = "simulation"))]
+use crate::frame::StreamDir;
 #[cfg(test)]
-use crate::{frame::StreamDir, stream::types::Item};
+use crate::stream::types::Item;
 
 impl<B, A: Allocator> Streams<B, A> {
   // ── Inbound Pre-Reservation & Stream Resolution ────────────────────────────
@@ -169,6 +171,7 @@ impl<B, A: Allocator> Streams<B, A> {
         k = k.saturating_add(1);
       }
       *self.next_peer_seq.get_mut(dir) = seq.saturating_add(1);
+      self.maybe_advertise_peer_streams(dir);
       #[cfg(feature = "simulation")]
       if implicit {
         self.marks |= MARK_STREAM_PEER_IMPLICIT_OPEN;
@@ -668,6 +671,19 @@ impl<B, A: Allocator> Streams<B, A> {
     }
     if !self.recv_pool.check_free_rows_empty() {
       return Err(Broken::new("streams: freed receive row is not empty"));
+    }
+    for dir in [StreamDir::Bidi, StreamDir::Uni] {
+      let advertised = *self.peer_advertised_streams.get(dir);
+      let target = self
+        .peer_gone
+        .get(dir)
+        .saturating_add(*self.peer_max_open.get(dir))
+        .min(MAX_STREAMS_LIMIT);
+      if *self.next_peer_seq.get(dir) == advertised && target > advertised {
+        return Err(Broken::new(
+          "streams: peer stream limit exhausted while credit is owed",
+        ));
+      }
     }
     let mut err: Option<Broken> = None;
     for st in &self.stores.by_kind {

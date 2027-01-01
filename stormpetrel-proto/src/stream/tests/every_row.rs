@@ -2572,3 +2572,74 @@ fn has_new_reflects_item_budget_and_allows_front_end_only_stream() {
   s.settle(crypto_items[0], Fate::Acked);
   assert!(s.has_new(Level::Handshake));
 }
+
+#[test]
+fn max_streams_fires_below_quarter_when_peer_exhausts_advertised_limit() {
+  // Ordering A: peer exhausts all 8 uni streams first (quarter threshold = 2),
+  // then 1 stream finishes and is released -> MAX_STREAMS(9) must go out at once.
+  let limits = Limits::new().with_max_peer_uni_streams(8);
+  let mut s1: Streams<Vec<u8>, Global> = Streams::with_reserved(false, limits, Global).unwrap();
+  for i in 0u64..8 {
+    let sid = StreamId::from_parts(i, true, StreamDir::Uni).unwrap();
+    s1.receive(
+      &StreamFrame::new(sid.get(), 0, b"x", i == 0).unwrap(),
+      |p| p.octets.len(),
+    )
+    .unwrap();
+  }
+  assert_eq!(s1.peer_advertised_streams(StreamDir::Uni), 8);
+  assert!(!s1.has_control());
+  let first = StreamId::from_parts(0, true, StreamDir::Uni).unwrap();
+  assert!(s1.release(first));
+  assert_eq!(s1.peer_advertised_streams(StreamDir::Uni), 9);
+  assert!(s1.has_control());
+  let mut ctrl = [0u8; 32];
+  let n = s1.write_control(&mut ctrl, |_| true);
+  let frames: Vec<Frame<'_>> = decode_payload(&ctrl[..n])
+    .unwrap()
+    .map(|r| r.unwrap())
+    .collect();
+  assert_eq!(
+    frames,
+    vec![Frame::MaxStreams(
+      MaxStreamsFrame::new(StreamDir::Uni, 9).unwrap()
+    )]
+  );
+  #[cfg(feature = "simulation")]
+  s1.check().unwrap();
+
+  // Ordering B: 1 stream finishes and is released while 7 stream numbers remain
+  // (below quarter = 2, so MAX_STREAMS waits), then peer opens streams 1..=7
+  // exhausting the advertised limit -> MAX_STREAMS(9) fires immediately on open.
+  let mut s2: Streams<Vec<u8>, Global> = Streams::with_reserved(false, limits, Global).unwrap();
+  s2.receive(
+    &StreamFrame::new(first.get(), 0, b"x", true).unwrap(),
+    |p| p.octets.len(),
+  )
+  .unwrap();
+  assert!(s2.release(first));
+  assert_eq!(s2.peer_advertised_streams(StreamDir::Uni), 8);
+  assert!(!s2.has_control());
+  for i in 1u64..8 {
+    let sid = StreamId::from_parts(i, true, StreamDir::Uni).unwrap();
+    s2.receive(&StreamFrame::new(sid.get(), 0, b"x", false).unwrap(), |p| {
+      p.octets.len()
+    })
+    .unwrap();
+  }
+  assert_eq!(s2.peer_advertised_streams(StreamDir::Uni), 9);
+  assert!(s2.has_control());
+  let n2 = s2.write_control(&mut ctrl, |_| true);
+  let frames2: Vec<Frame<'_>> = decode_payload(&ctrl[..n2])
+    .unwrap()
+    .map(|r| r.unwrap())
+    .collect();
+  assert_eq!(
+    frames2,
+    vec![Frame::MaxStreams(
+      MaxStreamsFrame::new(StreamDir::Uni, 9).unwrap()
+    )]
+  );
+  #[cfg(feature = "simulation")]
+  s2.check().unwrap();
+}

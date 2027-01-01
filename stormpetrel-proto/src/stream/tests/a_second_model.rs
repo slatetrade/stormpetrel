@@ -165,15 +165,27 @@ impl SecondModel {
     if !self.is_local(id) {
       let d = if id.is_bidi() { 0 } else { 1 };
       self.peer_gone[d] += 1;
-      let max_open = if id.is_bidi() {
-        u64::from(self.limits.max_peer_bidi_streams())
-      } else {
-        u64::from(self.limits.max_peer_uni_streams())
-      };
-      let target = self.peer_gone[d] + max_open;
-      if target.saturating_sub(self.peer_advertised[d]) >= (max_open / 4).max(1) {
-        self.peer_advertised[d] = target;
-      }
+      self.maybe_advertise_peer_streams(d);
+    }
+  }
+
+  fn maybe_advertise_peer_streams(&mut self, d: usize) {
+    let max_open = if d == 0 {
+      u64::from(self.limits.max_peer_bidi_streams())
+    } else {
+      u64::from(self.limits.max_peer_uni_streams())
+    };
+    let target = self.peer_gone[d]
+      .saturating_add(max_open)
+      .min(crate::frame::MAX_STREAMS_LIMIT);
+    let pending = target.saturating_sub(self.peer_advertised[d]);
+    if pending == 0 {
+      return;
+    }
+    let avail = self.peer_advertised[d].saturating_sub(self.next_peer_seq[d]);
+    let threshold = if avail == 0 { 1 } else { (max_open / 4).max(1) };
+    if pending >= threshold {
+      self.peer_advertised[d] = target;
     }
   }
 
@@ -253,6 +265,7 @@ impl SecondModel {
         });
       }
       self.next_peer_seq[d] = seq + 1;
+      self.maybe_advertise_peer_streams(d);
     }
     Ok(self.streams.contains_key(&id))
   }

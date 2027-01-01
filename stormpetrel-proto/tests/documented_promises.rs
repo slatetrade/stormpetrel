@@ -138,12 +138,12 @@ fn unknown_version_packet_decodes_255_byte_cids_and_consumes_datagram() {
       sample_cid(4),
       sample_cid(4),
       b"",
-      4,
+      19,
       EncodedPacketNumber::new(PacketNumberLen::One, 1),
     )
     .encode(&mut init_buf)
     .unwrap();
-    dgram.extend_from_slice(&init_buf[..wi.len() + 4]);
+    dgram.extend_from_slice(&init_buf[..wi.len() + 19]);
 
     let mut iter = decode_datagram(&dgram, 4);
     let first = iter.next().unwrap().unwrap();
@@ -245,41 +245,25 @@ fn decode_unprotected_error_paths_and_short_pn_truncation() {
   }
 
   // ProtectedPacket::decode_unprotected error paths on Initial, ZeroRtt, Handshake, Short.
-  let mut init_buf = [0u8; 64];
-  let wi = InitialHeader::new(
-    cid,
-    cid,
-    b"",
-    0,
-    EncodedPacketNumber::new(PacketNumberLen::One, 0x01),
-  )
-  .encode(&mut init_buf)
-  .unwrap();
-  let (_, init_pkt) = decode_packet(&init_buf[..wi.len()], 4).unwrap();
+  // Construct 1-byte protected_part long headers directly on the wire so Step 1
+  // accepts 1 protected byte while Step 2 tests truncation for 2..=4-byte PNs.
+  let init_buf = [
+    0xc0u8, 0x00, 0x00, 0x00, 0x01, 0x04, 0xab, 0xab, 0xab, 0xab, 0x04, 0xab, 0xab, 0xab, 0xab,
+    0x00, 0x01, 0x01,
+  ];
+  let (_, init_pkt) = decode_packet(&init_buf, 4).unwrap();
 
-  let mut zrtt_buf = [0u8; 64];
-  let wz = LongHeader::new(
-    LongHeaderKind::ZeroRtt,
-    cid,
-    cid,
-    0,
-    EncodedPacketNumber::new(PacketNumberLen::One, 0x01),
-  )
-  .encode(&mut zrtt_buf)
-  .unwrap();
-  let (_, zrtt_pkt) = decode_packet(&zrtt_buf[..wz.len()], 4).unwrap();
+  let zrtt_buf = [
+    0xd0u8, 0x00, 0x00, 0x00, 0x01, 0x04, 0xab, 0xab, 0xab, 0xab, 0x04, 0xab, 0xab, 0xab, 0xab,
+    0x01, 0x01,
+  ];
+  let (_, zrtt_pkt) = decode_packet(&zrtt_buf, 4).unwrap();
 
-  let mut hs_buf = [0u8; 64];
-  let wh = LongHeader::new(
-    LongHeaderKind::Handshake,
-    cid,
-    cid,
-    0,
-    EncodedPacketNumber::new(PacketNumberLen::One, 0x01),
-  )
-  .encode(&mut hs_buf)
-  .unwrap();
-  let (_, hs_pkt) = decode_packet(&hs_buf[..wh.len()], 4).unwrap();
+  let hs_buf = [
+    0xe0u8, 0x00, 0x00, 0x00, 0x01, 0x04, 0xab, 0xab, 0xab, 0xab, 0x04, 0xab, 0xab, 0xab, 0xab,
+    0x01, 0x01,
+  ];
+  let (_, hs_pkt) = decode_packet(&hs_buf, 4).unwrap();
 
   let mut sh_buf = [0u8; 32];
   let ws = ShortHeader::new(
@@ -293,9 +277,9 @@ fn decode_unprotected_error_paths_and_short_pn_truncation() {
   let (_, sh_pkt) = decode_packet(&sh_buf[..ws.len()], 4).unwrap();
 
   for (pkt, raw, is_short) in [
-    (init_pkt, &init_buf[..wi.len()], false),
-    (zrtt_pkt, &zrtt_buf[..wz.len()], false),
-    (hs_pkt, &hs_buf[..wh.len()], false),
+    (init_pkt, init_buf.as_slice(), false),
+    (zrtt_pkt, zrtt_buf.as_slice(), false),
+    (hs_pkt, hs_buf.as_slice(), false),
     (sh_pkt, &sh_buf[..ws.len()], true),
   ] {
     // Empty unprotected slice -> Truncated(1).
@@ -968,7 +952,8 @@ fn ack_encode_validation_semantic_eq_and_ranges_iterator() {
 
 #[test]
 fn packet_wire_edges_length_zero_non_minimal_hp_sample_and_slices() {
-  // Long-header Length == 0 fails with InvalidLength for Initial, 0-RTT, Handshake.
+  // Long-header Length == 0 yields Ok in Step 1 so datagram scanning continues;
+  // hp_sample() is None and Step 2 fails with Truncated(1).
   let init_len0 = [0xc0, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00];
   let zrtt_len0 = [0xd0, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00];
   let hs_len0 = [0xe0, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00];
@@ -977,7 +962,13 @@ fn packet_wire_edges_length_zero_non_minimal_hp_sample_and_slices() {
     zrtt_len0.as_slice(),
     hs_len0.as_slice(),
   ] {
-    assert_eq!(decode_packet(wire, 0), Err(PacketError::InvalidLength));
+    let (consumed, pkt) = decode_packet(wire, 0).unwrap();
+    assert_eq!(consumed, wire.len());
+    assert_eq!(pkt.hp_sample(), None);
+    assert_eq!(
+      pkt.decode_unprotected(wire),
+      Err(PacketError::Truncated(TruncatedDetail::new(1)))
+    );
   }
 
   // Non-minimal Token Length (2-byte 0x40 0x02) and Length (2-byte 0x40 0x03) in Initial (RFC 9000 §16).
@@ -1013,13 +1004,16 @@ fn packet_wire_edges_length_zero_non_minimal_hp_sample_and_slices() {
   let sample_limit = HP_SAMPLE_OFFSET + HP_SAMPLE_LEN;
   assert_eq!(sample_limit, 20);
 
+  let encode_pay_len = sample_limit - pn.byte_len();
+
   for prot_len in [sample_limit - 1, sample_limit] {
     let pay_len = prot_len - pn.byte_len();
 
     let mut ibuf = [0u8; 64];
-    let wi = InitialHeader::new(cid, cid, b"tk", pay_len, pn)
+    let wi = InitialHeader::new(cid, cid, b"tk", encode_pay_len, pn)
       .encode(&mut ibuf)
       .unwrap();
+    ibuf[wi.pn_offset() - 1] = prot_len as u8;
     for (i, b) in ibuf[wi.len()..wi.len() + pay_len].iter_mut().enumerate() {
       *b = (i as u8).wrapping_add(1);
     }
@@ -1045,9 +1039,10 @@ fn packet_wire_edges_length_zero_non_minimal_hp_sample_and_slices() {
 
     for kind in [LongHeaderKind::ZeroRtt, LongHeaderKind::Handshake] {
       let mut lbuf = [0u8; 64];
-      let wl = LongHeader::new(kind, cid, cid, pay_len, pn)
+      let wl = LongHeader::new(kind, cid, cid, encode_pay_len, pn)
         .encode(&mut lbuf)
         .unwrap();
+      lbuf[wl.pn_offset() - 1] = prot_len as u8;
       let llen = wl.len() + pay_len;
       let (_, lpkt) = decode_packet(&lbuf[..llen], 4).unwrap();
       let (ProtectedPacket::ZeroRtt(pl) | ProtectedPacket::Handshake(pl)) = lpkt else {
@@ -1115,10 +1110,10 @@ fn packet_wire_edges_length_zero_non_minimal_hp_sample_and_slices() {
 
   // DatagramIter::remaining() mid-iteration, and non-coalescable packets consume all trailing bytes.
   let mut p1 = [0u8; 64];
-  let w1 = InitialHeader::new(cid, cid, b"", 4, pn)
+  let w1 = InitialHeader::new(cid, cid, b"", 19, pn)
     .encode(&mut p1)
     .unwrap();
-  let p1_len = w1.len() + 4;
+  let p1_len = w1.len() + 19;
   let mut p2 = [0u8; 64];
   let w2 = ShortHeader::new(cid, false, false, pn)
     .encode(&mut p2)
@@ -1152,13 +1147,14 @@ fn packet_wire_edges_length_zero_non_minimal_hp_sample_and_slices() {
   assert!(rit.next().is_none());
 
   // VersionNegotiation absorbs all trailing bytes as 32-bit versions when the
-  // trailing length is a multiple of 4, and fails cleanly with
-  // InvalidVersionNegotiation otherwise (never yielding a coalesced packet).
-  let mut p1_aligned = [0u8; 64];
-  let w1a = InitialHeader::new(cid, cid, b"", 6, pn)
+  // trailing length is a multiple of 4 (and contains no 0x0000_0000 version),
+  // and fails cleanly with InvalidVersionNegotiation otherwise (never yielding
+  // a coalesced packet).
+  let mut p1_aligned = [0x11u8; 64];
+  let w1a = InitialHeader::new(cid, cid, b"", 22, pn)
     .encode(&mut p1_aligned)
     .unwrap();
-  let p1a_len = w1a.len() + 6;
+  let p1a_len = w1a.len() + 22;
   assert_eq!(p1a_len % 4, 0);
   let mut vn_joined = vbuf[..vn_n].to_vec();
   vn_joined.extend_from_slice(&p1_aligned[..p1a_len]);
@@ -1187,17 +1183,29 @@ fn packet_encoders_validate_errors_and_write_nothing_on_short_buffer() {
   let cid = sample_cid(4);
   let pn = EncodedPacketNumber::new(PacketNumberLen::Two, 0x0102);
 
-  // InitialHeader: payload_len == 0 valid, short buffers 0..needed untouched.
-  let init_zero = InitialHeader::new(cid, cid, b"tok", 0, pn);
-  let init_needed = init_zero.encoded_len().unwrap();
+  // InitialHeader: pn_len(2) + payload_len < 20 -> InvalidLength without writing;
+  // payload_len == 18 (total 20) valid, short buffers 0..needed untouched.
+  for short_pay in [0usize, 17] {
+    let mut untouched = [0xeeu8; 64];
+    let too_short = InitialHeader::new(cid, cid, b"tok", short_pay, pn);
+    assert_eq!(too_short.encoded_len(), Err(PacketError::InvalidLength));
+    assert_eq!(
+      too_short.encode(&mut untouched),
+      Err(PacketError::InvalidLength)
+    );
+    assert!(untouched.iter().all(|&b| b == 0xee));
+  }
+
+  let init_min = InitialHeader::new(cid, cid, b"tok", 18, pn);
+  let init_needed = init_min.encoded_len().unwrap();
   let mut exact = vec![0u8; init_needed];
-  let written = init_zero.encode(&mut exact).unwrap();
+  let written = init_min.encode(&mut exact).unwrap();
   assert!(!written.is_empty());
   assert_eq!(written.len(), init_needed);
   for cap in 0..init_needed {
     let mut small = vec![0xee; cap];
     assert_eq!(
-      init_zero.encode(&mut small),
+      init_min.encode(&mut small),
       Err(PacketError::Buffer(BufferTooSmallDetail::new(
         init_needed,
         cap
@@ -1206,9 +1214,21 @@ fn packet_encoders_validate_errors_and_write_nothing_on_short_buffer() {
     assert!(small.iter().all(|&b| b == 0xee));
   }
 
-  // LongHeader (ZeroRtt & Handshake): payload_len == 0 valid, short buffers untouched.
+  // LongHeader (ZeroRtt & Handshake): pn_len(2) + payload_len < 20 -> InvalidLength
+  // without writing; payload_len == 18 (total 20) valid, short buffers untouched.
   for kind in [LongHeaderKind::ZeroRtt, LongHeaderKind::Handshake] {
-    let lh = LongHeader::new(kind, cid, cid, 0, pn);
+    for short_pay in [0usize, 17] {
+      let mut untouched = [0xddu8; 64];
+      let too_short = LongHeader::new(kind, cid, cid, short_pay, pn);
+      assert_eq!(too_short.encoded_len(), Err(PacketError::InvalidLength));
+      assert_eq!(
+        too_short.encode(&mut untouched),
+        Err(PacketError::InvalidLength)
+      );
+      assert!(untouched.iter().all(|&b| b == 0xdd));
+    }
+
+    let lh = LongHeader::new(kind, cid, cid, 18, pn);
     let needed = lh.encoded_len().unwrap();
     let mut exact = vec![0u8; needed];
     let w = lh.encode(&mut exact).unwrap();

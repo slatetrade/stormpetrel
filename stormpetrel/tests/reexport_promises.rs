@@ -21,7 +21,7 @@ fn umbrella_reexports_full_wire_codec_surface() {
   let dcid = ConnectionId::from_slice(&[1, 2, 3, 4]).unwrap();
   let scid = ConnectionId::from_slice(&[5, 6]).unwrap();
   let mut payload = [0u8; 64];
-  let plen = Frame::Stream(StreamFrame::new(0, 0, b"hi", true).unwrap())
+  let plen = Frame::Stream(StreamFrame::new(0, 0, b"hello stormpetrel", true).unwrap())
     .encode(&mut payload)
     .unwrap();
   let pn = packet_number::encode(7, Some(6)).unwrap();

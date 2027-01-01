@@ -495,6 +495,48 @@ fn a_question_lives_a_whole_rest_from_when_it_went() {
   check_ok(&m2);
 }
 
+#[test]
+fn a_burst_is_never_longer_than_one_round_trip() {
+  // Part 1: at RTT 10 ms, rising losses at 100, 109, and 118 ms span 18 ms
+  // (> 1 RTT), so 118 ms starts a distinct burst behind two older bursts.
+  let mut m = Mtu::new(0, MTU_MOST);
+  m.begin(true);
+  m.asked(t_s(0), 1, 1_452);
+  m.acked(1, 1_452, true);
+  assert_eq!(m.look(t_ms(1)), Change::Grown);
+  m.lost(10, t_ms(10), 1_452, false, ms(10));
+  m.lost(20, t_ms(50), 1_452, false, ms(10));
+  assert_eq!(m.look(t_ms(60)), Change::None);
+  m.lost(30, t_ms(100), 1_452, false, ms(10));
+  m.lost(31, t_ms(109), 1_452, false, ms(10));
+  m.lost(32, t_ms(118), 1_452, false, ms(10));
+  assert_eq!(m.look(t_ms(120)), Change::Fallen);
+  check_ok(&m);
+
+  // Part 2: a lost packet joins ONLY the newest burst (never searching older
+  // bursts to extend or revive an already-disproved earlier burst when RTT grows).
+  let mut m2 = Mtu::new(0, MTU_MOST);
+  m2.begin(true);
+  m2.asked(t_s(0), 1, 1_452);
+  m2.acked(1, 1_452, true);
+  assert_eq!(m2.look(t_ms(1)), Change::Grown);
+
+  // Two distinct bursts at 100 ms (pn 10) and 115 ms (pn 20) under 10 ms RTT.
+  m2.lost(10, t_ms(100), 1_452, false, ms(10));
+  m2.lost(20, t_ms(115), 1_452, false, ms(10));
+  // Proof pn 15 disproves the older burst (pn 10), leaving only burst pn 20 suspicious.
+  m2.acked(15, 1_452, false);
+  // Under a wider 30 ms RTT, pn 30 at 130 ms must join the newest burst (115 ms),
+  // never search back to 100 ms and revive the disproved burst.
+  m2.lost(30, t_ms(130), 1_452, false, ms(30));
+  // Two more distinct bursts make 3 suspicious bursts total (not 4).
+  m2.lost(40, t_ms(200), 1_452, false, ms(10));
+  m2.lost(50, t_ms(250), 1_452, false, ms(10));
+  assert_eq!(m2.look(t_ms(300)), Change::None);
+  assert_eq!(m2.size(), 1_452);
+  check_ok(&m2);
+}
+
 // ── Simulation marks & canonical digest ──────────────────────────────────────
 
 #[cfg(feature = "simulation")]
@@ -818,18 +860,12 @@ impl ReferenceMtu {
     if is_probe || number < self.first {
       return;
     }
-    for b in &mut self.bursts {
-      if (b.begun..=b.begun.saturating_add(rtt)).contains(&at) {
-        b.last = b.last.max(number);
-        b.least = b.least.min(size);
-        return;
-      }
-      if at < b.begun && b.begun <= at.saturating_add(rtt) {
-        b.begun = at;
-        b.last = b.last.max(number);
-        b.least = b.least.min(size);
-        return;
-      }
+    if let Some(newest) = self.bursts.last_mut()
+      && at <= newest.begun.saturating_add(rtt)
+    {
+      newest.last = newest.last.max(number);
+      newest.least = newest.least.min(size);
+      return;
     }
     let nb = ModelBurst {
       begun: at,
@@ -922,7 +958,10 @@ fn second_model_equivalence_over_ten_thousand_seeds() {
     let mut real = Mtu::new(first, most);
     let mut model = ReferenceMtu::new(first, most);
     let mut now_ns = 1_000_000u64;
+    let mut cur_first = first;
     let mut next_pn = first;
+    let mut last_lost_pn: Option<u64> = None;
+    let mut last_lost_at_ns = 0u64;
 
     for step in 0..steps {
       now_ns = now_ns.saturating_add(rng.range(4_000_000_000));
@@ -939,6 +978,9 @@ fn second_model_equivalence_over_ten_thousand_seeds() {
         1 => {
           if rng.range(4) == 0 {
             next_pn += 1;
+            cur_first = next_pn;
+            last_lost_pn = None;
+            last_lost_at_ns = 0;
             real.back(next_pn);
             model.back(next_pn);
           }
@@ -973,15 +1015,36 @@ fn second_model_equivalence_over_ten_thousand_seeds() {
           model.acked(pn, sz, is_probe);
         }
         6 => {
-          let pn = if rng.range(2) == 0 && model.phase == ModelPhase::Asked {
-            model.probe_number
-          } else {
-            next_pn.saturating_sub(rng.range(8))
-          };
-          let sent_at = Time::from_nanos(now_ns.saturating_sub(rng.range(200_000_000)));
           let rtt = ms(rng.range(100) + 1);
-          real.lost(pn, sent_at, sz, is_probe, rtt);
-          model.lost(pn, sent_at, sz, is_probe, rtt);
+          if is_probe {
+            let pn = if rng.range(2) == 0 && model.phase == ModelPhase::Asked {
+              model.probe_number
+            } else {
+              next_pn.saturating_sub(rng.range(8))
+            };
+            let sent_at = Time::from_nanos(now_ns.saturating_sub(rng.range(200_000_000)));
+            real.lost(pn, sent_at, sz, true, rtt);
+            model.lost(pn, sent_at, sz, true, rtt);
+          } else if cur_first > 0 && rng.range(8) == 0 {
+            let pn = rng.range(cur_first);
+            let sent_at = Time::from_nanos(now_ns.saturating_sub(rng.range(200_000_000)));
+            real.lost(pn, sent_at, sz, false, rtt);
+            model.lost(pn, sent_at, sz, false, rtt);
+          } else {
+            let pn = match last_lost_pn {
+              Some(prev) => prev.max(cur_first) + 1 + rng.range(3),
+              None => cur_first + rng.range(3),
+            };
+            let sent_at_ns = last_lost_at_ns
+              .saturating_add(rng.range(400_000_000))
+              .min(now_ns);
+            last_lost_pn = Some(pn);
+            last_lost_at_ns = sent_at_ns;
+            next_pn = next_pn.max(pn + 1);
+            let sent_at = Time::from_nanos(sent_at_ns);
+            real.lost(pn, sent_at, sz, false, rtt);
+            model.lost(pn, sent_at, sz, false, rtt);
+          }
         }
         _ => {
           assert_eq!(real.look(now), model.look(now), "seed={seed} step={step}");

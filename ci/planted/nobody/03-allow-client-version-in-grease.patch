@@ -1,0 +1,12 @@
+diff --git a/stormpetrel-proto/src/endpoint/nobody.rs b/stormpetrel-proto/src/endpoint/nobody.rs
+index 96a83e4..a55b591 100644
+--- a/stormpetrel-proto/src/endpoint/nobody.rs
++++ b/stormpetrel-proto/src/endpoint/nobody.rs
+@@ -134,7 +134,6 @@ impl Nobody {
+         ]);
+         if grease == unknown.version() {
+           self.mark(MARK_GREASE_COLLISION_FLIPPED_BIT);
+-          grease ^= 0x1000_0000;
+         }
+         let versions = [grease, VERSION_1];
+         let hdr = VersionNegotiationHeader::new(dcid, scid, &versions)

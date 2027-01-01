@@ -979,7 +979,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       sp.loss_at = None;
       for &pkt_idx in waiting.get(..waiting_len).unwrap_or(&[]) {
         if let Some(&pkt) = sp.packets.get(pkt_idx) {
-          if now.since(pkt.at) >= loss_delay {
+          if is_late(pkt, now, loss_delay) {
             if let Some(slot) = sp.packets.get_mut(pkt_idx) {
               slot.flags |= FLAG_JUST_LOST;
             }
@@ -1391,7 +1391,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
         };
         if !pkt.has(FLAG_SETTLED) {
           let by_pkt = largest >= pkt.number.saturating_add(PACKET_THRESHOLD);
-          let by_time = now.since(pkt.at) >= loss_delay;
+          let by_time = is_late(pkt, now, loss_delay);
           if by_pkt || by_time {
             if let Some(slot) = sp.packets.get_mut(idx) {
               slot.flags |= FLAG_JUST_LOST;
@@ -1700,6 +1700,13 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     }
     self.reset_path_state();
   }
+}
+
+/// A packet of a path that was left is not waited for: the round trip of this path says nothing
+/// about it.
+#[inline]
+fn is_late(pkt: Packet, now: Time, loss_delay: Duration) -> bool {
+  !pkt.has(FLAG_CURRENT_PATH) || now.since(pkt.at) >= loss_delay
 }
 
 #[inline]

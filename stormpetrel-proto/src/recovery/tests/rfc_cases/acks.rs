@@ -7,7 +7,7 @@ use super::{
 use crate::{
   frame::{AckRange, EcnCounts, Frame, decode_frame, encode_ack},
   limits::{CongestionAlgorithm, Limits},
-  packet_number::MAX_PACKET_NUMBER,
+  packet_number::{MAX_PACKET_NUMBER, PacketNumberLen, decode as decode_pn},
   received::{AckDue, DEFAULT_MAX_ACK_DELAY, EcnCodepoint, MAX_RANGES, Received, Space},
   time::Time,
   varint,
@@ -1517,5 +1517,68 @@ fn bidirectional_randomized_ack_schedules_terminate_without_ack_loop() {
     assert_eq!(b.rx.ack_due(), AckDue::None);
     assert_eq!(a.rx.ack_deadline(), None);
     assert_eq!(b.rx.ack_deadline(), None);
+  }
+}
+
+#[test]
+fn received_retains_largest_processed_after_pruning_all_ack_ranges_for_pn_decode() {
+  // 1. After ack_acked settles every reportable ACK range (RFC 9000 §13.2.3),
+  //    largest_seen stays retained so RFC 9000 Appendix A.3 16-bit PN expansion succeeds.
+  let mut rx = Received::new(Space::Data);
+  let largest_a3 = 0xa82f_30ea_u64;
+  assert!(rx.insert(ms(1), largest_a3 - 4, true, EcnCodepoint::NotEct));
+  assert!(rx.insert(ms(2), largest_a3, true, EcnCodepoint::NotEct));
+  let ack = decode_received_ack(&mut rx, ms(5), 256).expect("initial ack");
+  assert_eq!(ack.largest, largest_a3);
+
+  rx.ack_acked(largest_a3);
+  assert!(!rx.should_ack(ms(1_000)));
+  assert_eq!(rx.ack_deadline(), None);
+  assert!(decode_received_ack(&mut rx, ms(10), 256).is_none());
+  assert_eq!(rx.largest_seen(), Some(largest_a3));
+
+  let decoded_a3 = decode_pn(rx.largest_seen(), 0x9b32, PacketNumberLen::Two);
+  assert_eq!(decoded_a3, 0xa82f_9b32);
+  assert!(rx.insert(ms(20), decoded_a3, true, EcnCodepoint::NotEct));
+  assert_eq!(rx.largest_seen(), Some(0xa82f_9b32));
+  let ack_next = decode_received_ack(&mut rx, ms(20), 256).expect("next ack");
+  assert_eq!(
+    ack_next.ranges,
+    [AckRange::new(0xa82f_9b32, 0xa82f_9b32).unwrap()]
+  );
+
+  // 2. Across range eviction (> MAX_RANGES) followed by full ack_acked pruning,
+  //    largest_seen still reconstructs a 1-byte PN wrapping over a 256 boundary.
+  let mut rx2 = Received::new(Space::Data);
+  let total_ranges = MAX_RANGES + 5;
+  let base = 0x10_00fe_u64 - 2 * (total_ranges as u64 - 1);
+  for i in 0..total_ranges {
+    let pn = base + 2 * (i as u64);
+    assert!(rx2.insert(ms(i as u64), pn, true, EcnCodepoint::NotEct));
+  }
+  assert_eq!(rx2.range_count(), MAX_RANGES);
+  assert_eq!(rx2.largest_seen(), Some(0x10_00fe));
+  let _ = decode_received_ack(&mut rx2, ms(100), 512).expect("ack before prune");
+  rx2.ack_acked(0x10_00fe);
+  assert!(decode_received_ack(&mut rx2, ms(101), 512).is_none());
+  assert_eq!(rx2.largest_seen(), Some(0x10_00fe));
+  assert_eq!(
+    decode_pn(rx2.largest_seen(), 0x05, PacketNumberLen::One),
+    0x10_0105
+  );
+
+  // 3. Initial and Handshake spaces likewise retain largest_seen after full pruning.
+  for space in [Space::Initial, Space::Handshake] {
+    let mut rxs = Received::new(space);
+    let top = 0x01_00fc_u64;
+    assert!(rxs.insert(ms(1), top, true, EcnCodepoint::NotEct));
+    let _ = decode_received_ack(&mut rxs, ms(2), 128).expect("space ack");
+    rxs.ack_acked(top);
+    assert!(decode_received_ack(&mut rxs, ms(3), 128).is_none());
+    assert_eq!(rxs.largest_seen(), Some(top));
+    assert_eq!(
+      decode_pn(rxs.largest_seen(), 0x04, PacketNumberLen::One),
+      0x01_0104
+    );
   }
 }

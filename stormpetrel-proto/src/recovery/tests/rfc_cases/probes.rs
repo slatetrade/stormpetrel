@@ -546,3 +546,52 @@ fn ack_on_discarded_initial_space_settles_nothing() {
   assert!(after.is_empty());
   assert_eq!(rec.in_flight(), 0);
 }
+
+#[test]
+fn pto_timer_picks_earlier_of_initial_and_handshake_in_flight() {
+  // 1. Initial sent earlier than Handshake (with an even earlier 0-RTT Data packet
+  //    in flight): unconfirmed PTO equals Initial's deadline (10 + 999 = 1009 ms),
+  //    not Handshake's (80 + 999 = 1079 ms) and not Data's (5 + 999 = 1004 ms).
+  let mut r1 = rec_with(true, CongestionAlgorithm::Cubic);
+  let _d0 = r1.sent(ms(5), Space::Data, pkt(1_200, true));
+  let i0 = r1.sent(ms(10), Space::Initial, pkt(1_200, true));
+  let _h0 = r1.sent(ms(80), Space::Handshake, pkt(1_200, true));
+  let view = unconfirmed_view(true, [true, true, true]);
+  assert_eq!(r1.deadline(&view), Some(ms(1_009)));
+
+  // ACKing Initial at ms(30) establishes RTT = 20 ms (var = 10 ms -> base PTO = 60 ms)
+  // and shifts PTO to Handshake's deadline (80 + 60 = 140 ms).
+  ack_ranges_at(
+    &mut r1,
+    ms(30),
+    Space::Initial,
+    &[(i0, i0)],
+    None,
+    Duration::ZERO,
+    false,
+  )
+  .unwrap();
+  assert_eq!(r1.deadline(&view), Some(ms(140)));
+
+  // 2. Handshake sent earlier than Initial with measured 20 ms RTT (base PTO = 60 ms):
+  //    PTO picks Handshake (100 + 60 = 160 ms) over Initial (135 + 60 = 195 ms).
+  let mut r2 = rec_with(true, CongestionAlgorithm::Cubic);
+  let _ = establish_rtt(&mut r2, Space::Initial, ms(0), Duration::from_millis(20));
+  let _h1 = r2.sent(ms(100), Space::Handshake, pkt(1_200, true));
+  let _i1 = r2.sent(ms(135), Space::Initial, pkt(1_200, true));
+  let v2 = unconfirmed_view(true, [true, true, false]);
+  assert_eq!(r2.deadline(&v2), Some(ms(160)));
+
+  // Sending a newer Handshake packet at ms(150) moves Handshake's PTO to 210 ms,
+  // so PTO flips back to the earlier Initial deadline (135 + 60 = 195 ms).
+  let _h2 = r2.sent(ms(150), Space::Handshake, pkt(1_200, true));
+  assert_eq!(r2.deadline(&v2), Some(ms(195)));
+
+  // Firing PTO at ms(195) doubles backoff (120 ms) and still picks the earlier
+  // space: min(135 + 120, 150 + 120) = 255 ms.
+  let owed = r2.handle_deadline(ms(195), &v2, |_, _| {});
+  assert_eq!(r2.pto_count(), 1);
+  assert_eq!(owed.get(Space::Initial), 1);
+  assert_eq!(owed.get(Space::Handshake), 1);
+  assert_eq!(r2.deadline(&v2), Some(ms(255)));
+}

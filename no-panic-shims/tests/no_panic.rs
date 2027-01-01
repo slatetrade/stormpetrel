@@ -42,11 +42,11 @@ use stormpetrel_proto::{
   TransportParameters, TruncatedDetail, VERSION_1, VersionNegotiationHeader,
   frame::{ack_encoded_len, decode_frame, decode_payload, encode_ack},
   no_panic_internals::{
-    NoPanicKeys, NoPanicRecovery, NoPanicStreams, RESET_CHANCE, keys_move_on, keys_open, keys_seal,
-    received_insert_and_write, recovery_handle_ack, recovery_handle_deadline,
-    recovery_lifecycle_ops, recovery_sent, reset_write_and_find, retry_write_and_check,
-    streams_receive, streams_settle, streams_write_control, streams_write_octets, token_read,
-    token_write,
+    NoPanicEnd, NoPanicKeys, NoPanicRecovery, NoPanicStreams, RESET_CHANCE, end_packet_ops,
+    keys_move_on, keys_open, keys_seal, received_insert_and_write, recovery_handle_ack,
+    recovery_handle_deadline, recovery_lifecycle_ops, recovery_sent, reset_write_and_find,
+    retry_write_and_check, streams_receive, streams_settle, streams_write_control,
+    streams_write_octets, token_read, token_write,
   },
   packet::{decode_datagram, decode_packet, decode_unprotected_long, decode_unprotected_short},
   packet_number, transport_params, varint,
@@ -1173,6 +1173,58 @@ fn tokens_retries_and_resets_are_panic_free() {
       black_box([].as_mut_slice()),
     ),
     1
+  );
+}
+
+// ── connection end / idle / keep-alive ───────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `End` per-packet and per-timer operations.
+  fn shim_end_packet_ops(
+    end: &mut NoPanicEnd,
+    now_ns: u64,
+    pto_ns: u64,
+    mode: u8,
+    room: usize,
+    text: &[u8],
+  ) -> u64 {
+    end_packet_ops(end, now_ns, pto_ns, mode, room, text)
+  }
+}
+
+#[test]
+fn end_is_panic_free() {
+  let mut end = NoPanicEnd::new(1_000_000, 30_000, Some(5_000), 10_000);
+  let text = b"closing \xc3\xa9 reason";
+  assert!(
+    shim_end_packet_ops(
+      black_box(&mut end),
+      black_box(2_000_000),
+      black_box(100_000_000),
+      black_box(0b0_1000),
+      black_box(64),
+      black_box(text.as_slice()),
+    ) > 0
+  );
+  assert!(
+    shim_end_packet_ops(
+      black_box(&mut end),
+      black_box(3_000_000),
+      black_box(100_000_000),
+      black_box(0b1_0011),
+      black_box(12),
+      black_box(text.as_slice()),
+    ) > 0
+  );
+  assert!(
+    shim_end_packet_ops(
+      black_box(&mut end),
+      black_box(u64::MAX),
+      black_box(u64::MAX),
+      black_box(0b0_0110),
+      black_box(2),
+      black_box(text.as_slice()),
+    ) > 0
   );
 }
 

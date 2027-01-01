@@ -13,6 +13,9 @@ use crate::simulation::{
   MARK_END_CLOSING_TO_DRAINING, MARK_END_HANDSHAKE_TIMEOUT, MARK_END_KEEP_ALIVE_OWED,
 };
 
+#[cfg(test)]
+mod tests;
+
 /// Why a connection has ended.
 ///
 /// For transport closes, `frame` carries the triggering frame type (`0` if none

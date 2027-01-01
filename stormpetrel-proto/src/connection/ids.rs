@@ -793,7 +793,7 @@ impl Ids {
   fn retire_count(&self) -> usize {
     let mut count = 0usize;
     for &st in &self.retire_states {
-      if st == RetireState::Owed {
+      if st != RetireState::Empty {
         count = count.saturating_add(1);
       }
     }
@@ -808,7 +808,7 @@ impl Ids {
         .get(idx)
         .copied()
         .unwrap_or(RetireState::Empty);
-      if st != RetireState::Empty {
+      if st == RetireState::Owed {
         if self.retire_numbers.get(idx) == Some(&number) {
           return Ok(());
         }

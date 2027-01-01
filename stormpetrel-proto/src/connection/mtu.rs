@@ -67,6 +67,7 @@ enum Phase {
 
 const FLAG_TRIED_TOP: u8 = 1 << 0;
 const FLAG_GROWN_PENDING: u8 = 1 << 1;
+const FLAG_HAS_LAST_LOST: u8 = 1 << 2;
 
 /// DPLPMTUD search and burst-based black-hole detector (<= 224 octets inline).
 pub(crate) struct Mtu {
@@ -74,6 +75,8 @@ pub(crate) struct Mtu {
   probe_number: u64,
   wait_until: Time,
   probe_asked_at: Time,
+  last_lost_num: u64,
+  last_lost_at: Time,
   burst_begun: [Time; TRACK_CAP],
   burst_last: [u64; TRACK_CAP],
   proof_num: [u64; TRACK_CAP],
@@ -106,6 +109,8 @@ impl Mtu {
       probe_number: 0,
       wait_until: Time::from_nanos(0),
       probe_asked_at: Time::from_nanos(0),
+      last_lost_num: 0,
+      last_lost_at: Time::from_nanos(0),
       burst_begun: [Time::from_nanos(0); TRACK_CAP],
       burst_last: [0u64; TRACK_CAP],
       proof_num: [0u64; TRACK_CAP],
@@ -193,6 +198,9 @@ impl Mtu {
   /// previously validated path from packet number `first` onward.
   pub(crate) fn back(&mut self, first: u64) {
     self.first = first;
+    self.last_lost_num = 0;
+    self.last_lost_at = Time::from_nanos(0);
+    self.clear_flag(FLAG_HAS_LAST_LOST);
     self.burst_len = 0;
     self.proof_len = 0;
     self.burst_begun = [Time::from_nanos(0); TRACK_CAP];
@@ -513,34 +521,33 @@ impl Mtu {
   }
 
   fn record_burst(&mut self, number: u64, at: Time, size: u16, rtt: Duration) {
+    if self.flag(FLAG_HAS_LAST_LOST) {
+      debug_assert!(
+        number > self.last_lost_num,
+        "lost packet numbers must arrive in rising order"
+      );
+      debug_assert!(
+        at >= self.last_lost_at,
+        "lost packet timestamps must arrive in non-decreasing order"
+      );
+    }
+    self.last_lost_num = number;
+    self.last_lost_at = at;
+    self.set_flag(FLAG_HAS_LAST_LOST);
+
     let len = usize::from(self.burst_len).min(TRACK_CAP);
-    // Merge into an existing burst if `at` falls within `rtt` of its `begun`.
-    let mut i = 0usize;
-    while i < len {
-      if let Some(&begun) = self.burst_begun.get(i) {
-        if (begun..=begun.saturating_add(rtt)).contains(&at) {
-          if let Some(last) = self.burst_last.get_mut(i) {
-            *last = (*last).max(number);
-          }
-          if let Some(least) = self.burst_least.get_mut(i) {
-            *least = (*least).min(size);
-          }
-          return;
-        }
-        if at < begun && begun <= at.saturating_add(rtt) {
-          if let Some(b) = self.burst_begun.get_mut(i) {
-            *b = at;
-          }
-          if let Some(last) = self.burst_last.get_mut(i) {
-            *last = (*last).max(number);
-          }
-          if let Some(least) = self.burst_least.get_mut(i) {
-            *least = (*least).min(size);
-          }
-          return;
-        }
+    // Merge only into the newest burst if `at` falls within `rtt` of its `begun`.
+    if let Some(newest_idx) = len.checked_sub(1)
+      && let Some(&begun) = self.burst_begun.get(newest_idx)
+      && at <= begun.saturating_add(rtt)
+    {
+      if let Some(last) = self.burst_last.get_mut(newest_idx) {
+        *last = (*last).max(number);
       }
-      i = i.saturating_add(1);
+      if let Some(least) = self.burst_least.get_mut(newest_idx) {
+        *least = (*least).min(size);
+      }
+      return;
     }
 
     // Start a new burst.

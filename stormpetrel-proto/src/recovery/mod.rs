@@ -1102,9 +1102,12 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       }
       return;
     };
-    let sp = self.space_mut(space);
-    let prev = sp.counted;
-    sp.counted = counts;
+    let (prev, marked) = {
+      let sp = self.space_mut(space);
+      let prev = sp.counted;
+      sp.counted = counts;
+      (prev, sp.marked)
+    };
     if !self.ecn_capable {
       return;
     }
@@ -1112,7 +1115,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       || counts.ect0() < prev.ect0()
       || counts.ect1() < prev.ect1()
       || counts.ecn_ce() < prev.ecn_ce()
-      || counts.ect0() > sp.marked
+      || counts.ect0() > marked
     {
       self.ecn_capable = false;
       #[cfg(feature = "simulation")]

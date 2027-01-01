@@ -2,7 +2,11 @@
 //! Gated behind `cfg(fuzzing)`, doc-hidden, and exempt from semver.
 
 use core::time::Duration;
-use std::{alloc::Global, collections::BTreeSet, vec::Vec};
+use std::{
+  alloc::{Allocator, Global},
+  collections::BTreeSet,
+  vec::Vec,
+};
 
 use crate::{
   frame::{AckRange, EcnCounts, Frame, StreamDir, decode_frame, decode_payload, encode_ack},
@@ -361,6 +365,18 @@ const fn level_of(b: u8) -> Level {
   }
 }
 
+#[cfg(feature = "simulation")]
+#[inline]
+fn check_streams<B, A: Allocator>(st: &Streams<B, A>) -> Result<(), &'static str> {
+  st.check().map_err(|_| "Streams::check failed")
+}
+
+#[cfg(not(feature = "simulation"))]
+#[inline]
+fn check_streams<B, A: Allocator>(_st: &Streams<B, A>) -> Result<(), &'static str> {
+  Ok(())
+}
+
 /// Fuzzes inbound peer frames decoded from arbitrary bytes against `Streams`.
 pub fn fuzz_stream_frames(data: &[u8]) -> Result<(), &'static str> {
   let Some(&cfg) = data.first() else {
@@ -399,6 +415,7 @@ pub fn fuzz_stream_frames(data: &[u8]) -> Result<(), &'static str> {
   });
   // Open one local bidi stream so peer frames targeting a local stream also execute.
   let _ = st.open(StreamDir::Bidi);
+  check_streams(&st)?;
 
   let level = level_of(cfg >> 2);
   let take_cap = usize::from(cfg >> 4).saturating_mul(64);
@@ -419,10 +436,12 @@ pub fn fuzz_stream_frames(data: &[u8]) -> Result<(), &'static str> {
             .is_ok()
           {
             let _ = st.receive(&sf, |p| p.octets.len().min(take_cap));
+            check_streams(&st)?;
           }
           if let Some(piece) = st.read(id) {
             let n = piece.octets.len().min(take_cap);
             let _ = st.consume(id, n);
+            check_streams(&st)?;
           }
         }
       }
@@ -433,10 +452,12 @@ pub fn fuzz_stream_frames(data: &[u8]) -> Result<(), &'static str> {
           .is_ok()
         {
           let _ = st.receive_crypto(level, &cf, |p| p.octets.len().min(take_cap));
+          check_streams(&st)?;
         }
         if let Some(piece) = st.read_crypto(level) {
           let n = piece.octets.len().min(take_cap);
           let _ = st.consume_crypto(level, n);
+          check_streams(&st)?;
         }
       }
       Frame::ResetStream(rf) => {
@@ -444,6 +465,7 @@ pub fn fuzz_stream_frames(data: &[u8]) -> Result<(), &'static str> {
           && st.make_room_peer_stream(id).is_ok()
         {
           let _ = st.handle_reset_stream(&rf);
+          check_streams(&st)?;
         }
       }
       Frame::StopSending(ssf) => {
@@ -451,26 +473,44 @@ pub fn fuzz_stream_frames(data: &[u8]) -> Result<(), &'static str> {
           && st.make_room_peer_stream(id).is_ok()
         {
           let _ = st.handle_stop_sending(&ssf);
+          check_streams(&st)?;
         }
       }
-      Frame::MaxData(md) => st.handle_max_data(&md),
+      Frame::MaxData(md) => {
+        st.handle_max_data(&md);
+        check_streams(&st)?;
+      }
       Frame::MaxStreamData(msd) => {
         if let Some(id) = StreamId::new(msd.stream_id())
           && st.make_room_peer_stream(id).is_ok()
         {
           let _ = st.handle_max_stream_data(&msd);
+          check_streams(&st)?;
         }
       }
-      Frame::MaxStreams(ms) => st.handle_max_streams(&ms),
-      Frame::DataBlocked(db) => st.handle_data_blocked(&db),
+      Frame::MaxStreams(ms) => {
+        st.handle_max_streams(&ms);
+        check_streams(&st)?;
+      }
+      Frame::DataBlocked(db) => {
+        st.handle_data_blocked(&db);
+        check_streams(&st)?;
+      }
       Frame::StreamDataBlocked(sdb) => {
         let _ = st.handle_stream_data_blocked(&sdb);
+        check_streams(&st)?;
       }
-      Frame::StreamsBlocked(sb) => st.handle_streams_blocked(&sb),
+      Frame::StreamsBlocked(sb) => {
+        st.handle_streams_blocked(&sb);
+        check_streams(&st)?;
+      }
       _ => {}
     }
     let _ = st.write_control(&mut out, |_| true);
-    while st.poll_event().is_some() {}
+    check_streams(&st)?;
+    while st.poll_event().is_some() {
+      check_streams(&st)?;
+    }
   }
   Ok(())
 }
@@ -511,6 +551,7 @@ pub fn fuzz_stream_calls(data: &[u8]) -> Result<(), &'static str> {
     initial_max_streams_uni: 4,
     max_datagram_frame_size: Some(1_200),
   });
+  check_streams(&st)?;
 
   let mut opened: Vec<StreamId> = Vec::new();
   let mut in_flight: Vec<Item> = Vec::new();
@@ -535,6 +576,7 @@ pub fn fuzz_stream_calls(data: &[u8]) -> Result<(), &'static str> {
           && let Some(&id) = opened.get(usize::from(sel).checked_rem(opened.len()).unwrap_or(0))
         {
           let room = st.send_room(id);
+          check_streams(&st)?;
           let want = usize::from(len_b).saturating_add(1);
           if u64::try_from(want).is_ok_and(|w| w <= room.octets()) {
             let _ = st.send(id, std::vec![sel; want]);
@@ -576,8 +618,10 @@ pub fn fuzz_stream_calls(data: &[u8]) -> Result<(), &'static str> {
         {
           if let Some(rank) = Rank::new(sel & 31) {
             st.set_rank(id, rank, (sel & 32) != 0);
+            check_streams(&st)?;
           }
           st.set_window(id, u64::from(sel).saturating_mul(64));
+          check_streams(&st)?;
           let _ = st.attach(id, u32::from(sel));
         }
       }
@@ -606,6 +650,7 @@ pub fn fuzz_stream_calls(data: &[u8]) -> Result<(), &'static str> {
             in_flight.push(it);
             true
           });
+          check_streams(&st)?;
           if let Some(rem) = buf.get_mut(n1..) {
             let _ = st.write_new(lvl, rem, |it| {
               if cap == 0 {
@@ -626,6 +671,7 @@ pub fn fuzz_stream_calls(data: &[u8]) -> Result<(), &'static str> {
             in_flight.push(it);
             true
           });
+          check_streams(&st)?;
           if let Some(rem) = buf.get_mut(n..) {
             let _ = st.write_datagram(rem, usize::from(b).saturating_mul(8));
           }
@@ -650,6 +696,7 @@ pub fn fuzz_stream_calls(data: &[u8]) -> Result<(), &'static str> {
         // Mirror connection order: settle all in-flight items first, then discard.
         for it in in_flight.drain(..) {
           st.settle(it, Fate::Acked);
+          check_streams(&st)?;
         }
         st.discard(lvl);
       }
@@ -657,8 +704,10 @@ pub fn fuzz_stream_calls(data: &[u8]) -> Result<(), &'static str> {
         // Mirror connection order: settle all in-flight items first, then begin_again.
         for it in in_flight.drain(..) {
           st.settle(it, Fate::Acked);
+          check_streams(&st)?;
         }
         st.begin_again();
+        check_streams(&st)?;
         opened.clear();
         let _ = st.peer_limits(PeerLimits {
           initial_max_data: 8_192,
@@ -671,12 +720,18 @@ pub fn fuzz_stream_calls(data: &[u8]) -> Result<(), &'static str> {
         });
       }
     }
-    while st.poll_event().is_some() {}
+    check_streams(&st)?;
+    while st.poll_event().is_some() {
+      check_streams(&st)?;
+    }
   }
 
   for it in in_flight.drain(..) {
     st.settle(it, Fate::Acked);
+    check_streams(&st)?;
   }
-  while st.poll_event().is_some() {}
+  while st.poll_event().is_some() {
+    check_streams(&st)?;
+  }
   Ok(())
 }

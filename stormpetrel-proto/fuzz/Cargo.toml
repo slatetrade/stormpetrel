@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-stormpetrel-proto = { path = "..", features = ["std"] }
+stormpetrel-proto = { path = "..", features = ["std", "simulation"] }
 
 [[bin]]
 name = "datagram"

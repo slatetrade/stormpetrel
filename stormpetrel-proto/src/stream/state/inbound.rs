@@ -633,7 +633,7 @@ impl<B, A: Allocator> Streams<B, A> {
           err = Some(Broken::new(
             "streams: stream open_octets exceeds queued_end",
           ));
-        } else if s.recv.read > s.recv.ready {
+        } else if !s.stopped_locally && s.recv.read > s.recv.ready {
           err = Some(Broken::new("streams: stream recv.read exceeds recv.ready"));
         } else if s.recv.ready > s.recv.highest {
           err = Some(Broken::new(

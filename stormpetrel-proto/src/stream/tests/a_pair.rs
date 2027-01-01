@@ -6,16 +6,25 @@ use std::{
 };
 
 use crate::{
-  frame::{Frame, StreamDir, decode_payload},
+  frame::{Frame, StreamDir, StreamFrame, decode_payload},
   limits::Limits,
   recovery::Fate,
   stream::{
     Needed, Streams,
-    types::{Item, Level, StreamId},
+    types::{Item, Level, StreamEvent, StreamId},
   },
 };
 
 use super::{Rng, peer_limits_for};
+
+#[inline]
+fn check_side(st: &Streams<Vec<u8>, Global>, seed: u64, who: &str, ctx: &str) {
+  #[cfg(feature = "simulation")]
+  st.check()
+    .unwrap_or_else(|b| panic!("seed {seed} ({who}): Streams::check failed after {ctx}: {b:?}"));
+  #[cfg(not(feature = "simulation"))]
+  let _ = (st, seed, who, ctx);
+}
 
 struct InFlightPkt {
   from_client: bool,
@@ -30,6 +39,8 @@ struct SideData {
   to_send: BTreeMap<StreamId, (Vec<u8>, usize, bool)>,
   received: BTreeMap<StreamId, (Vec<u8>, bool)>,
   expected_recv: BTreeMap<StreamId, Vec<u8>>,
+  send_aborted: BTreeSet<StreamId>,
+  recv_aborted: BTreeSet<StreamId>,
   released: BTreeSet<StreamId>,
 }
 
@@ -39,6 +50,8 @@ impl SideData {
       to_send: BTreeMap::new(),
       received: BTreeMap::new(),
       expected_recv: BTreeMap::new(),
+      send_aborted: BTreeSet::new(),
+      recv_aborted: BTreeSet::new(),
       released: BTreeSet::new(),
     }
   }
@@ -49,6 +62,8 @@ fn release_done(
   side: &mut SideData,
   rng: &mut Rng,
   force_all: bool,
+  seed: u64,
+  who: &str,
 ) {
   let ids: Vec<StreamId> = side
     .to_send
@@ -60,11 +75,15 @@ fn release_done(
     if side.released.contains(&id) {
       continue;
     }
-    let send_done = side.to_send.get(&id).is_none_or(|(_, _, fin)| *fin);
+    let snap = st.inspect_stream(id);
+    let send_done = side.to_send.get(&id).is_none_or(|(_, _, fin)| *fin)
+      || (side.send_aborted.contains(&id) && snap.is_none_or(|sn| sn.send_ended));
     let recv_done = !side.expected_recv.contains_key(&id)
-      || side.received.get(&id).is_some_and(|(_, saw_end)| *saw_end);
+      || side.received.get(&id).is_some_and(|(_, saw_end)| *saw_end)
+      || (side.recv_aborted.contains(&id) && snap.is_none_or(|sn| sn.recv_ended));
     if send_done && recv_done && (force_all || rng.pct(50)) {
       let _ = st.release(id);
+      check_side(st, seed, who, "release");
       side.released.insert(id);
     }
   }
@@ -83,6 +102,8 @@ fn deliver_with_make_room(
   wire: &[u8],
   side: &mut SideData,
   rng: &mut Rng,
+  seed: u64,
+  who: &str,
 ) {
   if wire.is_empty() {
     return;
@@ -146,21 +167,52 @@ fn deliver_with_make_room(
             take
           })
           .expect("valid peer STREAM");
+        check_side(dst, seed, who, "receive");
       }
-      Frame::MaxData(md) => dst.handle_max_data(&md),
-      Frame::MaxStreamData(msd) => dst.handle_max_stream_data(&msd).unwrap(),
-      Frame::MaxStreams(ms) => dst.handle_max_streams(&ms),
-      Frame::ResetStream(rf) => dst.handle_reset_stream(&rf).unwrap(),
-      Frame::StopSending(ss) => dst.handle_stop_sending(&ss).unwrap(),
-      Frame::DataBlocked(db) => dst.handle_data_blocked(&db),
-      Frame::StreamDataBlocked(sdb) => dst.handle_stream_data_blocked(&sdb).unwrap(),
-      Frame::StreamsBlocked(sb) => dst.handle_streams_blocked(&sb),
+      Frame::MaxData(md) => {
+        dst.handle_max_data(&md);
+        check_side(dst, seed, who, "handle_max_data");
+      }
+      Frame::MaxStreamData(msd) => {
+        dst.handle_max_stream_data(&msd).unwrap();
+        check_side(dst, seed, who, "handle_max_stream_data");
+      }
+      Frame::MaxStreams(ms) => {
+        dst.handle_max_streams(&ms);
+        check_side(dst, seed, who, "handle_max_streams");
+      }
+      Frame::ResetStream(rf) => {
+        dst.handle_reset_stream(&rf).unwrap();
+        check_side(dst, seed, who, "handle_reset_stream");
+      }
+      Frame::StopSending(ss) => {
+        dst.handle_stop_sending(&ss).unwrap();
+        check_side(dst, seed, who, "handle_stop_sending");
+      }
+      Frame::DataBlocked(db) => {
+        dst.handle_data_blocked(&db);
+        check_side(dst, seed, who, "handle_data_blocked");
+      }
+      Frame::StreamDataBlocked(sdb) => {
+        dst.handle_stream_data_blocked(&sdb).unwrap();
+        check_side(dst, seed, who, "handle_stream_data_blocked");
+      }
+      Frame::StreamsBlocked(sb) => {
+        dst.handle_streams_blocked(&sb);
+        check_side(dst, seed, who, "handle_streams_blocked");
+      }
       _ => {}
     }
   }
 }
 
-fn drain_reads(dst: &mut Streams<Vec<u8>, Global>, side: &mut SideData, rng: &mut Rng) {
+fn drain_reads(
+  dst: &mut Streams<Vec<u8>, Global>,
+  side: &mut SideData,
+  rng: &mut Rng,
+  seed: u64,
+  who: &str,
+) {
   let ids: Vec<StreamId> = side.expected_recv.keys().copied().collect();
   for id in ids {
     while let Some(piece) = dst.read(id) {
@@ -174,6 +226,7 @@ fn drain_reads(dst: &mut Streams<Vec<u8>, Global>, side: &mut SideData, rng: &mu
         assert!(!entry.1, "stream {id} empty end delivered twice");
         entry.1 = true;
         let _ = dst.consume(id, 0);
+        check_side(dst, seed, who, "consume_empty");
         break;
       }
       let take = if plen > 1 && rng.pct(40) {
@@ -191,6 +244,7 @@ fn drain_reads(dst: &mut Streams<Vec<u8>, Global>, side: &mut SideData, rng: &mu
         entry.1 = true;
       }
       assert_eq!(dst.consume(id, take), take);
+      check_side(dst, seed, who, "consume");
       if take < plen {
         break;
       }
@@ -198,9 +252,18 @@ fn drain_reads(dst: &mut Streams<Vec<u8>, Global>, side: &mut SideData, rng: &mu
   }
 }
 
-fn feed_sends(st: &mut Streams<Vec<u8>, Global>, side: &mut SideData, rng: &mut Rng) {
+fn feed_sends(
+  st: &mut Streams<Vec<u8>, Global>,
+  side: &mut SideData,
+  rng: &mut Rng,
+  seed: u64,
+  who: &str,
+) {
   let ids: Vec<StreamId> = side.to_send.keys().copied().collect();
   for id in ids {
+    if side.send_aborted.contains(&id) {
+      continue;
+    }
     let Some((data, cursor, fin_done)) = side.to_send.get_mut(&id) else {
       continue;
     };
@@ -209,6 +272,7 @@ fn feed_sends(st: &mut Streams<Vec<u8>, Global>, side: &mut SideData, rng: &mut 
     }
     if *cursor < data.len() {
       let room = st.send_room(id).octets() as usize;
+      check_side(st, seed, who, "send_room");
       if room > 0 {
         let rem = data.len() - *cursor;
         let piece_cap = 1 + rng.usize(512);
@@ -217,10 +281,75 @@ fn feed_sends(st: &mut Streams<Vec<u8>, Global>, side: &mut SideData, rng: &mut 
         if st.send(id, chunk).is_ok() {
           *cursor += take;
         }
+        check_side(st, seed, who, "send");
       }
     }
-    if *cursor == data.len() && !*fin_done && st.finish(id).is_ok() {
-      *fin_done = true;
+    if *cursor == data.len() && !*fin_done {
+      if st.finish(id).is_ok() {
+        *fin_done = true;
+      }
+      check_side(st, seed, who, "finish");
+    }
+  }
+}
+
+fn maybe_stop_or_reset(
+  st: &mut Streams<Vec<u8>, Global>,
+  side: &mut SideData,
+  rng: &mut Rng,
+  seed: u64,
+  who: &str,
+) {
+  // Prefer stopping a receive stream that currently has an out-of-order gap
+  // (`recv_ready < recv_highest`) so `check()` exercises stopped-with-gap state.
+  let recv_ids: Vec<StreamId> = side.expected_recv.keys().copied().collect();
+  for id in recv_ids {
+    if side.recv_aborted.contains(&id) || side.received.get(&id).is_some_and(|(_, end)| *end) {
+      continue;
+    }
+    let Some(snap) = st.inspect_stream(id) else {
+      continue;
+    };
+    if snap.recv_ended || snap.stopped_locally {
+      continue;
+    }
+    let has_gap = snap.recv_ready < snap.recv_highest;
+    if (has_gap && rng.pct(20)) || (!has_gap && side.recv_aborted.len() < 2 && rng.pct(1)) {
+      if st.stop(id, 0x11) {
+        side.recv_aborted.insert(id);
+      }
+      check_side(st, seed, who, if has_gap { "stop_gap" } else { "stop" });
+      break;
+    }
+  }
+
+  // Occasionally reset an active send stream before it finishes.
+  if side.send_aborted.len() < 2 && rng.pct(2) {
+    let send_ids: Vec<StreamId> = side.to_send.keys().copied().collect();
+    if !send_ids.is_empty() {
+      let id = send_ids[rng.usize(send_ids.len())];
+      if !side.send_aborted.contains(&id)
+        && side.to_send.get(&id).is_some_and(|(_, _, fin)| !*fin)
+        && st.reset(id, 0x22)
+      {
+        side.send_aborted.insert(id);
+      }
+      check_side(st, seed, who, "reset");
+    }
+  }
+}
+
+fn drain_events(st: &mut Streams<Vec<u8>, Global>, side: &mut SideData, seed: u64, who: &str) {
+  while let Some(ev) = st.poll_event() {
+    check_side(st, seed, who, "poll_event");
+    match ev {
+      StreamEvent::Stopped { stream, .. } => {
+        side.send_aborted.insert(stream);
+      }
+      StreamEvent::Reset { stream, .. } => {
+        side.recv_aborted.insert(stream);
+      }
+      _ => {}
     }
   }
 }
@@ -260,15 +389,18 @@ fn run_pair_seed(seed: u64, reserved: bool) {
     None,
   );
   client.peer_limits(pl).unwrap();
+  check_side(&client, seed, "client", "peer_limits");
   server.peer_limits(pl).unwrap();
+  check_side(&server, seed, "server", "peer_limits");
 
   let mut c_data = SideData::new();
   let mut s_data = SideData::new();
   let max_payload = if cfg!(miri) { 180 } else { 520 };
 
-  // 8 streams of EACH kind in BOTH directions (32 streams total; 48 unidirectional flows!).
+  // 8 streams of EACH kind in BOTH directions (32 streams total; 48 unidirectional flows).
   for _ in 0..8 {
     let cb = client.open(StreamDir::Bidi).unwrap();
+    check_side(&client, seed, "client", "open_bidi");
     let payload_c2s = gen_payload(&mut rng, cb, max_payload);
     let payload_s2c = gen_payload(
       &mut rng,
@@ -281,11 +413,13 @@ fn run_pair_seed(seed: u64, reserved: bool) {
     c_data.expected_recv.insert(cb, payload_s2c);
 
     let cu = client.open(StreamDir::Uni).unwrap();
+    check_side(&client, seed, "client", "open_uni");
     let payload_cu = gen_payload(&mut rng, cu, max_payload);
     c_data.to_send.insert(cu, (payload_cu.clone(), 0, false));
     s_data.expected_recv.insert(cu, payload_cu);
 
     let sb = server.open(StreamDir::Bidi).unwrap();
+    check_side(&server, seed, "server", "open_bidi");
     let payload_s2c_b = gen_payload(&mut rng, sb, max_payload);
     let payload_c2s_b = gen_payload(
       &mut rng,
@@ -298,6 +432,7 @@ fn run_pair_seed(seed: u64, reserved: bool) {
     s_data.expected_recv.insert(sb, payload_c2s_b);
 
     let su = server.open(StreamDir::Uni).unwrap();
+    check_side(&server, seed, "server", "open_uni");
     let payload_su = gen_payload(&mut rng, su, max_payload);
     s_data.to_send.insert(su, (payload_su.clone(), 0, false));
     c_data.expected_recv.insert(su, payload_su);
@@ -309,15 +444,20 @@ fn run_pair_seed(seed: u64, reserved: bool) {
   for _step in 0..800 {
     tick += 1;
     // Allow peer-opened bidi streams to start sending once opened.
-    feed_sends(&mut client, &mut c_data, &mut rng);
-    feed_sends(&mut server, &mut s_data, &mut rng);
+    feed_sends(&mut client, &mut c_data, &mut rng, seed, "client");
+    feed_sends(&mut server, &mut s_data, &mut rng, seed, "server");
+
+    if tick < 400 {
+      maybe_stop_or_reset(&mut client, &mut c_data, &mut rng, seed, "client");
+      maybe_stop_or_reset(&mut server, &mut s_data, &mut rng, seed, "server");
+    }
 
     // Emit packets from both sides with random packet sizes and loss/duplication/reordering.
     for from_client in [true, false] {
-      let st = if from_client {
-        &mut client
+      let (who, st) = if from_client {
+        ("client", &mut client)
       } else {
-        &mut server
+        ("server", &mut server)
       };
       if !st.has_control() && !st.has_waiting(Level::Data) && !st.has_new(Level::Data) {
         continue;
@@ -329,14 +469,17 @@ fn run_pair_seed(seed: u64, reserved: bool) {
         items.push(it);
         true
       });
+      check_side(st, seed, who, "write_control");
       pos += st.write_again(Level::Data, &mut buf[pos..], |it| {
         items.push(it);
         true
       });
+      check_side(st, seed, who, "write_again");
       pos += st.write_new(Level::Data, &mut buf[pos..], |it| {
         items.push(it);
         true
       });
+      check_side(st, seed, who, "write_new");
       if pos > 0 {
         buf.truncate(pos);
         // After step 500 turn off loss so every seed finishes swiftly.
@@ -359,22 +502,24 @@ fn run_pair_seed(seed: u64, reserved: bool) {
     while i < net.len() {
       if net[i].deliver_at <= tick {
         let pkt = net.swap_remove(i);
-        let (src, dst, dst_data) = if pkt.from_client {
-          (&mut client, &mut server, &mut s_data)
+        let (src_who, dst_who, src, dst, dst_data) = if pkt.from_client {
+          ("client", "server", &mut client, &mut server, &mut s_data)
         } else {
-          (&mut server, &mut client, &mut c_data)
+          ("server", "client", &mut server, &mut client, &mut c_data)
         };
         if pkt.drop {
           for it in pkt.items {
             src.settle(it, Fate::Lost);
+            check_side(src, seed, src_who, "settle_lost");
           }
         } else {
-          deliver_with_make_room(dst, &pkt.wire, dst_data, &mut rng);
+          deliver_with_make_room(dst, &pkt.wire, dst_data, &mut rng, seed, dst_who);
           if pkt.duplicate {
-            deliver_with_make_room(dst, &pkt.wire, dst_data, &mut rng);
+            deliver_with_make_room(dst, &pkt.wire, dst_data, &mut rng, seed, dst_who);
           }
           for it in pkt.items {
             src.settle(it, Fate::Acked);
+            check_side(src, seed, src_who, "settle_acked");
           }
         }
       } else {
@@ -382,28 +527,47 @@ fn run_pair_seed(seed: u64, reserved: bool) {
       }
     }
 
-    drain_reads(&mut client, &mut c_data, &mut rng);
-    drain_reads(&mut server, &mut s_data, &mut rng);
-    while let Some(ev) = client.poll_event() {
-      let _ = ev;
-    }
-    while let Some(ev) = server.poll_event() {
-      let _ = ev;
-    }
+    drain_reads(&mut client, &mut c_data, &mut rng, seed, "client");
+    drain_reads(&mut server, &mut s_data, &mut rng, seed, "server");
+    drain_events(&mut client, &mut c_data, seed, "client");
+    drain_events(&mut server, &mut s_data, seed, "server");
+
+    let all_sent_done = |side: &SideData| {
+      side
+        .to_send
+        .iter()
+        .all(|(id, (_, _, fin))| *fin || side.send_aborted.contains(id))
+    };
     let quiet = net.is_empty()
-      && c_data.to_send.values().all(|(_, _, fin)| *fin)
-      && s_data.to_send.values().all(|(_, _, fin)| *fin);
-    release_done(&mut client, &mut c_data, &mut rng, quiet);
-    release_done(&mut server, &mut s_data, &mut rng, quiet);
+      && !client.has_control()
+      && !server.has_control()
+      && !client.has_waiting(Level::Data)
+      && !server.has_waiting(Level::Data)
+      && !client.has_new(Level::Data)
+      && !server.has_new(Level::Data)
+      && all_sent_done(&c_data)
+      && all_sent_done(&s_data);
+    release_done(&mut client, &mut c_data, &mut rng, quiet, seed, "client");
+    release_done(&mut server, &mut s_data, &mut rng, quiet, seed, "server");
 
     if quiet && client.live_streams() == 0 && server.live_streams() == 0 {
       break;
     }
   }
 
-  // Every octet arrived once and in its exact place on BOTH sides!
-  for (side_name, data) in [("client", &c_data), ("server", &s_data)] {
+  // Every octet arrived once and in its exact place on every non-aborted stream,
+  // and any stopped/reset stream delivered an exact prefix of its source data.
+  for (side_name, data, peer_data) in [("client", &c_data, &s_data), ("server", &s_data, &c_data)] {
     for (&sid, expected) in &data.expected_recv {
+      if data.recv_aborted.contains(&sid) || peer_data.send_aborted.contains(&sid) {
+        if let Some((got, _)) = data.received.get(&sid) {
+          assert!(
+            expected.starts_with(got),
+            "seed {seed}: {side_name} aborted stream {sid} delivered non-prefix"
+          );
+        }
+        continue;
+      }
       let (got, saw_end) = data
         .received
         .get(&sid)
@@ -419,14 +583,35 @@ fn run_pair_seed(seed: u64, reserved: bool) {
     }
   }
 
-  // Zero resources left taken on either side!
+  // Zero resources left taken on either side.
   for (name, st) in [("client", &client), ("server", &server)] {
+    check_side(st, seed, name, "end");
     assert_eq!(st.live_chunks(), 0, "seed {seed}: {name} leaked chunks");
     assert_eq!(st.live_data_items(), 0, "seed {seed}: {name} leaked items");
     assert_eq!(st.live_blocks(), 0, "seed {seed}: {name} leaked blocks");
     assert_eq!(st.live_rows(), 0, "seed {seed}: {name} leaked rows");
     assert_eq!(st.live_streams(), 0, "seed {seed}: {name} leaked streams");
   }
+}
+
+#[test]
+fn stop_with_gap_passes_check() {
+  let limits = Limits::new()
+    .with_max_peer_bidi_streams(2)
+    .with_connection_window(16_384)
+    .with_stream_window(8_192);
+  let mut st: Streams<Vec<u8>, Global> = Streams::new_in(false, limits, Global);
+  let sid = StreamId::new(0).unwrap();
+  let mut needed = Needed::default();
+  st.make_room(&mut needed, sid, 100, 50).unwrap();
+  let gap_frame = StreamFrame::new(sid.get(), 100, &[0x7au8; 50], false).unwrap();
+  st.receive(&gap_frame, |_| 0).unwrap();
+  check_side(&st, 0, "server", "gap_receive");
+
+  // Stopping a stream with an unread gap advances `read` to `highest` while
+  // `ready` stays at 0; `check()` must accept this valid stopped state.
+  assert!(st.stop(sid, 7));
+  check_side(&st, 0, "server", "stop_with_gap");
 }
 
 #[test]

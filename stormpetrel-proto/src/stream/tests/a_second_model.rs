@@ -26,6 +26,16 @@ use crate::{
 
 use super::{Rng, peer_limits_for};
 
+#[inline]
+fn check_real(real: &Streams<Vec<u8>, Global>, seed: u64, ctx: &str) {
+  #[cfg(feature = "simulation")]
+  real
+    .check()
+    .unwrap_or_else(|b| panic!("seed {seed}: Streams::check failed after {ctx}: {b:?}"));
+  #[cfg(not(feature = "simulation"))]
+  let _ = (real, seed, ctx);
+}
+
 struct ModelStream {
   can_send: bool,
   peer_max_data: u64,
@@ -536,6 +546,7 @@ fn matches_second_model_across_random_operations() {
 
     let mut real: Streams<Vec<u8>, Global> = Streams::with_reserved(true, limits, Global).unwrap();
     real.peer_limits(pl).unwrap();
+    check_real(&real, seed, "peer_limits");
     let mut model = SecondModel::new(true, limits, pl);
 
     let mut in_flight: Vec<Item> = Vec::new();
@@ -558,6 +569,7 @@ fn matches_second_model_across_random_operations() {
             StreamDir::Uni
           };
           let r = real.open(dir);
+          check_real(&real, seed, "open");
           let m = model.open(dir);
           assert_eq!(r, m, "seed {seed}: open({dir:?}) mismatch");
           if let Ok(id) = r {
@@ -571,6 +583,7 @@ fn matches_second_model_across_random_operations() {
           let held_octets = real.conn_send_used();
           let m = model.send(id, len as u64, held_chunks, held_octets);
           let r = real.send(id, vec![0xab; len]).map_err(|(_, e)| e);
+          check_real(&real, seed, "send");
           if m != Err(SendError::Held(Held::Memory)) && r != Err(SendError::Held(Held::Memory)) {
             assert_eq!(r, m, "seed {seed}: send({id}, {len}) mismatch");
           } else if r.is_ok()
@@ -612,6 +625,7 @@ fn matches_second_model_across_random_operations() {
             }
             take
           });
+          check_real(&real, seed, "receive");
           let m_res = model.receive(&sf, budget);
           assert_eq!(
             r_res,
@@ -640,6 +654,7 @@ fn matches_second_model_across_random_operations() {
             if p.octets.is_empty() && p.end {
               r_end = true;
               let _ = real.consume(id, 0);
+              check_real(&real, seed, "consume_empty");
               break;
             }
             let take = p.octets.len().min(left);
@@ -648,6 +663,7 @@ fn matches_second_model_across_random_operations() {
               r_end = true;
             }
             let _ = real.consume(id, take);
+            check_real(&real, seed, "consume");
             left -= take;
           }
           let (m_bytes, m_end) = model.consume(id, want);
@@ -663,6 +679,7 @@ fn matches_second_model_across_random_operations() {
           let fs = rng.usize(5_000) as u64;
           let rf = ResetStreamFrame::new(id.get(), 7, fs).unwrap();
           let r = real.handle_reset_stream(&rf);
+          check_real(&real, seed, "handle_reset_stream");
           let m = model.handle_reset(&rf);
           assert_eq!(r, m, "seed {seed}: RESET_STREAM({id}, {fs}) mismatch");
           model.maybe_reclaim(id, real.inspect_stream(id).is_some());
@@ -670,6 +687,7 @@ fn matches_second_model_across_random_operations() {
         5 => {
           let id = peer_candidates[rng.usize(peer_candidates.len())];
           let r = real.stop(id, 9);
+          check_real(&real, seed, "stop");
           let m = model.stop(id);
           assert_eq!(r, m, "seed {seed}: stop({id}) mismatch");
           model.maybe_reclaim(id, real.inspect_stream(id).is_some());
@@ -678,21 +696,25 @@ fn matches_second_model_across_random_operations() {
           let id = peer_candidates[rng.usize(peer_candidates.len())];
           let r =
             real.handle_stream_data_blocked(&StreamDataBlockedFrame::new(id.get(), 0).unwrap());
+          check_real(&real, seed, "handle_stream_data_blocked");
           let m = model.resolve(id, false, true).map(|_| ());
           assert_eq!(r, m, "seed {seed}: STREAM_DATA_BLOCKED({id}) mismatch");
           let extra = 6_000 + (rng.usize(4_000) as u64);
           real.handle_max_data(&MaxDataFrame::new(extra).unwrap());
+          check_real(&real, seed, "handle_max_data");
           model.peer_max_data = model.peer_max_data.max(extra);
           if let Some(&lid) = local_ids.first() {
             let sextra = 3_000 + (rng.usize(4_000) as u64);
             let _ =
               real.handle_max_stream_data(&MaxStreamDataFrame::new(lid.get(), sextra).unwrap());
+            check_real(&real, seed, "handle_max_stream_data");
             if let Some(ms) = model.streams.get_mut(&lid) {
               ms.peer_max_data = ms.peer_max_data.max(sextra);
             }
           }
           // Keep MAX_STREAMS monotonically at or above initial without spuriously firing Streams.
           real.handle_max_streams(&MaxStreamsFrame::new(StreamDir::Bidi, 4).unwrap());
+          check_real(&real, seed, "handle_max_streams");
         }
         7 => {
           let mut out = [0u8; 600];
@@ -700,14 +722,17 @@ fn matches_second_model_across_random_operations() {
             in_flight.push(it);
             true
           });
+          check_real(&real, seed, "write_new");
           if let Some(it) = in_flight.pop() {
             let fate = if rng.pct(70) { Fate::Acked } else { Fate::Lost };
             real.settle(it, fate);
+            check_real(&real, seed, "settle");
           }
         }
         8 => {
           let id = peer_candidates[rng.usize(peer_candidates.len())];
           let r = real.release(id);
+          check_real(&real, seed, "release");
           let m = model.release(id);
           assert_eq!(r, m, "seed {seed}: release({id}) mismatch");
           model.maybe_reclaim(id, real.inspect_stream(id).is_some());
@@ -718,6 +743,7 @@ fn matches_second_model_across_random_operations() {
           // pending flags per stream in its intrusive event list).
           let mut r_evts = Vec::new();
           while let Some(e) = real.poll_event() {
+            check_real(&real, seed, "poll_event");
             r_evts.push(e);
           }
           let m_evts: Vec<StreamEvent> = model.events.drain(..).collect();
@@ -771,6 +797,7 @@ fn matches_second_model_across_random_operations() {
             real.handle_stop_sending(&StopSendingFrame::new(peer_uni.get(), 1).unwrap()),
             Err(TransportError::StreamStateError)
           );
+          check_real(&real, seed, "poll_and_stop_sending");
         }
       }
     }

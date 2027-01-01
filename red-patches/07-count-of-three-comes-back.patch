@@ -1,0 +1,12 @@
+diff --git a/stormpetrel-proto/src/recovery/mod.rs b/stormpetrel-proto/src/recovery/mod.rs
+--- a/stormpetrel-proto/src/recovery/mod.rs
++++ b/stormpetrel-proto/src/recovery/mod.rs
+@@ -1686,7 +1686,8 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
+         if self.by_time {
+           self.calm = self.calm.saturating_sub(1);
+           if self.calm == 0 {
+             self.k = 1;
++            self.by_time = false;
+           }
+         }
+       }

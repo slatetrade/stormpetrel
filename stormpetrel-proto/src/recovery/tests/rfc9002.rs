@@ -1,7 +1,7 @@
 //! Independent `BTreeMap` + `f64` reference model of RFC 9002 Appendices A
 //! and B compared against `Recovery` (NewReno) over 10,000 random histories.
 //!
-//! Six deliberate divergences from verbatim Appendices A and B are documented
+//! Seven deliberate divergences from verbatim Appendices A and B are documented
 //! inline where this implementation makes a different choice:
 //! 1. No ACK delay is subtracted in Initial (`Space::Initial`).
 //! 2. Persistent congestion inspects a single space and only behind an ACK
@@ -15,6 +15,8 @@
 //! 6. `undo_of_a_wrong_loss`: spurious Application Data losses undo the
 //!    congestion cut once every tracked lost packet is acknowledged within
 //!    two probe timeouts and 1,024 packet numbers.
+//! 7. `time_behind_a_wrong_loss`: after the first spurious loss on a path,
+//!    time threshold alone decides loss with adaptive `k * min_rtt / 4` slack.
 
 use core::time::Duration;
 use std::{collections::BTreeMap, vec::Vec};
@@ -140,10 +142,14 @@ struct Rfc9002Model {
   prev_dry: bool,
   app_limited: bool,
   cap_pkts: [usize; 3],
-  // Divergence #6 (`undo_of_a_wrong_loss`): pre-cut NewReno snapshot and bitmap.
+  // Divergence #6 (`undo_of_a_wrong_loss`) and #7 (`time_behind_a_wrong_loss`).
   undo_words: [(u64, f64); 16],
   undo_first: u64,
   undo_kept: Option<(f64, f64, u64, u64, u64, Option<f64>)>,
+  by_time: bool,
+  k: u16,
+  k_from: u64,
+  calm: u8,
 }
 
 impl Rfc9002Model {
@@ -190,6 +196,10 @@ impl Rfc9002Model {
       undo_words: [(0, 0.0); 16],
       undo_first: 0,
       undo_kept: None,
+      by_time: false,
+      k: 0,
+      k_from: 0,
+      calm: 0,
     }
   }
 
@@ -280,6 +290,7 @@ impl Rfc9002Model {
     let min_pn = self.undo_first * 64;
     let max_pn = (self.undo_first + 16) * 64 - 1;
     let mut wrong = 0u32;
+    let mut largest = 0u64;
     for &(r_lo, r_hi) in ranges {
       if r_hi < min_pn {
         break;
@@ -302,6 +313,9 @@ impl Rfc9002Model {
             self.undo_words[wi].1 = 0.0;
           }
           wrong += hit.count_ones();
+          let top_bit = 63 - hit.leading_zeros();
+          let pn = (self.undo_first + wi as u64) * 64 + u64::from(top_bit);
+          largest = largest.max(pn);
         }
       }
     }
@@ -321,6 +335,19 @@ impl Rfc9002Model {
         }
       } else {
         self.undo_compact();
+      }
+      let data_next = self.spaces[Space::Data.index()].next;
+      if !self.by_time {
+        self.by_time = true;
+        self.k = 1;
+        self.k_from = data_next;
+        self.calm = 16;
+      } else {
+        self.calm = 16;
+        if largest >= self.k_from {
+          self.k = self.k.saturating_add(1);
+          self.k_from = data_next;
+        }
       }
     }
   }
@@ -447,19 +474,35 @@ impl Rfc9002Model {
       sp.loss_at = None;
       return Vec::new();
     };
-    let loss_delay = (9.0 / 8.0 * self.latest_rtt.max(self.smoothed_rtt)).max(MS as f64);
+    let base = self.latest_rtt.max(self.smoothed_rtt);
+    let std_delay = (9.0 / 8.0 * base).max(MS as f64);
+    let loss_delay = if self.by_time {
+      let min_r = if self.has_rtt {
+        self.min_rtt
+      } else {
+        self.smoothed_rtt
+      };
+      let extra = (min_r * f64::from(self.k) / 4.0).min(self.smoothed_rtt);
+      std_delay.max(base + extra)
+    } else {
+      std_delay
+    };
     sp.loss_at = None;
 
     let mut lost = Vec::new();
     let keys: Vec<u64> = sp.sent.keys().copied().filter(|&n| n <= largest).collect();
     for n in keys {
       let p = sp.sent[&n];
-      if largest >= n + 3 || now_ns - p.sent_ns >= loss_delay {
+      let by_pkt = !self.by_time && largest >= n + 3;
+      if by_pkt || now_ns - p.sent_ns >= loss_delay {
         sp.sent.remove(&n);
         lost.push(p);
       } else {
         let at = p.sent_ns + loss_delay;
         sp.loss_at = Some(sp.loss_at.map_or(at, |prev| prev.min(at)));
+        if self.by_time {
+          break;
+        }
       }
     }
 
@@ -489,8 +532,16 @@ impl Rfc9002Model {
         self.recovery_start,
       );
       self.on_congestion_event(sent_ns, now_ns);
-      if space == Space::Data && self.cwnd_bc < before.2 && self.undo_kept.is_none() {
-        self.undo_kept = Some(before);
+      if self.cwnd_bc < before.2 {
+        if space == Space::Data && self.undo_kept.is_none() {
+          self.undo_kept = Some(before);
+        }
+        if self.by_time {
+          self.calm = self.calm.saturating_sub(1);
+          if self.calm == 0 {
+            self.k = 1;
+          }
+        }
       }
     }
 

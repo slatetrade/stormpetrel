@@ -1,11 +1,10 @@
 diff --git a/stormpetrel-proto/src/recovery/mod.rs b/stormpetrel-proto/src/recovery/mod.rs
 --- a/stormpetrel-proto/src/recovery/mod.rs
 +++ b/stormpetrel-proto/src/recovery/mod.rs
-@@ -1476,7 +1476,6 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
-           self.marks |= MARK_RECOVERY_ECN_CE_CONGESTION;
-         }
+@@ -1535,6 +1535,5 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
+         let before_w = self.congestion.window();
          self.congestion.on_congestion_event(sent_at, now);
 -        self.undo.drop_kept();
-       } else if !in_old_path_window
-         && let Ok(kept) = EcnCounts::new(counts.ect0(), counts.ect1(), prev.ecn_ce())
-       {
+         if self.congestion.window() < before_w && self.by_time {
+           self.calm = self.calm.saturating_sub(1);
+           if self.calm == 0 {

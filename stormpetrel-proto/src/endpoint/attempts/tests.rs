@@ -1061,7 +1061,7 @@ fn second_model_equivalence_over_ten_thousand_seeds() {
       let octets = (rng.range(2_000) + 100) as usize;
 
       match rng.range(8) {
-        0 | 1 | 2 => {
+        0..=2 => {
           let path = Path::new(v4(1, 443), v4((rng.range(8) + 2) as u8, 5000));
           let first = First {
             to: cid(&[step as u8, 1, 2, 3, 4, 5, 6, 7]),

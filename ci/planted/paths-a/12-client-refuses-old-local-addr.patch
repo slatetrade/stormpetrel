@@ -1,0 +1,15 @@
+diff --git a/stormpetrel-proto/src/connection/paths.rs b/stormpetrel-proto/src/connection/paths.rs
+index 3bdc728..fc5a873 100644
+--- a/stormpetrel-proto/src/connection/paths.rs
++++ b/stormpetrel-proto/src/connection/paths.rs
+@@ -373,9 +373,7 @@ impl Paths {
+       && let Some(in_use_path) = self.in_use.path
+       && same_addr(path.peer(), in_use_path.peer())
+     {
+-      self.credit_came(Spot::InUse, octets);
+-      self.mark(MARK_PATHS_CLIENT_PACKET_TO_OLD_LOCAL_BIT);
+-      return Origin::Known(Spot::InUse);
++      return Origin::Refused;
+     }
+     if self.is_client() || !self.may_move() {
+       Origin::Refused

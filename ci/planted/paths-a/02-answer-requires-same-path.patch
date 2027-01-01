@@ -1,0 +1,51 @@
+diff --git a/stormpetrel-proto/src/connection/paths.rs b/stormpetrel-proto/src/connection/paths.rs
+index 3bdc728..86eaadb 100644
+--- a/stormpetrel-proto/src/connection/paths.rs
++++ b/stormpetrel-proto/src/connection/paths.rs
+@@ -275,6 +275,7 @@ pub(crate) struct Paths {
+   answer_spot: [u8; ANSWERS_MOST],
+   answer_len: u8,
+   state_flags: u8,
++  last_came: Option<Spot>,
+   #[cfg(feature = "simulation")]
+   marks_bits: u8,
+ }
+@@ -309,6 +310,7 @@ impl Paths {
+       answer_spot: [0u8; ANSWERS_MOST],
+       answer_len: 0,
+       state_flags,
++      last_came: None,
+       #[cfg(feature = "simulation")]
+       marks_bits: 0,
+     }
+@@ -385,6 +387,7 @@ impl Paths {
+   }
+ 
+   fn credit_came(&mut self, spot: Spot, octets: usize) {
++    self.last_came = Some(spot);
+     let place = self.place_mut(spot);
+     place.came = place.came.saturating_add(octets as u64);
+   }
+@@ -484,7 +487,9 @@ impl Paths {
+   /// Processes a received `PATH_RESPONSE` payload against any active validation
+   /// round regardless of which path carried the frame.
+   pub(crate) fn answer(&mut self, now: Time, data: &[u8; 8]) -> Option<Answered> {
+-    if let Some(is_whole) = self.in_use.match_question(data) {
++    if self.last_came.is_none_or(|s| s == Spot::InUse)
++      && let Some(is_whole) = self.in_use.match_question(data)
++    {
+       if is_whole {
+         self.in_use.validation = Validation::Whole;
+         self.in_use.clear_round();
+@@ -509,7 +514,10 @@ impl Paths {
+       });
+     }
+ 
+-    if self.last.is_occupied() && self.last.match_question(data).is_some() {
++    if self.last_came.is_none_or(|s| s == Spot::Last)
++      && self.last.is_occupied()
++      && self.last.match_question(data).is_some()
++    {
+       self.last.clear_round();
+       let val = self.last.validation;
+       let (last_forgotten, gone) = self.maybe_forget_idle_last();

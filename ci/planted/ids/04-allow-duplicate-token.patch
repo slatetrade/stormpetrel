@@ -1,0 +1,13 @@
+diff --git a/stormpetrel-proto/src/connection/ids.rs b/stormpetrel-proto/src/connection/ids.rs
+index c187f9f..70a796b 100644
+--- a/stormpetrel-proto/src/connection/ids.rs
++++ b/stormpetrel-proto/src/connection/ids.rs
+@@ -446,7 +446,7 @@ impl Ids {
+           self.mark(MARK_IDS_PROTOCOL_VIOLATION_BIT);
+           return Err(TransportError::ProtocolViolation);
+         }
+-      } else if slot.id == cid || (slot.has_token && slot.token == tok) {
++      } else if slot.id == cid {
+         self.mark(MARK_IDS_PROTOCOL_VIOLATION_BIT);
+         return Err(TransportError::ProtocolViolation);
+       }

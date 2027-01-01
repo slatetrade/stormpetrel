@@ -1,0 +1,13 @@
+diff --git a/stormpetrel-proto/src/connection/parameters.rs b/stormpetrel-proto/src/connection/parameters.rs
+index c289e25..84adcd3 100644
+--- a/stormpetrel-proto/src/connection/parameters.rs
++++ b/stormpetrel-proto/src/connection/parameters.rs
+@@ -163,7 +163,7 @@ pub(crate) fn peers(
+ 
+     let retry_ok = match (seen.retry_id, tp.retry_source_connection_id()) {
+       (Some(expected), Some(got)) => expected == got,
+-      (None, None) => true,
++      (None, None) | (Some(_), None) => true,
+       _ => false,
+     };
+     if !retry_ok {

@@ -1,0 +1,18 @@
+diff --git a/stormpetrel-proto/src/connection/mtu.rs b/stormpetrel-proto/src/connection/mtu.rs
+--- a/stormpetrel-proto/src/connection/mtu.rs
++++ b/stormpetrel-proto/src/connection/mtu.rs
+@@ -374,13 +374,7 @@ impl Mtu {
+   pub(crate) fn look(&mut self, now: Time) -> Change {
+     // Clear an orphaned in-flight probe (e.g., evicted from a full recovery ring
+     // without settlement) once MTU_REST has elapsed since it was asked.
+-    if self.phase == Phase::Asked && now >= self.probe_asked_at.saturating_add(MTU_REST) {
+-      self.phase = Phase::Ready;
+-      self.tries = 0;
+-      self.probe_size = 0;
+-      self.probe_asked_at = Time::from_nanos(0);
+-      self.mark(MARK_MTU_PROBE_ORPHANED_CLEARED_BIT);
+-    }
++    let _ = self.probe_asked_at;
+ 
+     // Prune non-suspicious bursts and check for black-hole (> MTU_BURSTS = 4+).
+     self.prune_non_suspicious_bursts();

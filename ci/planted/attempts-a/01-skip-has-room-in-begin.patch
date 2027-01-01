@@ -1,0 +1,16 @@
+diff --git a/stormpetrel-proto/src/endpoint/attempts.rs b/stormpetrel-proto/src/endpoint/attempts.rs
+index c19333b..d9c5bb7 100644
+--- a/stormpetrel-proto/src/endpoint/attempts.rs
++++ b/stormpetrel-proto/src/endpoint/attempts.rs
+@@ -450,10 +450,7 @@ impl<A: Allocator> Attempts<A> {
+     octets: usize,
+     handle: Handle,
+   ) -> Option<u32> {
+-    if !self.has_room(octets) {
+-      self.mark(MARK_ATTEMPTS_REJECTED_NO_ROOM_BIT);
+-      return None;
+-    }
++    let _ = self.has_room(octets);
+ 
+     let (flags, first_id, retry_id) = match judged {
+       Judged::Invalid => return None,

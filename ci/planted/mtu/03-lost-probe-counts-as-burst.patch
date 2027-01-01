@@ -1,0 +1,17 @@
+diff --git a/stormpetrel-proto/src/connection/mtu.rs b/stormpetrel-proto/src/connection/mtu.rs
+index d377605..7a9f874 100644
+--- a/stormpetrel-proto/src/connection/mtu.rs
++++ b/stormpetrel-proto/src/connection/mtu.rs
+@@ -360,10 +360,11 @@ impl Mtu {
+         self.phase = Phase::Ready;
+         self.mark(MARK_MTU_PROBE_RETRIED_BIT);
+       }
++      self.record_burst(number, at, size, rtt);
+       return;
+     }
+ 
+-    if is_probe || number < self.first {
++    if number < self.first {
+       return;
+     }
+ 

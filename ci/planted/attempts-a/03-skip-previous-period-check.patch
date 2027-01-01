@@ -1,0 +1,15 @@
+diff --git a/stormpetrel-proto/src/endpoint/used.rs b/stormpetrel-proto/src/endpoint/used.rs
+index 292e7ab..371518e 100644
+--- a/stormpetrel-proto/src/endpoint/used.rs
++++ b/stormpetrel-proto/src/endpoint/used.rs
+@@ -211,9 +211,7 @@ impl<A: Allocator> UsedTokens for TwoPeriods<A> {
+       return false;
+     }
+ 
+-    if contains_hash(self.previous.as_slice(), h) {
+-      return false;
+-    }
++    let _ = self.previous.as_slice();
+ 
+     if self.current_len >= self.most {
+       return false;

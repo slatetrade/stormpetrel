@@ -1,0 +1,13 @@
+diff --git a/stormpetrel-proto/src/endpoint/table.rs b/stormpetrel-proto/src/endpoint/table.rs
+index 5e585fc..efefc3e 100644
+--- a/stormpetrel-proto/src/endpoint/table.rs
++++ b/stormpetrel-proto/src/endpoint/table.rs
+@@ -33,7 +33,7 @@ pub(crate) const TOKENS_EACH: usize = 3;
+ /// Slots reserved per connection capacity (14 slots for at most 7 entries keeps
+ /// the load factor at or below 50%, bounding probe lengths under 64 at 100k
+ /// connections).
+-const SLOTS_PER_CONN: usize = 14;
++const SLOTS_PER_CONN: usize = 9;
+ 
+ const NONE_FREE: u32 = u32::MAX;
+ 

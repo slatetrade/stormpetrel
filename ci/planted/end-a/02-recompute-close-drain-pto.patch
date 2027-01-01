@@ -1,0 +1,40 @@
+diff --git a/stormpetrel-proto/src/connection/end.rs b/stormpetrel-proto/src/connection/end.rs
+index 18445f8..cb1752d 100644
+--- a/stormpetrel-proto/src/connection/end.rs
++++ b/stormpetrel-proto/src/connection/end.rs
+@@ -262,7 +262,7 @@ impl End {
+     self.state = State::Closing;
+     self.set_flag(FLAG_CLOSE_OWED);
+     self.closing_opened = 0;
+-    self.end_at = now.saturating_add(pto.saturating_mul(3));
++    self.end_at = now;
+   }
+ 
+   /// Records a peer `CONNECTION_CLOSE` frame or stateless [`Reason::Reset`]
+@@ -275,7 +275,7 @@ impl End {
+         }
+         self.clear_flag(FLAG_PING_OWED);
+         self.state = State::Draining;
+-        self.end_at = now.saturating_add(pto.saturating_mul(3));
++        self.end_at = now;
+         if matches!(reason, Reason::Reset) {
+           self.clear_flag(FLAG_CLOSE_OWED);
+         } else {
+@@ -432,7 +432,7 @@ impl End {
+         }
+         earliest
+       }
+-      State::Closing | State::Draining => Some(self.end_at),
++      State::Closing | State::Draining => Some(self.end_at.saturating_add(pto.saturating_mul(3))),
+       State::Over => None,
+     }
+   }
+@@ -477,7 +477,7 @@ impl End {
+         }
+       }
+       State::Closing | State::Draining => {
+-        if now >= self.end_at {
++        if now >= self.end_at.saturating_add(pto.saturating_mul(3)) {
+           self.state = State::Over;
+           self.clear_flag(FLAG_CLOSE_OWED);
+           self.end_at = Time::from_nanos(0);

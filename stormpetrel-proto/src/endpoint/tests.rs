@@ -55,3 +55,8 @@ fn accepted_builders_and_getters() {
   assert!(retried.is_validated());
   assert_eq!(retried.retry_id(), Some(retry_id));
 }
+
+cfg_heap! {
+  #[path = "attempts/rows.rs"]
+  mod attempts_rows;
+}

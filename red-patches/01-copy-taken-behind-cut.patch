@@ -1,0 +1,13 @@
+diff --git a/stormpetrel-proto/src/recovery/mod.rs b/stormpetrel-proto/src/recovery/mod.rs
+--- a/stormpetrel-proto/src/recovery/mod.rs
++++ b/stormpetrel-proto/src/recovery/mod.rs
+@@ -1602,7 +1602,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
+     if let Some(sent_at) = newest_lost_for_cc {
+       let before = self.congestion;
+       self.congestion.on_congestion_event(sent_at, now);
+       if space == Space::Data && self.congestion.window() < before.window() {
+-        self.undo.cut(before);
++        self.undo.cut(self.congestion);
+       }
+     }
+     if persistent {

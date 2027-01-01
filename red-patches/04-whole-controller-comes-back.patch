@@ -1,0 +1,35 @@
+diff --git a/stormpetrel-proto/src/recovery/congestion.rs b/stormpetrel-proto/src/recovery/congestion.rs
+--- a/stormpetrel-proto/src/recovery/congestion.rs
++++ b/stormpetrel-proto/src/recovery/congestion.rs
+@@ -232,30 +232,7 @@ impl Congestion {
+   /// Restores the state modified by a congestion cut from `kept` while keeping
+   /// the current datagram size and idleness marks intact (RFC 9438 §4.9.2).
+   pub(super) fn take_back(&mut self, kept: &Self) {
+-    match (self, kept) {
+-      (Self::Cubic(cur), Self::Cubic(prev)) => {
+-        let floor = min_window(cur.datagram);
+-        cur.window = prev.window.max(floor);
+-        cur.w_prior = prev.w_prior;
+-        cur.ssthresh = prev.ssthresh;
+-        cur.w_max = prev.w_max;
+-        cur.k_ms = prev.k_ms;
+-        cur.epoch_start = prev.epoch_start;
+-        cur.w_est = prev.w_est;
+-        cur.cubic_rem = prev.cubic_rem;
+-        cur.est_rem = prev.est_rem;
+-        cur.recovery_start = prev.recovery_start;
+-        cur.after_persistent = prev.after_persistent;
+-      }
+-      (Self::NewReno(cur), Self::NewReno(prev)) => {
+-        let floor = min_window(cur.datagram);
+-        cur.window = prev.window.max(floor);
+-        cur.ssthresh = prev.ssthresh;
+-        cur.acked_bytes = prev.acked_bytes;
+-        cur.recovery_start = prev.recovery_start;
+-      }
+-      _ => {}
+-    }
++    *self = *kept;
+   }
+ 
+   #[cfg(feature = "simulation")]

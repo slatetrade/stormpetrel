@@ -1,0 +1,14 @@
+diff --git a/stormpetrel-proto/src/recovery/undo.rs b/stormpetrel-proto/src/recovery/undo.rs
+--- a/stormpetrel-proto/src/recovery/undo.rs
++++ b/stormpetrel-proto/src/recovery/undo.rs
+@@ -228,8 +228,9 @@ impl Undo {
+     self.compact();
++    let back = self.kept.take();
+     Named {
+       wrong,
+       largest,
+-      back: None,
++      back,
+     }
+   }
+ 

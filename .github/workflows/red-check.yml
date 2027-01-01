@@ -1,0 +1,53 @@
+name: Red check (undo)
+
+on:
+  push:
+    branches:
+      - 'try/red-check-*'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  red-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check-test
+      - name: Verify clean head is green and print reordering bar table
+        run: |
+          cargo test -p stormpetrel-proto --all-features --lib -- recovery::tests::undo --nocapture
+      - name: Apply each mistake patch one by one and confirm red
+        shell: bash
+        run: |
+          set -uo pipefail
+          failed=0
+          for patch in red-patches/*.patch; do
+            echo "::group::$patch"
+            git apply "$patch"
+            out=$(mktemp)
+            set +e
+            cargo test -p stormpetrel-proto --lib --no-fail-fast -- recovery::tests::undo --skip under_reordering --skip reordering_bar >"$out" 2>&1
+            rc=$?
+            set -e
+            git apply -R "$patch"
+            if [ "$rc" -eq 0 ]; then
+              echo "::error::$patch STAYED GREEN (no test failed)"
+              failed=1
+            else
+              echo "RED OK ($patch):"
+              grep -E 'test .* FAILED' "$out" || tail -n 30 "$out"
+            fi
+            rm -f "$out"
+            echo "::endgroup::"
+          done
+          exit "$failed"

@@ -272,10 +272,80 @@ impl<T: Copy + Default, A: Allocator> InSpace<T, A> {
   }
 }
 
+/// When packets with an ACK alone have left: one mark for each eighth of a round trip, so that the
+/// time of each of them is known to within that eighth, for two round trips back.
+#[derive(Debug, Clone, Copy)]
+struct QuietMarks {
+  marks: [(u64, Time); 16],
+  len: u8,
+  next: u8,
+}
+
+impl QuietMarks {
+  #[inline]
+  const fn new() -> Self {
+    Self {
+      marks: [(0, Time::from_nanos(0)); 16],
+      len: 0,
+      next: 0,
+    }
+  }
+
+  #[inline]
+  fn clear(&mut self) {
+    self.len = 0;
+    self.next = 0;
+  }
+
+  /// A packet with an ACK alone has left.
+  #[inline]
+  fn note(&mut self, number: u64, now: Time, spacing: Duration) {
+    if self.len > 0 {
+      let last = usize::from(self.next.wrapping_sub(1) & 15);
+      if let Some(&(_, at)) = self.marks.get(last)
+        && now.since(at) < spacing
+      {
+        return;
+      }
+    }
+    let idx = usize::from(self.next & 15);
+    if let Some(slot) = self.marks.get_mut(idx) {
+      *slot = (number, now);
+    }
+    self.next = self.next.wrapping_add(1) & 15;
+    if usize::from(self.len) < self.marks.len() {
+      self.len = self.len.saturating_add(1);
+    }
+  }
+
+  /// The time at which `number` left, or up to one spacing before it. For a number older than all
+  /// marks the time of the oldest one. `None` if there is none.
+  #[inline]
+  fn when(&self, number: u64) -> Option<Time> {
+    let count = usize::from(self.len);
+    if count == 0 {
+      return None;
+    }
+    let mut i = 1usize;
+    while i <= count {
+      let idx = usize::from(self.next.wrapping_sub(i as u8) & 15);
+      if let Some(&(num, at)) = self.marks.get(idx)
+        && num <= number
+      {
+        return Some(at);
+      }
+      i = i.saturating_add(1);
+    }
+    let oldest = usize::from(self.next.wrapping_sub(self.len) & 15);
+    self.marks.get(oldest).map(|&(_, at)| at)
+  }
+}
+
 /// QUIC loss recovery, RTT estimation, ECN validation, congestion control, and
 /// pacing state across all three packet number spaces.
 pub(crate) struct Recovery<T: Copy + Default, A: Allocator = Global> {
   spaces: [InSpace<T, A>; 3],
+  quiet_marks: QuietMarks,
   client: bool,
   datagram: u64,
   peer_max_ack_delay: Duration,
@@ -317,6 +387,7 @@ impl<T: Copy + Default, A: Allocator + Clone> Recovery<T, A> {
         InSpace::new_in(hs_p, hs_i, alloc.clone(), alloc.clone()),
         InSpace::new_in(d_p, d_i, alloc.clone(), alloc),
       ],
+      quiet_marks: QuietMarks::new(),
       client,
       datagram: INITIAL_DATAGRAM,
       peer_max_ack_delay: DEFAULT_PEER_MAX_ACK_DELAY,
@@ -390,6 +461,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.ecn_capable = true;
     self.ecn_validated = false;
     self.ecn_pto_count = 0;
+    self.quiet_marks.clear();
     self.congestion.reset(self.datagram);
     self.pace.reset(self.datagram);
   }
@@ -538,6 +610,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.has_sent = true;
 
     let in_flight = info.eliciting || info.padded;
+    let spacing = duration_from_ns(self.latest_rtt.max(self.smoothed_rtt).as_nanos() >> 3);
     let sp = self.space_mut(space);
     let number = sp.next;
     sp.next = sp.next.saturating_add(1);
@@ -548,6 +621,9 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     let pending_count = sp.pending_items;
     if !in_flight && pending_count == 0 {
       sp.quiet = Some((number, now, info.ecn));
+      if space == Space::Data {
+        self.quiet_marks.note(number, now, spacing);
+      }
       return number;
     }
 
@@ -829,6 +905,10 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       }
       end
     };
+
+    if raised_largest && space == Space::Data && largest_newly_acked_at.is_none() {
+      largest_newly_acked_at = self.quiet_marks.when(ack_largest).map(|at| (at, true));
+    }
 
     if !any_record_acked && !raised_largest {
       return Ok(());
@@ -1327,6 +1407,8 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       sp.largest_acked = None;
       sp.skipped = None;
       self.pto_count = 0;
+    } else {
+      self.quiet_marks.clear();
     }
   }
 
@@ -1368,6 +1450,11 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
   pub(crate) fn check(&self) -> Result<(), Broken> {
     if self.datagram == 0 || self.datagram > u64::from(u16::MAX) {
       return Err(Broken::new("recovery: datagram size out of 1..=65535"));
+    }
+    if usize::from(self.quiet_marks.len) > self.quiet_marks.marks.len()
+      || usize::from(self.quiet_marks.next) >= self.quiet_marks.marks.len()
+    {
+      return Err(Broken::new("recovery: quiet_marks indices out of bounds"));
     }
     self.congestion.check(self.datagram)?;
     if self.has_rtt_sample {
@@ -1489,6 +1576,21 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     h.write_opt_time(self.last_now);
     self.congestion.digest(&mut h);
     self.pace.digest(&mut h);
+    h.write_u8(self.quiet_marks.len);
+    for i in 0..usize::from(self.quiet_marks.len) {
+      let idx = usize::from(
+        self
+          .quiet_marks
+          .next
+          .wrapping_sub(self.quiet_marks.len)
+          .wrapping_add(i as u8)
+          & 15,
+      );
+      if let Some(&(num, at)) = self.quiet_marks.marks.get(idx) {
+        h.write_u64(num);
+        h.write_time(at);
+      }
+    }
     for sp in &self.spaces {
       h.write_u64(sp.packets.len() as u64);
       for idx in 0..sp.packets.len() {

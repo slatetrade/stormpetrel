@@ -314,10 +314,16 @@ impl Iterator for AckRanges<'_> {
           self.state = AckRangesState::Done;
           return None;
         }
-        let (n_gap, gap) = varint::decode(self.raw).ok()?;
-        let after_gap_bytes = self.raw.get(n_gap..)?;
-        let (n_len, range_len) = varint::decode(after_gap_bytes).ok()?;
-        self.raw = after_gap_bytes.get(n_len..).unwrap_or(&[]);
+        let (gap, range_len) = if let [g, l, rest @ ..] = self.raw
+          && (*g | *l) < 0x40
+        {
+          self.raw = rest;
+          (u64::from(*g), u64::from(*l))
+        } else {
+          let gap = take_ack_varint(&mut self.raw)?;
+          let range_len = take_ack_varint(&mut self.raw)?;
+          (gap, range_len)
+        };
         self.remaining = self.remaining.saturating_sub(1);
 
         let largest = prev_smallest.checked_sub(gap)?.checked_sub(2)?;
@@ -343,6 +349,32 @@ impl Iterator for AckRanges<'_> {
       AckRangesState::Done => 0,
     };
     (count, Some(count))
+  }
+}
+
+#[inline]
+fn take_ack_varint(cur: &mut &[u8]) -> Option<u64> {
+  let (&first, rest) = cur.split_first()?;
+  match first >> 6 {
+    0 => {
+      *cur = rest;
+      Some(u64::from(first))
+    }
+    1 => {
+      let (&[b0, b1], rest) = cur.split_first_chunk::<2>()?;
+      *cur = rest;
+      Some(u64::from(u16::from_be_bytes([b0 & 0x3f, b1])))
+    }
+    2 => {
+      let (&[b0, b1, b2, b3], rest) = cur.split_first_chunk::<4>()?;
+      *cur = rest;
+      Some(u64::from(u32::from_be_bytes([b0 & 0x3f, b1, b2, b3])))
+    }
+    _ => {
+      let (&[b0, b1, b2, b3, b4, b5, b6, b7], rest) = cur.split_first_chunk::<8>()?;
+      *cur = rest;
+      Some(u64::from_be_bytes([b0 & 0x3f, b1, b2, b3, b4, b5, b6, b7]))
+    }
   }
 }
 

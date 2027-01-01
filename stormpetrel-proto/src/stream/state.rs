@@ -604,39 +604,28 @@ impl<B, A: Allocator> Streams<B, A> {
       .peer_max_streams
       .uni
       .max(next.initial_max_streams_uni.min(MAX_STREAMS_LIMIT));
-    let mut wake = [NONE; 64];
-    let mut wake_len = 0usize;
-    for (kind, init) in [
-      (
-        StreamKind::LocalBidi,
-        next.initial_max_stream_data_bidi_remote,
-      ),
-      (StreamKind::LocalUni, next.initial_max_stream_data_uni),
-      (
-        StreamKind::PeerBidi,
-        next.initial_max_stream_data_bidi_local,
-      ),
+    for kind in [
+      StreamKind::LocalBidi,
+      StreamKind::LocalUni,
+      StreamKind::PeerBidi,
     ] {
-      let cap = init.min(varint::MAX);
-      if let Some(st) = self.stores.by_kind.get_mut(kind.as_usize()) {
-        st.for_each_mut(|slot, _, e| {
-          if cap > e.peer_max_data {
-            e.peer_max_data = cap;
-            if e.want_stream_room
-              && e.can_accept_send()
-              && e.peer_max_data > e.queued_end
-              && let Some(w) = wake.get_mut(wake_len)
-            {
-              e.want_stream_room = false;
-              *w = make_place(kind, slot);
-              wake_len = wake_len.saturating_add(1);
-            }
-          }
-        });
+      let window = self.initial_send_window(kind);
+      let cap = self
+        .stores
+        .by_kind
+        .get(kind.as_usize())
+        .map_or(0, StreamStore::cap);
+      for slot in 0..u32::try_from(cap).unwrap_or(u32::MAX) {
+        let place = make_place(kind, slot);
+        let Some((_, s)) = self.stores.get_mut(place) else {
+          continue;
+        };
+        s.peer_max_data = s.peer_max_data.max(window);
+        if s.want_stream_room && s.can_accept_send() && s.peer_max_data > s.queued_end {
+          s.want_stream_room = false;
+          self.raise_event(place, EVT_STREAM_ROOM);
+        }
       }
-    }
-    for &p in wake.get(..wake_len).unwrap_or(&[]) {
-      self.raise_event(p, EVT_STREAM_ROOM);
     }
     self.maybe_fire_conn_room();
     self.maybe_fire_local_streams(StreamDir::Bidi);

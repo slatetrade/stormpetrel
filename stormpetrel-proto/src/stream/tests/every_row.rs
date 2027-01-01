@@ -1037,6 +1037,41 @@ fn peer_limits_shrink_is_protocol_violation_and_growth_wakes_room() {
 }
 
 #[test]
+fn peer_limits_wakes_all_hundred_blocked_streams() {
+  let limits = Limits::new().with_max_local_bidi_streams(100);
+  let mut s: Streams<Vec<u8>, Global> = Streams::new_in(true, limits, Global);
+  let remembered = peer_limits_for(65_536, 0, 100, 0, None);
+  s.peer_limits(remembered).unwrap();
+
+  let mut opened = Vec::with_capacity(100);
+  for _ in 0..100 {
+    let id = s.open(StreamDir::Bidi).unwrap();
+    assert_eq!(s.send_room(id).held(), Some(Held::Stream));
+    opened.push(id);
+  }
+
+  let grown = peer_limits_for(65_536, 4_096, 100, 0, None);
+  s.peer_limits(grown).unwrap();
+
+  let events = drain_events(&mut s);
+  assert_eq!(events.len(), 100);
+  let mut woken = std::collections::BTreeSet::new();
+  for ev in events {
+    match ev {
+      StreamEvent::StreamRoom { stream, number } => {
+        assert_eq!(number, None);
+        assert!(woken.insert(stream), "stream {stream} woken more than once");
+      }
+      other => panic!("unexpected event: {other:?}"),
+    }
+  }
+  assert_eq!(woken.len(), 100);
+  for id in opened {
+    assert!(woken.contains(&id), "stream {id} never woken");
+  }
+}
+
+#[test]
 fn peer_control_frames_state_and_stop_sending_idempotence() {
   let limits = Limits::new()
     .with_max_local_bidi_streams(4)

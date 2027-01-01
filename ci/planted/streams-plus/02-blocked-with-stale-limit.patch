@@ -1,0 +1,21 @@
+diff --git a/stormpetrel-proto/src/stream/state.rs b/stormpetrel-proto/src/stream/state.rs
+--- a/stormpetrel-proto/src/stream/state.rs
++++ b/stormpetrel-proto/src/stream/state.rs
+@@ -1445,15 +1445,11 @@ impl<B, A: Allocator> Streams<B, A> {
+             self.drop_stream_ctrl(p, CTRL_STREAM_DATA_BLOCKED);
+             continue;
+           };
+-          if !s.can_accept_send() || s.blocked_at != s.peer_max_data {
+-            #[cfg(feature = "simulation")]
+-            if s.blocked_at != s.peer_max_data {
+-              self.marks |= MARK_STREAMS_PLUS_BLOCKED_DROPPED_STALE;
+-            }
++          if !s.can_accept_send() {
+             self.drop_stream_ctrl(p, CTRL_STREAM_DATA_BLOCKED);
+             continue;
+           }
+-          let Ok(f) = StreamDataBlockedFrame::new(id.get(), s.peer_max_data) else {
++          let Ok(f) = StreamDataBlockedFrame::new(id.get(), s.blocked_at) else {
+             self.drop_stream_ctrl(p, CTRL_STREAM_DATA_BLOCKED);
+             continue;
+           };

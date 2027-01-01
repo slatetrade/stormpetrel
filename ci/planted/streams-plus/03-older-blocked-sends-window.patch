@@ -1,0 +1,21 @@
+diff --git a/stormpetrel-proto/src/stream/state/inbound.rs b/stormpetrel-proto/src/stream/state/inbound.rs
+--- a/stormpetrel-proto/src/stream/state/inbound.rs
++++ b/stormpetrel-proto/src/stream/state/inbound.rs
+@@ -600,7 +600,7 @@ impl<B, A: Allocator> Streams<B, A> {
+ 
+   #[inline]
+   pub(crate) fn handle_data_blocked(&mut self, frame: &DataBlockedFrame) {
+-    if frame.max_data() == self.conn_recv_max_data {
++    if frame.max_data() <= self.conn_recv_max_data {
+       self.force_update_conn_window();
+     }
+   }
+@@ -616,7 +616,7 @@ impl<B, A: Allocator> Streams<B, A> {
+     let matches = self
+       .stores
+       .get(place)
+-      .is_some_and(|(_, s)| frame.max_stream_data() == s.recv_max_data);
++      .is_some_and(|(_, s)| frame.max_stream_data() <= s.recv_max_data);
+     if matches {
+       #[cfg(feature = "simulation")]
+       let before = self.stores.get(place).map_or(0, |(_, s)| s.recv_max_data);

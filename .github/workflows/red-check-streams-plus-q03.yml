@@ -1,0 +1,23 @@
+name: Red check streams-plus Q-03
+
+on:
+  push:
+    branches:
+      - try/red-check-streams-plus-q03
+
+permissions:
+  contents: read
+
+jobs:
+  red-check:
+    name: planted streams-plus
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Verify streams-plus planted mistakes red
+        run: bash ci/planted/run.sh streams-plus

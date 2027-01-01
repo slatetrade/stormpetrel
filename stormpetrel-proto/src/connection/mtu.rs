@@ -264,24 +264,25 @@ impl Mtu {
 
   fn next_probe_size(&self, high: u16, tried_top: bool, tries: u8, top: u16) -> Option<u16> {
     let bounded_high = high.min(top);
-    if bounded_high.saturating_sub(self.size) < MTU_STEP {
+    if self.size >= bounded_high {
       return None;
+    }
+    if !tried_top {
+      return Some(top);
     }
     if tries > 0 && self.probe_size > self.size && self.probe_size <= bounded_high {
       return Some(self.probe_size);
     }
-
-    if !tried_top {
-      Some(top)
+    if bounded_high.saturating_sub(self.size) < MTU_STEP {
+      return None;
+    }
+    let mid = self
+      .size
+      .saturating_add(bounded_high.saturating_sub(self.size) >> 1);
+    if mid > self.size && mid <= bounded_high {
+      Some(mid)
     } else {
-      let mid = self
-        .size
-        .saturating_add(bounded_high.saturating_sub(self.size) >> 1);
-      if mid > self.size && mid <= bounded_high {
-        Some(mid)
-      } else {
-        None
-      }
+      None
     }
   }
 
@@ -410,7 +411,10 @@ impl Mtu {
     let top = self.top();
     match self.phase {
       Phase::Ready => {
-        if self.high.min(top).saturating_sub(self.size) < MTU_STEP {
+        if self
+          .next_probe_size(self.high, self.flag(FLAG_TRIED_TOP), self.tries, top)
+          .is_none()
+        {
           self.phase = Phase::Done;
           self.wait_until = now.saturating_add(MTU_AGAIN);
         }

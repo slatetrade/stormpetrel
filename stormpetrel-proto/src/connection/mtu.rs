@@ -575,32 +575,69 @@ impl Mtu {
       return;
     }
 
-    // Four bursts already held: replace a non-suspicious slot if one exists,
-    // otherwise replace the oldest burst (all four are already suspicious).
-    let mut replace_idx = 0usize;
-    let mut oldest_time = self.burst_begun.first().copied().unwrap_or(at);
+    // Fifth burst: first forget all bursts that are no longer suspicious.
+    self.prune_non_suspicious_bursts();
+    let kept = usize::from(self.burst_len).min(TRACK_CAP);
+    if kept < TRACK_CAP {
+      if let Some(dst) = self.burst_begun.get_mut(kept) {
+        *dst = at;
+      }
+      if let Some(dst) = self.burst_last.get_mut(kept) {
+        *dst = number;
+      }
+      if let Some(dst) = self.burst_least.get_mut(kept) {
+        *dst = size;
+      }
+      self.burst_len = kept.saturating_add(1) as u8;
+      return;
+    }
+
+    // Four suspicious bursts remain: among the five (including the newcomer),
+    // drop the one with the smallest `least`, tie-breaking by smallest `last`.
+    let mut drop_idx: Option<usize> = None;
+    let mut min_least = size;
+    let mut min_last = number;
     let mut k = 0usize;
     while k < TRACK_CAP {
-      if !self.is_burst_suspicious(k) {
-        replace_idx = k;
-        break;
-      }
-      if let Some(&t) = self.burst_begun.get(k)
-        && t < oldest_time
+      if let (Some(&bl), Some(&bs)) = (self.burst_last.get(k), self.burst_least.get(k))
+        && (bs < min_least || (bs == min_least && bl < min_last))
       {
-        oldest_time = t;
-        replace_idx = k;
+        min_least = bs;
+        min_last = bl;
+        drop_idx = Some(k);
       }
       k = k.saturating_add(1);
     }
-    if let Some(dst) = self.burst_begun.get_mut(replace_idx) {
-      *dst = at;
-    }
-    if let Some(dst) = self.burst_last.get_mut(replace_idx) {
-      *dst = number;
-    }
-    if let Some(dst) = self.burst_least.get_mut(replace_idx) {
-      *dst = size;
+    if let Some(idx) = drop_idx {
+      let mut j = idx;
+      while j.saturating_add(1) < TRACK_CAP {
+        let next = j.saturating_add(1);
+        if let Some(&b) = self.burst_begun.get(next)
+          && let Some(dst) = self.burst_begun.get_mut(j)
+        {
+          *dst = b;
+        }
+        if let Some(&l) = self.burst_last.get(next)
+          && let Some(dst) = self.burst_last.get_mut(j)
+        {
+          *dst = l;
+        }
+        if let Some(&s) = self.burst_least.get(next)
+          && let Some(dst) = self.burst_least.get_mut(j)
+        {
+          *dst = s;
+        }
+        j = next;
+      }
+      if let Some(dst) = self.burst_begun.get_mut(TRACK_CAP - 1) {
+        *dst = at;
+      }
+      if let Some(dst) = self.burst_last.get_mut(TRACK_CAP - 1) {
+        *dst = number;
+      }
+      if let Some(dst) = self.burst_least.get_mut(TRACK_CAP - 1) {
+        *dst = size;
+      }
     }
   }
 

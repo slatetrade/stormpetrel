@@ -306,13 +306,18 @@ impl Ids {
       return Err(TransportError::ProtocolViolation);
     }
 
+    #[cfg(test)]
+    let accept_unsent = self.has_planted(Planted::AcceptRetireNeverSent);
+    #[cfg(not(test))]
+    let accept_unsent = false;
+
+    #[cfg(test)]
+    let resend_after_retire = self.has_planted(Planted::ResendRetiredOnLoss);
+    #[cfg(not(test))]
+    let resend_after_retire = false;
+
     for slot in &mut self.ours {
       if slot.state != OurState::Empty && slot.number == number {
-        #[cfg(test)]
-        let accept_unsent = self.has_planted(Planted::AcceptRetireNeverSent);
-        #[cfg(not(test))]
-        let accept_unsent = false;
-
         if slot.state == OurState::New && !accept_unsent {
           self.mark(MARK_IDS_PROTOCOL_VIOLATION_BIT);
           return Err(TransportError::ProtocolViolation);
@@ -322,11 +327,6 @@ impl Ids {
           return Err(TransportError::ProtocolViolation);
         }
         let retired_id = slot.id;
-        #[cfg(test)]
-        let resend_after_retire = self.has_planted(Planted::ResendRetiredOnLoss);
-        #[cfg(not(test))]
-        let resend_after_retire = false;
-
         if !resend_after_retire {
           *slot = OurSlot::EMPTY;
         }

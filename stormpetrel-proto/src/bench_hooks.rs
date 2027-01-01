@@ -6,6 +6,7 @@ use std::{alloc::Global, vec::Vec};
 
 use crate::{
   cid::ConnectionId,
+  endpoint::nobody::{Nobody, RESET_EVERY, destination},
   frame::{AckFrame, AckRange, Frame, StreamDir, StreamFrame, decode_frame, encode_ack},
   keys::{
     hollow::{Hollow, HollowKeys},
@@ -483,5 +484,91 @@ impl BenchKeys {
       packet,
     );
     opened.map_or(0, |opened| opened.payload().len())
+  }
+}
+
+/// Zero-allocation stranger-datagram benchmark harness (`Nobody::answer` and `destination`).
+pub struct BenchNobody {
+  nobody: Nobody,
+  now_ns: u64,
+  short_pkt: [u8; 64],
+  long_pkt: [u8; 64],
+  out: [u8; 128],
+}
+
+impl Default for BenchNobody {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl BenchNobody {
+  /// Constructs prebuilt short-header and long-header datagrams with 8-byte CIDs.
+  pub fn new() -> Self {
+    let mut short_pkt = [0x5au8; 64];
+    if let Some(b) = short_pkt.first_mut() {
+      *b = 0x41;
+    }
+    let mut long_pkt = [0x3cu8; 64];
+    if let Some(hdr) = long_pkt.get_mut(..6) {
+      hdr.copy_from_slice(&[0xc0, 0, 0, 0, 1, 8]);
+    }
+    if let Some(b) = long_pkt.get_mut(14) {
+      *b = 8;
+    }
+    Self {
+      nobody: Nobody::new(),
+      now_ns: 0,
+      short_pkt,
+      long_pkt,
+      out: [0u8; 128],
+    }
+  }
+
+  /// Writes `n` stateless resets paced `RESET_EVERY` apart over `Hollow` crypto.
+  #[inline]
+  pub fn run_resets(&mut self, n: usize) -> usize {
+    let step = RESET_EVERY.as_nanos() as u64;
+    let mut total = 0usize;
+    let mut s = 0x42u8;
+    for _ in 0..n {
+      let now = Time::from_nanos(self.now_ns);
+      self.now_ns = self.now_ns.saturating_add(step);
+      let written = self.nobody.answer(
+        now,
+        &self.short_pkt,
+        8,
+        &Hollow,
+        |buf| {
+          for b in buf.iter_mut() {
+            s = s.wrapping_add(1);
+            *b = s;
+          }
+        },
+        &mut self.out,
+      );
+      total = total.wrapping_add(written);
+    }
+    total
+  }
+
+  /// Extracts destination connection IDs `n` times, alternating short and long headers.
+  #[inline]
+  pub fn run_destination(&self, n: usize) -> usize {
+    let mut total = 0usize;
+    for i in 0..n {
+      let dgram: &[u8] = if (i & 1) == 0 {
+        &self.short_pkt
+      } else {
+        &self.long_pkt
+      };
+      if let Some(cid) = destination(dgram, 8) {
+        total = total
+          .wrapping_add(cid.len())
+          .wrapping_add(usize::from(cid.first().copied().unwrap_or(0)));
+      }
+    }
+    total
   }
 }

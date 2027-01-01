@@ -2284,3 +2284,81 @@ fn peer_limits_walks_live_streams_not_configured_cap() {
   #[cfg(feature = "simulation")]
   s.check().unwrap();
 }
+
+#[test]
+fn stop_sending_after_fin_acked_while_earlier_octets_unacked_resets_stream() {
+  let limits = Limits::new().with_max_local_bidi_streams(4);
+  let mut s: Streams<Vec<u8>, Global> = Streams::with_reserved(true, limits, Global).unwrap();
+  s.peer_limits(peer_limits_for(65_536, 16_384, 4, 4, None))
+    .unwrap();
+  let id = s.open(StreamDir::Bidi).unwrap();
+  s.attach(id, 42);
+  s.send(id, vec![0xab; 2_000]).unwrap();
+  s.finish(id).unwrap();
+
+  // Packet 1 carries [0..1_100); packet 2 carries [1_100..2_000) + FIN.
+  let mut items1 = Vec::new();
+  let mut out1 = [0u8; 1_104];
+  assert!(
+    s.write_new(Level::Data, &mut out1, |it| {
+      items1.push(it);
+      true
+    }) > 0
+  );
+  let mut items2 = Vec::new();
+  let mut out2 = [0u8; 1_106];
+  assert!(
+    s.write_new(Level::Data, &mut out2, |it| {
+      items2.push(it);
+      true
+    }) > 0
+  );
+  assert!(matches!(items2.last(), Some(Item::End(_))));
+
+  // Acknowledge packet 2 (including FIN) while packet 1's octets remain open.
+  for &it in &items2 {
+    s.settle(it, Fate::Acked);
+  }
+  assert!(drain_events(&mut s).is_empty());
+
+  // STOP_SENDING arrives: send_ended is still false, so RESET_STREAM must go
+  // out and Stopped must fire for the application.
+  s.handle_stop_sending(&StopSendingFrame::new(id.get(), 0x77).unwrap())
+    .unwrap();
+  assert_eq!(
+    drain_events(&mut s),
+    vec![StreamEvent::Stopped {
+      stream: id,
+      number: Some(42),
+      code: 0x77,
+    }]
+  );
+  let mut ctrl = [0u8; 64];
+  let mut ctrl_items = Vec::new();
+  let n = s.write_control(&mut ctrl, |it| {
+    ctrl_items.push(it);
+    true
+  });
+  let frames: Vec<Frame<'_>> = decode_payload(&ctrl[..n])
+    .unwrap()
+    .map(|r| r.unwrap())
+    .collect();
+  assert_eq!(
+    frames,
+    vec![Frame::ResetStream(
+      ResetStreamFrame::new(id.get(), 0x77, 2_000).unwrap()
+    )]
+  );
+
+  // Losing packet 1's octets after STOP_SENDING must not retransmit them.
+  for &it in &items1 {
+    s.settle(it, Fate::Lost);
+  }
+  assert!(!s.has_waiting(Level::Data));
+  for &it in &ctrl_items {
+    s.settle(it, Fate::Acked);
+  }
+  assert_eq!(s.live_chunks(), 0);
+  #[cfg(feature = "simulation")]
+  s.check().unwrap();
+}

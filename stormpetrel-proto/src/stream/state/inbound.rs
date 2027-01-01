@@ -495,7 +495,7 @@ impl<B, A: Allocator> Streams<B, A> {
     let eligible = self
       .stores
       .get(place)
-      .is_some_and(|(_, s)| !s.send_ended && !s.end_acked && s.reset_code.is_none());
+      .is_some_and(|(_, s)| !s.send_ended && s.reset_code.is_none());
     if eligible && self.reset_place(place, frame.error_code()) {
       if let Some((_, s)) = self.stores.get_mut(place) {
         s.stopped_code = frame.error_code();

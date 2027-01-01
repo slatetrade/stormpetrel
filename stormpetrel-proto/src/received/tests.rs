@@ -514,3 +514,26 @@ fn evicted_33rd_range_keeps_settled_and_unsent_at_or_above_floor() {
   #[cfg(feature = "simulation")]
   rx2.check().unwrap();
 }
+
+#[test]
+fn ack_acked_clamps_settled_to_largest_seen_plus_one() {
+  let mut empty = Received::new(Space::Data);
+  empty.ack_acked(0);
+  empty.ack_acked(u64::MAX);
+  assert_eq!(empty.largest_seen(), None);
+  assert_eq!(empty.settled(), 0);
+  #[cfg(feature = "simulation")]
+  empty.check().unwrap();
+
+  let t0 = Time::from_nanos(10_000_000);
+  let mut rx = Received::new(Space::Data);
+  let mut buf = [0u8; 64];
+  assert!(rx.insert(t0, 5, true, EcnCodepoint::NotEct));
+  assert!(rx.write(t0, 64, &mut buf).is_some());
+  rx.ack_acked(10);
+  assert_eq!(rx.settled(), 6);
+  rx.ack_acked(u64::MAX);
+  assert_eq!(rx.settled(), 6);
+  #[cfg(feature = "simulation")]
+  rx.check().unwrap();
+}

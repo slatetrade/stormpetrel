@@ -615,7 +615,11 @@ impl Received {
   /// again (RFC 9000 §13.2.4) while keeping stored ranges for duplicate
   /// suppression across slower paths (RFC 9000 §12.3).
   pub(crate) fn ack_acked(&mut self, largest: u64) {
-    self.settled = self.settled.max(largest.saturating_add(1)).min(self.unsent);
+    let Some(seen) = self.largest_seen else {
+      return;
+    };
+    let cap = self.unsent.min(seen.saturating_add(1));
+    self.settled = self.settled.max(largest.saturating_add(1)).min(cap);
   }
 
   /// Verifies all internal invariants of `Received`.

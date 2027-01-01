@@ -1,4 +1,4 @@
-use super::super::super::{Fate, Owed, View, congestion::Cubic};
+use super::super::super::{Fate, Owed, View};
 use super::super::{collect_fates, ms, pkt};
 use super::{ack_ranges_at, confirmed_view, establish_rtt, rec_with, unconfirmed_view};
 use crate::{

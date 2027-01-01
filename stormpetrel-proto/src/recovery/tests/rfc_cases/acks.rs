@@ -1,4 +1,4 @@
-use super::super::super::{Fate, Recovery, Room, congestion::Cubic};
+use super::super::super::{Fate, Recovery, Room};
 use super::super::{MS, Rng, US, collect_fates, decode_ack_buf, ms, pkt};
 use super::{
   ack_ranges_at, confirmed_view, decode_received_ack, ecn_pkt, encode_ack_with_delay,

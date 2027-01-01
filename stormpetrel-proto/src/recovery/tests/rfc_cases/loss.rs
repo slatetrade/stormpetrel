@@ -1,5 +1,5 @@
 use super::super::super::{
-  Fate, INITIAL_DATAGRAM, INITIAL_RTT, INITIAL_RTT_VAR, Owed, Recovery, Sent, congestion::Cubic,
+  Fate, INITIAL_DATAGRAM, INITIAL_RTT, INITIAL_RTT_VAR, Owed, Recovery, Sent,
 };
 use super::super::{Rng, collect_fates, ms, pkt};
 use super::{

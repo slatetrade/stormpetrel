@@ -1435,7 +1435,7 @@ fn ack_in_discarded_space_changes_nothing() {
   };
   let due = rec.deadline(&view_before).expect("PTO deadline must exist");
   let owed = rec.handle_deadline(due, &view_before, |_, _| {});
-  assert!(owed.is_some());
+  assert!(!owed.is_empty());
   assert!(rec.pto_count() > 0);
 
   // Discard both Initial and Handshake spaces.

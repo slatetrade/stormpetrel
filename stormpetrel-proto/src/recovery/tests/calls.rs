@@ -1409,3 +1409,96 @@ fn disjoint_ack_window_boundary_and_cubic_long_idle() {
 fn max_memory_item_budget_constant_is_16_octets() {
   assert_eq!(MAX_ITEM_BYTES, 16);
 }
+
+#[test]
+fn ack_in_discarded_space_changes_nothing() {
+  let mut rec = new_rec(true, Limits::new());
+  let t0 = Time::from_nanos(10 * MS);
+  let t1 = Time::from_nanos(20 * MS);
+
+  // Send two packets in Initial and two in Handshake so `next == 2` and `handshake_acked == false`.
+  for sp in [Space::Initial, Space::Handshake] {
+    assert!(rec.item(sp, 1));
+    assert_eq!(rec.sent(t0, sp, pkt(1_200, true)), 0);
+    assert!(rec.item(sp, 2));
+    assert_eq!(rec.sent(t1, sp, pkt(1_200, true)), 1);
+  }
+
+  // Expire PTO once so `pto_count > 0` (observable through `pto_count()` and deadline backoff).
+  let view_before = View {
+    client: true,
+    confirmed: false,
+    keys: [true, true, false],
+    waiting: [None, None],
+    heard: t1,
+    may_send: true,
+  };
+  let due = rec.deadline(&view_before).expect("PTO deadline must exist");
+  let owed = rec.handle_deadline(due, &view_before, |_, _| {});
+  assert!(owed.is_some());
+  assert!(rec.pto_count() > 0);
+
+  // Discard both Initial and Handshake spaces.
+  rec.discard(Space::Initial, |_, _| {});
+  rec.discard(Space::Handshake, |_, _| {});
+  assert_eq!(rec.largest_acked(Space::Initial), None);
+  assert_eq!(rec.largest_acked(Space::Handshake), None);
+
+  let pto_before = rec.pto_count();
+  let rtt_before = rec.rtt();
+  let min_rtt_before = rec.min_rtt();
+  let latest_before = rec.latest_rtt();
+  let view_after = View {
+    client: true,
+    confirmed: false,
+    keys: [false, false, true],
+    waiting: [None, None],
+    heard: due,
+    may_send: true,
+  };
+  // Put one Data packet in flight so deadline backoff stays observable too.
+  let t_data = due.saturating_add(Duration::from_millis(5));
+  let _ = rec.sent(t_data, Space::Data, pkt(1_200, true));
+  let deadline_before = rec.deadline(&view_after);
+  #[cfg(feature = "simulation")]
+  let digest_before = rec.digest();
+
+  let ack0 = encode_ack_buf(&[(0, 0)], None);
+  let ack_time = t_data.saturating_add(Duration::from_millis(50));
+  for sp in [Space::Initial, Space::Handshake] {
+    rec
+      .handle_ack(
+        ack_time,
+        sp,
+        &decode_ack_buf(&ack0),
+        Duration::ZERO,
+        false,
+        |item, fate| panic!("must not settle discarded space {sp:?}: {item:?} {fate:?}"),
+      )
+      .unwrap();
+    assert_eq!(rec.largest_acked(sp), None);
+  }
+
+  assert_eq!(rec.pto_count(), pto_before);
+  assert_eq!(rec.rtt(), rtt_before);
+  assert_eq!(rec.min_rtt(), min_rtt_before);
+  assert_eq!(rec.latest_rtt(), latest_before);
+  assert_eq!(rec.deadline(&view_after), deadline_before);
+  #[cfg(feature = "simulation")]
+  assert_eq!(rec.digest(), digest_before);
+
+  // Confirm `handshake_acked` remained `false`: acknowledging a Data packet while
+  // unconfirmed must NOT reset `pto_count` on a client unless Handshake was acked.
+  let ack_data = encode_ack_buf(&[(0, 0)], None);
+  rec
+    .handle_ack(
+      ack_time.saturating_add(Duration::from_millis(10)),
+      Space::Data,
+      &decode_ack_buf(&ack_data),
+      Duration::ZERO,
+      false,
+      |_, _| {},
+    )
+    .unwrap();
+  assert_eq!(rec.pto_count(), pto_before);
+}

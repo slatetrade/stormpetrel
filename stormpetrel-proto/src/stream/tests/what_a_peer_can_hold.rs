@@ -286,6 +286,7 @@ fn taken_at_once_holds_one_block() {
   assert_eq!(taken, packets * payload.len());
   assert_eq!(s.live_stream_blocks(), 0);
   assert_eq!(s.live_rows(), 0);
+  assert_eq!(recv::FIRST, 1);
   assert!(
     s.recv_blocks_capacity() <= recv::FIRST,
     "blocks capacity grew to {} past first step {}",

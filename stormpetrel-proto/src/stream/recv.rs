@@ -14,7 +14,7 @@ pub(crate) const BLOCK_SIZE: usize = 4_096;
 pub(crate) const BLOCK_SHIFT: u32 = 12;
 pub(crate) const BLOCK_MASK: u64 = (BLOCK_SIZE as u64) - 1;
 const BLOCK_WORDS: usize = 64;
-pub(crate) const FIRST: usize = 4;
+pub(crate) const FIRST: usize = 1;
 
 /// What the frames of one packet need, counted up while the connection asks for each of them. Each
 /// packet begins with a new one: most frames are taken at once and leave unused what was counted

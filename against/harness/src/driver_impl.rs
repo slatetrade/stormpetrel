@@ -322,7 +322,7 @@ impl ExchangesApp {
     }
   }
 
-  fn client_on_event(&mut self, conn: &mut qp::Connection, ev: qp::Event) {
+  fn client_on_event(&mut self, conn: &mut qp::Connection, ev: qp::Event) -> bool {
     if let qp::Event::Stream(qp::StreamEvent::Readable { id }) = ev {
       if let Ok(mut chunks) = conn.recv_stream(id).read(true) {
         let mut fin = false;
@@ -345,27 +345,29 @@ impl ExchangesApp {
           let got = self.client_rx.remove(&id).unwrap_or(0);
           assert_eq!(got, self.resp_buf.len());
           self.completed += 1;
+          return true;
         }
       }
     }
+    false
   }
 
-  fn server_on_event(&mut self, conn: &mut qp::Connection, ev: qp::Event) {
+  fn server_on_event(&mut self, conn: &mut qp::Connection, ev: qp::Event) -> bool {
     match ev {
       qp::Event::Stream(qp::StreamEvent::Opened { dir: qp::Dir::Bi }) => {
+        let mut ready = false;
         while let Some(id) = conn.streams().accept(qp::Dir::Bi) {
           self.server_rx.insert(id, 0);
-          self.server_drain(conn, id);
+          ready |= self.server_drain(conn, id);
         }
+        ready
       }
-      qp::Event::Stream(qp::StreamEvent::Readable { id }) => {
-        self.server_drain(conn, id);
-      }
-      _ => {}
+      qp::Event::Stream(qp::StreamEvent::Readable { id }) => self.server_drain(conn, id),
+      _ => false,
     }
   }
 
-  fn server_drain(&mut self, conn: &mut qp::Connection, id: qp::StreamId) {
+  fn server_drain(&mut self, conn: &mut qp::Connection, id: qp::StreamId) -> bool {
     if let Ok(mut chunks) = conn.recv_stream(id).read(true) {
       let mut fin = false;
       loop {
@@ -387,8 +389,10 @@ impl ExchangesApp {
         let got = self.server_rx.remove(&id).unwrap_or(0);
         assert_eq!(got, self.req_buf.len());
         self.server_pending_tx.push_back((id, 0));
+        return true;
       }
     }
+    false
   }
 
   fn server_drive(&mut self, conn: &mut qp::Connection) {
@@ -593,23 +597,23 @@ impl App {
 }
 
 #[inline(never)]
+fn client_drive_step(conn: &mut qp::Connection, app: &mut App) {
+  counting::in_bucket(Bucket::Client, || match app {
+    App::Bulk(b) => b.client_drive(conn),
+    App::Exchanges(e) => e.client_drive(conn),
+    App::Streams1000(s) => s.client_drive(conn),
+    App::Datagrams(d) => d.client_drive(conn),
+    App::Handshake { .. } => {}
+  });
+}
+
+#[inline(never)]
 fn client_send_step(
   conn: &mut qp::Connection,
-  app: &mut App,
   now: Instant,
   tx_buf: &mut Vec<u8>,
-  ready: bool,
 ) -> Option<qp::Transmit> {
   counting::in_bucket(Bucket::Client, || {
-    if ready {
-      match app {
-        App::Bulk(b) => b.client_drive(conn),
-        App::Exchanges(e) => e.client_drive(conn),
-        App::Streams1000(s) => s.client_drive(conn),
-        App::Datagrams(d) => d.client_drive(conn),
-        App::Handshake { .. } => {}
-      }
-    }
     tx_buf.clear();
     conn.poll_transmit(now, 1, tx_buf)
   })
@@ -628,6 +632,7 @@ fn client_recv_step(
   resp_buf: &mut Vec<u8>,
   client_connected: &mut bool,
   server_connected: bool,
+  client_needs_drive: &mut bool,
 ) -> Option<qp::Transmit> {
   counting::in_bucket(Bucket::Client, || {
     let data = BytesMut::from(raw);
@@ -659,9 +664,14 @@ fn client_recv_step(
           }
         }
         qp::Event::ConnectionLost { reason } => panic!("client connection lost: {reason:?}"),
+        qp::Event::Stream(qp::StreamEvent::Writable { .. } | qp::StreamEvent::Available { .. }) => {
+          *client_needs_drive = true;
+        }
         other => {
-          if let App::Exchanges(e) = app {
-            e.client_on_event(conn, other);
+          if let App::Exchanges(e) = app
+            && e.client_on_event(conn, other)
+          {
+            *client_needs_drive = true;
           }
         }
       }
@@ -676,16 +686,21 @@ fn client_recv_step(
 }
 
 #[inline(never)]
-fn server_send_step(
-  conn: &mut qp::Connection,
-  app: &mut App,
-  now: Instant,
-  tx_buf: &mut Vec<u8>,
-) -> Option<qp::Transmit> {
+fn server_drive_step(conn: &mut qp::Connection, app: &mut App) {
   counting::in_bucket(Bucket::Server, || {
     if let App::Exchanges(e) = app {
       e.server_drive(conn);
     }
+  });
+}
+
+#[inline(never)]
+fn server_send_step(
+  conn: &mut qp::Connection,
+  now: Instant,
+  tx_buf: &mut Vec<u8>,
+) -> Option<qp::Transmit> {
+  counting::in_bucket(Bucket::Server, || {
     tx_buf.clear();
     conn.poll_transmit(now, 1, tx_buf)
   })
@@ -702,6 +717,7 @@ fn server_recv_step(
   raw: &[u8],
   resp_buf: &mut Vec<u8>,
   server_connected: &mut bool,
+  server_needs_drive: &mut bool,
 ) -> Option<qp::Transmit> {
   counting::in_bucket(Bucket::Server, || {
     let data = BytesMut::from(raw);
@@ -746,9 +762,18 @@ fn server_recv_step(
               d.server_drain(sc);
             }
           }
+          qp::Event::Stream(
+            qp::StreamEvent::Writable { .. } | qp::StreamEvent::Available { .. },
+          ) => {
+            *server_needs_drive = true;
+          }
           other => match app {
             App::Bulk(b) => b.server_on_event(sc, other),
-            App::Exchanges(e) => e.server_on_event(sc, other),
+            App::Exchanges(e) => {
+              if e.server_on_event(sc, other) {
+                *server_needs_drive = true;
+              }
+            }
             App::Streams1000(s) => s.server_on_event(sc, other),
             App::Datagrams(_) | App::Handshake { .. } => {}
           },
@@ -965,6 +990,8 @@ pub fn run(engine: &'static str, row: Row) -> Metrics {
   let mut client_connected = false;
   let mut server_connected = false;
   let mut post_hs_armed = false;
+  let mut client_needs_drive = false;
+  let mut server_needs_drive = false;
 
   let mut c_tx_buf = Vec::with_capacity(2_048);
   let mut s_tx_buf = Vec::with_capacity(2_048);
@@ -979,26 +1006,51 @@ pub fn run(engine: &'static str, row: Row) -> Metrics {
   while !app.is_done() && line.now() < max_sim {
     let now = base + line.now();
 
-    // Drive client sends.
+    // Drive client sends: feed application once in front of the transmit loop,
+    // then poll_transmit alone inside the loop.
     let app_ready = client_connected && server_connected;
     if app_ready && !post_hs_armed {
       counting::arm_post_handshake();
       post_hs_armed = true;
+      client_needs_drive = true;
     }
-    while let Some(tx) = client_send_step(&mut c_conn, &mut app, now, &mut c_tx_buf, app_ready) {
-      c_tx += 1;
-      line.send(
-        client_addr,
-        tx.destination,
-        ecn_to_bits(tx.ecn),
-        tx.segment_size,
-        &c_tx_buf[..tx.size],
-      );
+    loop {
+      if app_ready && client_needs_drive {
+        client_needs_drive = false;
+        client_drive_step(&mut c_conn, &mut app);
+      }
+      let mut sent_any = false;
+      while let Some(tx) = client_send_step(&mut c_conn, now, &mut c_tx_buf) {
+        sent_any = true;
+        c_tx += 1;
+        line.send(
+          client_addr,
+          tx.destination,
+          ecn_to_bits(tx.ecn),
+          tx.segment_size,
+          &c_tx_buf[..tx.size],
+        );
+      }
+      if app_ready
+        && sent_any
+        && let App::Datagrams(d) = &app
+        && d.sent < d.target
+      {
+        client_needs_drive = true;
+        if c_conn.datagrams().send_buffer_space() >= 3 * 1024 * 1024 {
+          continue;
+        }
+      }
+      break;
     }
 
     // Drive server sends.
     if let Some((_, sc)) = server_slot.as_mut() {
-      while let Some(tx) = server_send_step(sc, &mut app, now, &mut s_tx_buf) {
+      if server_needs_drive {
+        server_needs_drive = false;
+        server_drive_step(sc, &mut app);
+      }
+      while let Some(tx) = server_send_step(sc, now, &mut s_tx_buf) {
         s_tx += 1;
         line.send(
           server_addr,
@@ -1060,6 +1112,7 @@ pub fn run(engine: &'static str, row: Row) -> Metrics {
           arr.data(),
           &mut resp_buf,
           &mut server_connected,
+          &mut server_needs_drive,
         ) {
           s_tx += 1;
           line.send(
@@ -1084,6 +1137,7 @@ pub fn run(engine: &'static str, row: Row) -> Metrics {
           &mut resp_buf,
           &mut client_connected,
           server_connected,
+          &mut client_needs_drive,
         ) {
           c_tx += 1;
           line.send(

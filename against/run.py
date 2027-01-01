@@ -48,11 +48,18 @@ def parse_callgrind_summary_ir(path):
 def parse_per_end_ir(callgrind_out):
     """Extract inclusive Ir for client/server send/recv wrappers via callgrind_annotate."""
     out = run_cmd(["callgrind_annotate", "--inclusive=yes", "--threshold=100", callgrind_out])
-    wanted = ("client_send_step", "client_recv_step", "server_send_step", "server_recv_step")
+    wanted = (
+        "client_drive_step",
+        "client_send_step",
+        "client_recv_step",
+        "server_drive_step",
+        "server_send_step",
+        "server_recv_step",
+    )
     found = {k: 0 for k in wanted}
     # Matches both demangled (`::client_send_step`) and mangled (`16client_send_step`) symbols.
     line_re = re.compile(
-        r"^\s*([0-9,]+)\s+\([^)]+\)\s+.*(client_send_step|client_recv_step|server_send_step|server_recv_step)"
+        r"^\s*([0-9,]+)\s+\([^)]+\)\s+.*(client_drive_step|client_send_step|client_recv_step|server_drive_step|server_send_step|server_recv_step)"
     )
     for line in out.splitlines():
         m = line_re.match(line)
@@ -279,7 +286,7 @@ def main():
                 m = data["conn"][row][eng]
                 m["total_ir"] = total_ir
                 m["client_tx_ir_per_dg"] = (
-                    per_end["client_send_step"] / m["client_tx_datagrams"]
+                    (per_end["client_drive_step"] + per_end["client_send_step"]) / m["client_tx_datagrams"]
                     if m["client_tx_datagrams"] > 0
                     else 0.0
                 )
@@ -289,7 +296,7 @@ def main():
                     else 0.0
                 )
                 m["server_tx_ir_per_dg"] = (
-                    per_end["server_send_step"] / m["server_tx_datagrams"]
+                    (per_end["server_drive_step"] + per_end["server_send_step"]) / m["server_tx_datagrams"]
                     if m["server_tx_datagrams"] > 0
                     else 0.0
                 )

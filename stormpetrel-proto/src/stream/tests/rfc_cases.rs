@@ -798,7 +798,7 @@ fn peer_bidi_reset_replenishes_only_after_both_halves_end_and_release() {
 #[test]
 fn peer_uni_replenishment_on_completion_and_local_stream_no_refill() {
   let limits = Limits::new()
-    .with_max_local_uni_streams(2)
+    .with_max_local_uni_streams(4)
     .with_max_peer_uni_streams(2);
   let (mut cli, mut srv) = make_pair(limits);
 
@@ -2856,14 +2856,14 @@ fn non_overlapping_and_overlapping_ooo_fc_counts_highest_offset_only() {
   let mut srv: Streams<Vec<u8>, Global> =
     Streams::with_reserved(false, Limits::new(), Global).unwrap();
 
-  // Stream 0: non-overlapping out-of-order [5..10) charges 10; filling [0..5) charges 0 more.
+  // Stream 0: non-overlapping out-of-order [5..10) with FIN charges 10; filling [0..5) charges 0 more.
   let s0 = StreamId::new(0).unwrap();
   srv
-    .receive(&StreamFrame::new(0, 5, b"56789", false).unwrap(), |_| 0)
+    .receive(&StreamFrame::new(0, 5, b"56789", true).unwrap(), |_| 0)
     .unwrap();
   assert_eq!(srv.conn_recv_highest(), 10);
   srv
-    .receive(&StreamFrame::new(0, 0, b"01234", true).unwrap(), |_| 0)
+    .receive(&StreamFrame::new(0, 0, b"01234", false).unwrap(), |_| 0)
     .unwrap();
   assert_eq!(srv.conn_recv_highest(), 10);
   assert_eq!(
@@ -4608,8 +4608,9 @@ fn local_stop_emits_stop_sending_peer_reports_first_code_once() {
 
   assert!(srv.stop(id, 21));
   assert!(srv.read(id).is_none());
-  let (stop_wire, _) = take_control(&mut srv);
+  let (stop_wire, stop_it) = take_control(&mut srv);
   deliver_payload(&mut cli, Level::Data, &stop_wire, |_, _, _, _| 0, |_, _| 0).unwrap();
+  srv.settle(stop_it[0], Fate::Acked);
   // Duplicate STOP_SENDING with a different code is ignored on peer.
   cli
     .handle_stop_sending(&StopSendingFrame::new(id.get(), 99).unwrap())

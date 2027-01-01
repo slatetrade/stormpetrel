@@ -896,15 +896,12 @@ impl<B, A: Allocator> Streams<B, A> {
     self.next_local_seq = ByDir::new(0, 0);
     self.next_peer_seq = ByDir::new(0, 0);
     self.peer_gone = ByDir::new(0, 0);
-    for dir in [StreamDir::Bidi, StreamDir::Uni] {
-      let init = *peer_open.get(dir);
-      let allowed = *self.peer_max_open.get(dir);
-      *self.peer_advertised_streams.get_mut(dir) = init.max(allowed);
-      if allowed > init {
-        let _ = self.control.ensure_places(1);
-        let _ = self.control.push_streams(dir);
-      }
-    }
+    debug_assert!(
+      *self.peer_max_open.get(StreamDir::Bidi) <= *peer_open.get(StreamDir::Bidi)
+        && *self.peer_max_open.get(StreamDir::Uni) <= *peer_open.get(StreamDir::Uni),
+      "peer_max_open must never exceed transport parameter initial limits"
+    );
+    self.peer_advertised_streams = peer_open;
     self.conn_recv_max_data = self.limits.connection_window();
     self.conn_recv_highest = 0;
     self.conn_recv_consumed = 0;

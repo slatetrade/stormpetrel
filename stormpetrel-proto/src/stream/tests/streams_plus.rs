@@ -712,7 +712,7 @@ fn open_sends_tracks_all_send_halves_without_walk() {
 // ── begin_again keeps set_peer_streams (Mistake 6, RS-009) ───────────────────
 
 #[test]
-fn begin_again_preserves_set_peer_streams_limit() {
+fn begin_again_keeps_a_lower_number_of_streams() {
   let limits = Limits::new()
     .with_max_peer_bidi_streams(10)
     .with_max_peer_uni_streams(10);
@@ -723,33 +723,13 @@ fn begin_again_preserves_set_peer_streams_limit() {
   s.set_peer_streams(StreamDir::Uni, 3);
   s.begin_again();
   check_ok(&s);
-
-  // Peer opens and finishes 4 bidi streams (0..=3) and 4 uni streams (0..=3).
-  // If begin_again reverted peer_max_open back to 10 (Mistake 6), peer_gone(4) + 10 = 14
-  // would advance peer_advertised_streams from 10 to 14 and queue MAX_STREAMS(14).
-  // Keeping peer_max_open at 4/3 means 4 + 4 = 8 <= 10 and 4 + 3 = 7 <= 10: no MAX_STREAMS yet!
-  for k in 0..4u64 {
-    let bidi = StreamId::from_parts(k, false, StreamDir::Bidi).unwrap();
-    let uni = StreamId::from_parts(k, false, StreamDir::Uni).unwrap();
-    s.receive(&StreamFrame::new(bidi.get(), 0, b"", true).unwrap(), |_| 0)
-      .unwrap();
-    assert!(s.reset(bidi, 0));
-    let (_, r_items) = take_control_frames(&mut s);
-    for it in r_items {
-      s.settle(it, Fate::Acked);
-    }
-    assert!(s.release(bidi));
-
-    s.receive(&StreamFrame::new(uni.get(), 0, b"", true).unwrap(), |_| 0)
-      .unwrap();
-    assert!(s.release(uni));
-  }
   assert_eq!(s.peer_advertised_streams(StreamDir::Bidi), 10);
   assert_eq!(s.peer_advertised_streams(StreamDir::Uni), 10);
   assert!(!s.has_control());
 
-  // Retiring 3 more bidi streams (total 7 gone): 7 + 4 = 11 > 10 -> advances to 11 (not 17!).
-  for k in 4..7u64 {
+  // Retire 6 bidi streams (6 + 4 = 10 == init) and 7 uni streams (7 + 3 = 10 == init):
+  // MAX_STREAMS must never be sent while gone + lower <= initial transport parameter.
+  for k in 0..6u64 {
     let bidi = StreamId::from_parts(k, false, StreamDir::Bidi).unwrap();
     s.receive(&StreamFrame::new(bidi.get(), 0, b"", true).unwrap(), |_| 0)
       .unwrap();
@@ -759,8 +739,57 @@ fn begin_again_preserves_set_peer_streams_limit() {
       s.settle(it, Fate::Acked);
     }
     assert!(s.release(bidi));
+    assert_eq!(s.peer_advertised_streams(StreamDir::Bidi), 10);
+    assert!(!s.has_control());
   }
+  for k in 0..7u64 {
+    let uni = StreamId::from_parts(k, false, StreamDir::Uni).unwrap();
+    s.receive(&StreamFrame::new(uni.get(), 0, b"", true).unwrap(), |_| 0)
+      .unwrap();
+    assert!(s.release(uni));
+    assert_eq!(s.peer_advertised_streams(StreamDir::Uni), 10);
+    assert!(!s.has_control());
+  }
+
+  // Retiring the 7th bidi stream (7 + 4 = 11 > 10) emits MAX_STREAMS(Bidi, 11).
+  let bidi6 = StreamId::from_parts(6, false, StreamDir::Bidi).unwrap();
+  s.receive(&StreamFrame::new(bidi6.get(), 0, b"", true).unwrap(), |_| 0)
+    .unwrap();
+  assert!(s.reset(bidi6, 0));
+  let (r_frames, r_items) = take_control_frames(&mut s);
+  assert!(!r_frames.iter().any(|f| matches!(f, Frame::MaxStreams(_))));
+  for it in r_items {
+    s.settle(it, Fate::Acked);
+  }
+  assert!(s.release(bidi6));
   assert_eq!(s.peer_advertised_streams(StreamDir::Bidi), 11);
+  let (bidi_frames, bidi_items) = take_control_frames(&mut s);
+  assert_eq!(
+    bidi_frames,
+    [Frame::MaxStreams(
+      MaxStreamsFrame::new(StreamDir::Bidi, 11).unwrap()
+    )]
+  );
+  for it in bidi_items {
+    s.settle(it, Fate::Acked);
+  }
+
+  // Retiring the 8th uni stream (8 + 3 = 11 > 10) emits MAX_STREAMS(Uni, 11).
+  let uni7 = StreamId::from_parts(7, false, StreamDir::Uni).unwrap();
+  s.receive(&StreamFrame::new(uni7.get(), 0, b"", true).unwrap(), |_| 0)
+    .unwrap();
+  assert!(s.release(uni7));
+  assert_eq!(s.peer_advertised_streams(StreamDir::Uni), 11);
+  let (uni_frames, uni_items) = take_control_frames(&mut s);
+  assert_eq!(
+    uni_frames,
+    [Frame::MaxStreams(
+      MaxStreamsFrame::new(StreamDir::Uni, 11).unwrap()
+    )]
+  );
+  for it in uni_items {
+    s.settle(it, Fate::Acked);
+  }
   check_ok(&s);
 }
 

@@ -42,7 +42,8 @@ use stormpetrel_proto::{
   TransportParameters, TruncatedDetail, VERSION_1, VersionNegotiationHeader,
   frame::{ack_encoded_len, decode_frame, decode_payload, encode_ack},
   no_panic_internals::{
-    NoPanicKeys, NoPanicRecovery, NoPanicStreams, RESET_CHANCE, keys_move_on, keys_open, keys_seal,
+    NoPanicKeys, NoPanicPackets, NoPanicRecovery, NoPanicStreams, RESET_CHANCE, keys_move_on,
+    keys_open, keys_seal, packets_build_and_seal, packets_next_open_act_note,
     received_insert_and_write, recovery_handle_ack, recovery_handle_deadline,
     recovery_lifecycle_ops, recovery_sent, reset_write_and_find, retry_write_and_check,
     streams_receive, streams_settle, streams_write_control, streams_write_octets, token_read,
@@ -1175,6 +1176,46 @@ fn tokens_retries_and_resets_are_panic_free() {
       black_box([].as_mut_slice()),
     ),
     1
+  );
+}
+
+no_panic_shim! {
+  fn shim_packets_build_and_seal(
+    p: &mut NoPanicPackets,
+    now_ns: u64,
+    mode: u8,
+    out: &mut [u8],
+  ) -> usize {
+    packets_build_and_seal(p, now_ns, mode, out)
+  }
+}
+
+no_panic_shim! {
+  fn shim_packets_next_open_act_note(
+    p: &mut NoPanicPackets,
+    now_ns: u64,
+    packet: &mut [u8],
+    drop_level: bool,
+  ) -> usize {
+    packets_next_open_act_note(p, now_ns, packet, drop_level)
+  }
+}
+
+#[test]
+fn packets_hot_paths_are_panic_free() {
+  let mut p = NoPanicPackets::new(true).expect("pre-reserved NoPanicPackets");
+  let mut out = [0u8; 1_200];
+  let _ = shim_packets_build_and_seal(
+    black_box(&mut p),
+    black_box(1_000_000),
+    black_box(0x23),
+    black_box(out.as_mut_slice()),
+  );
+  let _ = shim_packets_next_open_act_note(
+    black_box(&mut p),
+    black_box(2_000_000),
+    black_box(out.as_mut_slice()),
+    black_box(false),
   );
 }
 

@@ -10,6 +10,11 @@ use std::alloc::Allocator;
 
 use crate::{
   cid::ConnectionId,
+  connection::{
+    build::{Ask, Why},
+    item::{Control, Item as ConnItem},
+    packet::{Arrived, Packets},
+  },
   frame::{
     AckRange, EcnCounts, Frame, ResetStreamFrame, StreamDir, StreamFrame, decode_frame, encode_ack,
   },
@@ -24,10 +29,10 @@ use crate::{
     write_token,
   },
   limits::{CongestionAlgorithm, Limits},
-  packet::{PacketType, ProtectedPacket, ShortHeader, decode_packet},
+  packet::{PacketType, ProtectedPacket, ShortHeader, VERSION_1, decode_packet},
   packet_number,
   received::{EcnCodepoint, Received, Space},
-  recovery::{Fate, Recovery, Sent, View},
+  recovery::{Fate, Recovery, Sent, Settled, View},
   stream::{
     Needed, Streams,
     types::{Item, Level, PeerLimits, StreamId},
@@ -480,4 +485,114 @@ pub fn exercise_keys() -> Result<u64, &'static str> {
     return Err("is_reset failed");
   }
   Ok(generation)
+}
+
+struct GateControl;
+
+impl Control for GateControl {
+  fn front(&self, _kind: PacketType, _room: usize) -> Option<(ConnItem, Frame<'_>)> {
+    None
+  }
+
+  fn written(&mut self, _kind: PacketType) {}
+
+  fn settled(&mut self, _item: ConnItem, _fate: Fate) {}
+
+  fn packet(&mut self, _packet: Settled) {}
+}
+
+/// Exercises `Receipts`'s on-demand early `Block<Received>` lifecycle using the
+/// global allocator so a counting global allocator can verify that:
+/// 1. Construction allocates 0 bytes for early `Received`.
+/// 2. The first Initial/Handshake packet allocates the 2-slot early block.
+/// 3. `end_level(Handshake)` frees the entire early block back to 0 live bytes.
+/// 4. Post-handshake queries (`ack_deadline`, `should_ack`, `rides`, `build`)
+///    stay at 0 bytes and never re-allocate it.
+pub fn exercise_no_received_behind_the_handshake(
+  mut observe: impl FnMut(&'static str),
+) -> Result<(), &'static str> {
+  let limits = Limits::new();
+  let mut p: Packets<Hollow, &'static [u8]> =
+    Packets::new_in(true, limits, VERSION_1, 8, None, std::alloc::Global);
+  observe("after_new");
+
+  // Read and note one Initial PING packet -> allocates the 2-slot early block.
+  let init_reading = p
+    .read(PacketType::Initial, &[0x01])
+    .map_err(|_| "initial read failed")?;
+  if !init_reading.asks {
+    return Err("PING must be ack-eliciting");
+  }
+  let t1 = Time::from_nanos(MS);
+  p.note(
+    &Arrived {
+      at: t1,
+      now: t1,
+      kind: PacketType::Initial,
+      number: 0,
+      generation: 0,
+      is_confirmed: false,
+    },
+    true,
+    EcnCodepoint::NotEct,
+  );
+  observe("after_initial");
+
+  // Read and note one Handshake PING packet -> reuses existing 2-slot early block.
+  let hs_reading = p
+    .read(PacketType::Handshake, &[0x01])
+    .map_err(|_| "handshake read failed")?;
+  if !hs_reading.asks {
+    return Err("handshake PING must be ack-eliciting");
+  }
+  let t2 = Time::from_nanos(TWO_MS);
+  p.note(
+    &Arrived {
+      at: t2,
+      now: t2,
+      kind: PacketType::Handshake,
+      number: 0,
+      generation: 0,
+      is_confirmed: false,
+    },
+    true,
+    EcnCodepoint::NotEct,
+  );
+  observe("after_handshake");
+
+  let mut ctrl = GateControl;
+  p.end_level(PacketType::Initial, &mut ctrl);
+  observe("after_end_initial");
+
+  p.end_level(PacketType::Handshake, &mut ctrl);
+  observe("after_end_handshake");
+
+  // Queries on discarded early spaces must answer cleanly with 0 allocations.
+  if p.received().should_ack(Space::Initial, t2)
+    || p.received().should_ack(Space::Handshake, t2)
+    || p.received().rides(Space::Initial)
+    || p.received().rides(Space::Handshake)
+    || p.received().ack_deadline(Space::Initial).is_some()
+    || p.received().ack_deadline(Space::Handshake).is_some()
+  {
+    return Err("early space still active after end_level(Handshake)");
+  }
+  let ask = Ask {
+    kind: PacketType::Handshake,
+    to: ConnectionId::EMPTY,
+    from: ConnectionId::EMPTY,
+    token: &[],
+    why: Why::AckAlone,
+    purpose: Purpose::Traffic,
+    path_probe: false,
+    is_confirmed: true,
+    spin: false,
+    must_pad: false,
+  };
+  let mut out = [0u8; 256];
+  if p.build(t2, &ask, &mut ctrl, &mut out, 0).is_some() {
+    return Err("discarded handshake space should not emit an ACK");
+  }
+  observe("after_queries");
+  Ok(())
 }

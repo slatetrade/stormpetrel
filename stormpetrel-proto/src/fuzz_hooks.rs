@@ -13,6 +13,11 @@ use std::{
 
 use crate::{
   cid::ConnectionId,
+  connection::{
+    build::{Ask, Why},
+    item::{Control, Item as ConnItem, Lent},
+    packet::{Arrived, Next, Opening, Packets},
+  },
   error::TransportError,
   frame::{AckRange, EcnCounts, Frame, StreamDir, decode_frame, decode_payload, encode_ack},
   keys::{
@@ -23,10 +28,12 @@ use crate::{
     read_token, write_token,
   },
   limits::{CongestionAlgorithm, Limits},
-  packet::{InitialHeader, LongHeader, LongHeaderKind, PacketType, ShortHeader, decode_packet},
+  packet::{
+    InitialHeader, LongHeader, LongHeaderKind, PacketType, ShortHeader, VERSION_1, decode_packet,
+  },
   packet_number::{EncodedPacketNumber, PacketNumberLen},
   received::{EcnCodepoint, Received, Space},
-  recovery::{Fate, PathState, Recovery, Room, Sent, View},
+  recovery::{Fate, PathState, Recovery, Room, Sent, Settled, View},
   stream::{
     Needed, Streams,
     types::{Item, Level, PeerLimits, Rank, StreamId},
@@ -1369,4 +1376,316 @@ pub fn fuzz_machines(data: &[u8]) -> Result<(), &'static str> {
     6 => fuzz_attempts(rest),
     _ => fuzz_params(rest),
   }
+}
+
+struct FuzzPacketControl {
+  queue: Vec<(ConnItem, u8)>,
+}
+
+impl FuzzPacketControl {
+  const fn new() -> Self {
+    Self { queue: Vec::new() }
+  }
+}
+
+impl Control for FuzzPacketControl {
+  fn front(&self, kind: PacketType, room: usize) -> Option<(ConnItem, Frame<'_>)> {
+    if !kind.is_one_rtt() {
+      return None;
+    }
+    let &(item, tag) = self.queue.first()?;
+    let frame = match tag & 3 {
+      0 => Frame::HandshakeDone,
+      1 => Frame::Ping,
+      2 => Frame::PathChallenge(crate::frame::PathChallengeFrame::new([tag; 8])),
+      _ => Frame::PathResponse(crate::frame::PathResponseFrame::new([tag; 8])),
+    };
+    let len = frame.encoded_len().ok()?;
+    if len <= room {
+      Some((item, frame))
+    } else {
+      None
+    }
+  }
+
+  fn written(&mut self, _kind: PacketType) {
+    if !self.queue.is_empty() {
+      self.queue.remove(0);
+    }
+  }
+
+  fn settled(&mut self, item: ConnItem, fate: Fate) {
+    if fate == Fate::Lost && matches!(item, ConnItem::HandshakeDone) {
+      self.queue.push((ConnItem::HandshakeDone, 0));
+    }
+  }
+
+  fn packet(&mut self, _packet: Settled) {}
+}
+
+/// Fuzzes the packet layer (`Packets`): both raw inbound datagrams (verifying
+/// digest non-mutation on unopened or faulted packets) and two-end outbound
+/// assembly/sealing/delivery over `Plain` keys.
+pub fn fuzz_packet(data: &[u8]) -> Result<(), &'static str> {
+  let mut cur = Cursor::new(data);
+  let Some(cfg) = cur.u8() else {
+    return Ok(());
+  };
+  let is_client = (cfg & 1) != 0;
+  let reserved = (cfg & 2) != 0;
+  let our_id_len = (cfg >> 2) & 0x0f;
+  let dgram_most = if (cfg & 0x40) != 0 { Some(1_200) } else { None };
+  let limits = Limits::new()
+    .with_max_packets_in_flight(32)
+    .with_max_items(64)
+    .with_max_chunks(16)
+    .with_max_datagrams(8)
+    .with_max_local_bidi_streams(4)
+    .with_max_local_uni_streams(4)
+    .with_max_peer_bidi_streams(4)
+    .with_max_peer_uni_streams(4)
+    .with_connection_window(16_384)
+    .with_stream_window(8_192);
+
+  let mut p = if reserved {
+    match Packets::<Plain, Vec<u8>, Global>::with_reserved(
+      is_client, limits, VERSION_1, our_id_len, dgram_most, Global,
+    ) {
+      Ok(p) => p,
+      Err(_) => return Ok(()),
+    }
+  } else {
+    Packets::<Plain, Vec<u8>, Global>::new_in(
+      is_client, limits, VERSION_1, our_id_len, dgram_most, Global,
+    )
+  };
+  let plain = Plain::new(0x1234);
+  let role = if is_client {
+    EndpointRole::Client
+  } else {
+    EndpointRole::Server
+  };
+  let (ih, ip) = plain.keys(PacketType::Initial, role, 1);
+  let (hh, hp) = plain.keys(PacketType::Handshake, role, 2);
+  let (dh, dp) = plain.keys(PacketType::OneRtt, role, 3);
+  p.levels_mut().install_initial(ih, ip);
+  p.levels_mut().install_handshake(hh, hp);
+  p.levels_mut()
+    .install_data(dh, dp, dp.next_generation(), 16);
+  p.levels_mut().complete();
+  p.levels_mut().confirm();
+  let _ = p.streams_mut().peer_limits(PeerLimits {
+    initial_max_data: 16_384,
+    initial_max_stream_data_bidi_local: 8_192,
+    initial_max_stream_data_bidi_remote: 8_192,
+    initial_max_stream_data_uni: 8_192,
+    initial_max_streams_bidi: 4,
+    initial_max_streams_uni: 4,
+    max_datagram_frame_size: Some(1_200),
+  });
+
+  let mut ctrl = FuzzPacketControl::new();
+  let our_id = [0x11u8; 20]
+    .get(..usize::from(our_id_len).min(20))
+    .and_then(|s| ConnectionId::from_slice(s).ok())
+    .unwrap_or_default();
+  let peer_id = ConnectionId::from_slice(&[0x22; 8]).unwrap_or_default();
+  let mut now_ns = 1_000_000u64;
+  let mut out = [0u8; 1_280];
+
+  while let Some(op) = cur.u8() {
+    now_ns = now_ns.saturating_add(u64::from(op >> 4).saturating_mul(1_000_000));
+    let now = Time::from_nanos(now_ns);
+    match op & 0x0f {
+      0..=3 => {
+        // Feed a raw datagram slice from fuzz input.
+        let Some(len_b) = cur.u8() else { break };
+        let len = usize::from(len_b).min(cur.data.len().saturating_sub(cur.pos));
+        let Some(slice) = cur.data.get(cur.pos..cur.pos.saturating_add(len)) else {
+          break;
+        };
+        cur.pos = cur.pos.saturating_add(len);
+        let mut buf = slice.to_vec();
+        let mut off = 0usize;
+        while let Some(rest) = buf.get(off..) {
+          let Some(next) = p.next(rest) else {
+            break;
+          };
+          match next {
+            Next::Retry(n) | Next::Versions(n) | Next::Passed(n) => {
+              if n == 0 {
+                break;
+              }
+              off = off.saturating_add(n);
+            }
+            Next::Packet(cut) => {
+              if cut.len == 0 {
+                break;
+              }
+              #[cfg(feature = "simulation")]
+              let before = p.digest_without_levels();
+              let Some(pkt_buf) = buf.get_mut(off..off.saturating_add(cut.len)) else {
+                break;
+              };
+              let opened = p.open(now, &cut, pkt_buf);
+              match opened {
+                Opening::Again | Opening::NoKeys | Opening::Refused | Opening::Broken(_) => {
+                  #[cfg(feature = "simulation")]
+                  if p.digest_without_levels() != before {
+                    return Err("unopened packet mutated digest_without_levels");
+                  }
+                }
+                Opening::Open {
+                  number,
+                  generation,
+                  payload,
+                } => {
+                  let Some(plain_payload) = pkt_buf.get(payload) else {
+                    break;
+                  };
+                  match p.read(cut.kind, plain_payload) {
+                    Err(_) =>
+                    {
+                      #[cfg(feature = "simulation")]
+                      if p.digest_without_levels() != before {
+                        return Err("faulted packet mutated digest_without_levels");
+                      }
+                    }
+                    Ok(reading) => {
+                      let arrived = Arrived {
+                        at: now,
+                        now,
+                        kind: cut.kind,
+                        number,
+                        generation,
+                        is_confirmed: true,
+                      };
+                      let mut ok = true;
+                      if let Ok(iter) = decode_payload(plain_payload) {
+                        for frame in iter.flatten() {
+                          if p
+                            .act(&arrived, &frame, &mut ctrl, &mut |lent| match lent {
+                              Lent::Stream(sp) => sp.octets.len(),
+                              Lent::Crypto(cp) => cp.octets.len(),
+                              Lent::Datagram(d) | Lent::Token(d) | Lent::Reason(d) => d.len(),
+                            })
+                            .is_err()
+                          {
+                            ok = false;
+                            break;
+                          }
+                        }
+                      }
+                      if ok {
+                        p.note(&arrived, reading.asks, EcnCodepoint::NotEct);
+                      }
+                    }
+                  }
+                }
+              }
+              off = off.saturating_add(cut.len);
+            }
+          }
+        }
+      }
+      4..=6 => {
+        // Queue outbound stream/crypto/datagram/control work.
+        let Some(sub) = cur.u8() else { break };
+        match sub & 3 {
+          0 => {
+            if let Ok(id) = p.streams_mut().open(StreamDir::Bidi) {
+              let _ = p
+                .streams_mut()
+                .send(id, std::vec![sub; usize::from(sub >> 2).max(1)]);
+            }
+          }
+          1 => {
+            let _ = p
+              .streams_mut()
+              .write_crypto(Level::Initial, std::vec![sub; usize::from(sub >> 2).max(1)]);
+          }
+          2 => {
+            let _ = p
+              .streams_mut()
+              .send_datagram(std::vec![sub; usize::from(sub >> 2).min(200)], 1_200);
+          }
+          _ => {
+            if ctrl.queue.len() < 4 {
+              ctrl.queue.push((ConnItem::Ping(u32::from(sub)), sub));
+            }
+          }
+        }
+      }
+      7..=10 => {
+        // Build and seal an outbound packet and verify Never invariants.
+        let Some(flags) = cur.u8() else { break };
+        let kind = match flags & 3 {
+          0 => PacketType::Initial,
+          1 => PacketType::Handshake,
+          _ => PacketType::OneRtt,
+        };
+        let why = match (flags >> 2) & 3 {
+          0 => Why::Room,
+          1 => Why::AckAlone,
+          _ => Why::Probe,
+        };
+        let cap = (usize::from(flags >> 4).saturating_add(4))
+          .saturating_mul(64)
+          .min(out.len());
+        let ask = Ask {
+          kind,
+          to: peer_id,
+          from: our_id,
+          token: &[],
+          why,
+          purpose: Purpose::Traffic,
+          path_probe: (flags & 0x10) != 0,
+          is_confirmed: true,
+          spin: (flags & 0x20) != 0,
+          must_pad: (flags & 0x40) != 0,
+        };
+        if let Some(buf) = out.get_mut(..cap)
+          && let Some(draft) = p.build(now, &ask, &mut ctrl, buf, 0)
+        {
+          if draft.end <= draft.at.saturating_add(draft.header.len()) {
+            return Err("build produced a packet without a frame");
+          }
+          if draft.is_padded && !draft.has_place {
+            return Err("padded a packet without a recovery place");
+          }
+          if draft.kind.is_one_rtt() && !draft.asks && draft.is_padded {
+            return Err("padded an ACK-alone packet in Data");
+          }
+          if p.seal(now, &draft, false, &mut ctrl, buf).is_ok()
+            && let Some(&first) = buf.first()
+            && (first & 0x40) == 0
+          {
+            return Err("sent a packet with QUIC fixed bit 0");
+          }
+        }
+      }
+      11 => {
+        let Some(n) = cur.u8() else { break };
+        p.set_skip(n);
+      }
+      12 => {
+        let Some(e) = cur.u8() else { break };
+        p.set_peer_ack_exponent(e);
+      }
+      _ => {
+        let _ = p.received_mut().insert(
+          Space::Data,
+          now,
+          u64::from(op),
+          (op & 1) != 0,
+          ecn_of(op >> 1),
+        );
+      }
+    }
+    #[cfg(feature = "simulation")]
+    if p.check().is_err() {
+      return Err("Packets::check failed during fuzz_packet");
+    }
+  }
+  Ok(())
 }

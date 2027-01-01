@@ -6,7 +6,12 @@ use std::alloc::Global;
 
 use crate::{
   cid::ConnectionId,
-  frame::{Frame, StreamDir, decode_frame},
+  connection::{
+    build::{Ask, Why},
+    item::{Control, Item as ConnItem, Lent},
+    packet::{Arrived, Next, Opening, Packets},
+  },
+  frame::{Frame, StreamDir, decode_frame, decode_payload},
   keys::{
     MAX_TOKEN_LEN, Token, TokenAges, TokenFor,
     hollow::{Hollow, HollowKeys},
@@ -18,7 +23,7 @@ use crate::{
     write_token,
   },
   limits::Limits,
-  packet::{InitialHeader, PacketType, ProtectedPacket, ShortHeader, decode_packet},
+  packet::{InitialHeader, PacketType, ProtectedPacket, ShortHeader, VERSION_1, decode_packet},
   packet_number,
   received::{EcnCodepoint, Received, Space},
   recovery::{Fate, Recovery, Room, Sent, Settle, Settled, View},
@@ -643,3 +648,203 @@ pub fn reset_write_and_find(
 
 /// How many random octets [`reset_write_and_find`] takes.
 pub const RESET_CHANCE: usize = RESET_CHANCE_LEN;
+
+struct NoPanicControl(u64);
+
+impl Control for NoPanicControl {
+  #[inline]
+  fn front(&self, kind: PacketType, room: usize) -> Option<(ConnItem, Frame<'_>)> {
+    if kind.is_one_rtt() && self.0 == 1 && room >= 1 {
+      Some((ConnItem::Ping(7), Frame::Ping))
+    } else {
+      None
+    }
+  }
+
+  #[inline]
+  fn written(&mut self, _kind: PacketType) {
+    self.0 = 0;
+  }
+
+  #[inline]
+  fn settled(&mut self, _item: ConnItem, fate: Fate) {
+    self.0 = self.0.wrapping_add(u64::from(fate == Fate::Acked));
+  }
+
+  #[inline]
+  fn packet(&mut self, packet: Settled) {
+    self.0 = self.0.wrapping_add(packet.number);
+  }
+}
+
+/// Opaque pre-reserved `Packets` wrapper constructed outside `#[no_panic]` shims.
+pub struct NoPanicPackets(Packets<Hollow, &'static [u8], Global>);
+
+impl NoPanicPackets {
+  /// Constructs pre-reserved packet-layer state with all encryption levels
+  /// installed and receive room pre-allocated.
+  pub fn new(is_client: bool) -> Option<Self> {
+    let limits = Limits::new()
+      .with_max_packets_in_flight(32)
+      .with_max_items(64)
+      .with_max_chunks(16)
+      .with_max_datagrams(4)
+      .with_max_local_bidi_streams(2)
+      .with_max_local_uni_streams(2)
+      .with_max_peer_bidi_streams(2)
+      .with_max_peer_uni_streams(2);
+    let mut p =
+      Packets::with_reserved(is_client, limits, VERSION_1, 8, Some(1_200), Global).ok()?;
+    let [k1, k2] = [HollowKeys::new(1), HollowKeys::new(2)];
+    p.levels_mut().install_initial(k1, k1);
+    p.levels_mut().install_handshake(k1, k1);
+    p.levels_mut().install_data(k1, k1, k2, u64::MAX);
+    p.levels_mut().complete();
+    p.levels_mut().confirm();
+    let _ = p.streams_mut().peer_limits(PeerLimits {
+      initial_max_data: 65_536,
+      initial_max_stream_data_bidi_local: 16_384,
+      initial_max_stream_data_bidi_remote: 16_384,
+      initial_max_stream_data_uni: 16_384,
+      initial_max_streams_bidi: 4,
+      initial_max_streams_uni: 4,
+      max_datagram_frame_size: Some(1_200),
+    });
+    if let Ok(id) = p.streams_mut().open(StreamDir::Bidi) {
+      let _ = p
+        .streams_mut()
+        .send(id, b"no-panic packet payload".as_slice());
+    }
+    let _ = p
+      .streams_mut()
+      .send_datagram(b"no-panic packet dgram".as_slice(), 1_200);
+    let mut needed = Needed::default();
+    if let Some(peer) = StreamId::from_parts(0, !is_client, StreamDir::Bidi) {
+      let _ = p.streams_mut().make_room(&mut needed, peer, 0, 1_024);
+    }
+    let _ = p
+      .streams_mut()
+      .make_room_crypto(&mut needed, Level::Initial, 0, 1_024);
+    Some(Self(p))
+  }
+}
+
+/// Forwards to `Packets::{build, begin, put, pad, seal, set_size, set_skip,
+/// set_peer_ack_exponent, something_waits, empty_1rtt_payload_room, pace,
+/// clear_pace}`.
+#[inline]
+pub fn packets_build_and_seal(
+  p: &mut NoPanicPackets,
+  now_ns: u64,
+  mode: u8,
+  out: &mut [u8],
+) -> usize {
+  let kind = match mode & 3 {
+    0 => PacketType::Initial,
+    1 => PacketType::Handshake,
+    2 => PacketType::ZeroRtt,
+    _ => PacketType::OneRtt,
+  };
+  let why = match (mode >> 2) & 3 {
+    0 => Why::Room,
+    1 => Why::AckAlone,
+    _ => Why::Probe,
+  };
+  let to = ConnectionId::from_slice(&[0x22; 8]).unwrap_or_default();
+  let from = ConnectionId::from_slice(&[0x11; 8]).unwrap_or_default();
+  let ask = Ask {
+    kind,
+    to,
+    from,
+    token: &[],
+    why,
+    purpose: Purpose::Traffic,
+    path_probe: (mode & 0x10) != 0,
+    is_confirmed: (mode & 0x20) != 0,
+    spin: (mode & 0x40) != 0,
+    must_pad: (mode & 0x80) != 0,
+  };
+  let now = Time::from_nanos(now_ns);
+  p.0.set_size(1_200);
+  p.0.set_skip(8);
+  p.0.set_peer_ack_exponent(mode & 31);
+  let mut ctrl = NoPanicControl(u64::from((mode & 1) != 0));
+  let mut acc = p.0.empty_1rtt_payload_room(to);
+  acc = acc.wrapping_add(usize::from(p.0.something_waits(kind, &ctrl)));
+  if p.0.pace().is_some() {
+    p.0.clear_pace();
+    acc = acc.wrapping_add(1);
+  }
+  if let Some(mut draft) = p.0.build(now, &ask, &mut ctrl, out, 0) {
+    let _ = p.0.put(&mut draft, ConnItem::None, &Frame::Ping, out);
+    p.0.pad(&mut draft, out.len(), out);
+    let sealed = p.0.seal(now, &draft, false, &mut ctrl, out).is_ok();
+    acc = acc
+      .wrapping_add(draft.sealed_len())
+      .wrapping_add(usize::from(sealed));
+  }
+  acc.wrapping_add(ctrl.0 as usize)
+}
+
+/// Forwards to `Packets::{next, open, act, note, end_level}`.
+#[inline]
+pub fn packets_next_open_act_note(
+  p: &mut NoPanicPackets,
+  now_ns: u64,
+  packet: &mut [u8],
+  drop_level: bool,
+) -> usize {
+  let now = Time::from_nanos(now_ns);
+  let mut ctrl = NoPanicControl(0);
+  let mut acc = 0usize;
+  if let Some(next) = p.0.next(packet) {
+    match next {
+      Next::Packet(cut) => {
+        if let Some(slice) = packet.get_mut(..cut.len) {
+          match p.0.open(now, &cut, slice) {
+            Opening::Open {
+              number,
+              generation,
+              payload,
+            } => {
+              let arrived = Arrived {
+                at: now,
+                now,
+                kind: cut.kind,
+                number,
+                generation,
+                is_confirmed: true,
+              };
+              if let Some(plain) = slice.get(payload)
+                && let Ok(iter) = decode_payload(plain)
+              {
+                for frame in iter.flatten() {
+                  let handled = p
+                    .0
+                    .act(&arrived, &frame, &mut ctrl, &mut |lent| match lent {
+                      Lent::Stream(sp) => sp.octets.len(),
+                      Lent::Crypto(cp) => cp.octets.len(),
+                      Lent::Datagram(d) | Lent::Token(d) | Lent::Reason(d) => d.len(),
+                    });
+                  acc = acc.wrapping_add(usize::from(handled.is_ok()));
+                }
+              }
+              p.0.note(&arrived, true, EcnCodepoint::NotEct);
+            }
+            Opening::Again => acc = acc.wrapping_add(2),
+            Opening::NoKeys => acc = acc.wrapping_add(3),
+            Opening::Refused => acc = acc.wrapping_add(4),
+            Opening::Broken(e) => acc = acc.wrapping_add(e.code() as usize),
+          }
+        }
+      }
+      Next::Retry(n) | Next::Versions(n) | Next::Passed(n) => {
+        acc = acc.wrapping_add(n);
+      }
+    }
+  }
+  if drop_level {
+    p.0.end_level(PacketType::Initial, &mut ctrl);
+  }
+  acc.wrapping_add(ctrl.0 as usize)
+}

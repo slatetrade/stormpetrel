@@ -45,7 +45,8 @@ use std::hint::black_box;
 
 use stormpetrel_proto::{
   __bench::{
-    BenchFullRing, BenchKeys, BenchReceived, BenchRecovery, BenchStreamRecv, BenchStreamSend,
+    BenchFullRing, BenchKeys, BenchPacketAckAlone, BenchPacketRecv, BenchPacketSend, BenchReceived,
+    BenchRecovery, BenchStreamRecv, BenchStreamSend,
   },
   AckRange, ConnectionId, EncodedPacketNumber, EndpointRole, Frame, InitialHeader, LongHeader,
   LongHeaderKind, PacketNumberLen, ShortHeader, StreamFrame, TransportParameters,
@@ -539,5 +540,41 @@ pub(super) fn open_1200(n: usize, region: &mut Region<'_>) {
       acc = acc.wrapping_add(keys.open(black_box(at), black_box(&mut packet)));
     }
     black_box(acc);
+  });
+}
+
+pub(super) fn packet_send_1000(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchPacketSend::new(1_452).expect("reserve packet send");
+  assert!(bench.run_send_stream(1) > 1_400);
+
+  region(&mut || {
+    black_box(bench.run_send_stream(black_box(n)));
+  });
+}
+
+pub(super) fn packet_receive_1000(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchPacketRecv::new().expect("reserve packet recv");
+  assert_eq!(bench.run_receive(1), 1_452 - 23 - 16);
+
+  region(&mut || {
+    black_box(bench.run_receive(black_box(n)));
+  });
+}
+
+pub(super) fn packet_ack_alone_1000(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchPacketAckAlone::new().expect("reserve packet ack alone");
+  assert!(bench.run_ack_alone(1) >= 30);
+
+  region(&mut || {
+    black_box(bench.run_ack_alone(black_box(n)));
+  });
+}
+
+pub(super) fn packet_small_frames_1000(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchPacketSend::new(1_200).expect("reserve packet small frames");
+  assert!(bench.run_small_frames(1) > 100);
+
+  region(&mut || {
+    black_box(bench.run_small_frames(black_box(n)));
   });
 }

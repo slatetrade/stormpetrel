@@ -4,6 +4,7 @@ mod every_row;
 mod handshakes;
 mod nothing_is_lost;
 mod rfc9002;
+mod second_witness;
 
 use std::vec::Vec;
 

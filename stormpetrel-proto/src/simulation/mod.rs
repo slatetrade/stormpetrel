@@ -98,11 +98,11 @@ pub const MARKS: &[&str] = &[
   "",
   "",
   // 49..54: ids
-  "",
-  "",
-  "",
-  "",
-  "",
+  "ids.retired_in_use_asked_back",
+  "ids.from_peer_below_retire",
+  "ids.peer_limit_exceeded",
+  "ids.protocol_violation",
+  "ids.our_frame_retransmitted",
   // 54..59: end
   "",
   "",
@@ -248,6 +248,16 @@ pub(crate) const MARK_KEYS_NEXT_MISSING: u128 = 1 << 31;
 pub(crate) const MARK_KEYS_USED_UP: u128 = 1 << 32;
 #[allow(dead_code)]
 pub(crate) const MARK_KEYS_TOO_MANY_FAILED: u128 = 1 << 33;
+#[allow(dead_code)]
+pub(crate) const MARK_IDS_RETIRED_IN_USE_ASKED_BACK: u128 = 1 << 49;
+#[allow(dead_code)]
+pub(crate) const MARK_IDS_FROM_PEER_BELOW_RETIRE: u128 = 1 << 50;
+#[allow(dead_code)]
+pub(crate) const MARK_IDS_PEER_LIMIT_EXCEEDED: u128 = 1 << 51;
+#[allow(dead_code)]
+pub(crate) const MARK_IDS_PROTOCOL_VIOLATION: u128 = 1 << 52;
+#[allow(dead_code)]
+pub(crate) const MARK_IDS_OUR_FRAME_RETRANSMITTED: u128 = 1 << 53;
 
 /// Architecture-independent 64-bit FNV-1a state digester.
 ///

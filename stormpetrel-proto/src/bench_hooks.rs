@@ -6,8 +6,13 @@ use std::{alloc::Global, vec::Vec};
 
 use crate::{
   cid::ConnectionId,
-  frame::{AckFrame, AckRange, Frame, StreamDir, StreamFrame, decode_frame, encode_ack},
+  connection::ids::Ids,
+  frame::{
+    AckFrame, AckRange, Frame, NewConnectionIdFrame, StreamDir, StreamFrame, decode_frame,
+    encode_ack,
+  },
   keys::{
+    ResetToken,
     hollow::{Hollow, HollowKeys},
     levels::Levels,
     protect::Purpose,
@@ -483,5 +488,109 @@ impl BenchKeys {
       packet,
     );
     opened.map_or(0, |opened| opened.payload().len())
+  }
+}
+
+/// Zero-allocation connection ID rotation benchmark harness.
+pub struct BenchIds {
+  ids: Ids,
+  our_active_num: u64,
+  our_active_cid: ConnectionId,
+  our_next_cid: ConnectionId,
+  peer_active_num: u64,
+  peer_next_seq: u64,
+  salt: u64,
+}
+
+impl Default for BenchIds {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl BenchIds {
+  /// Initializes both local and peer IDs ready for continuous rotation.
+  pub fn new() -> Self {
+    let our0 = ConnectionId::from_slice(&[0xa0; 8]).unwrap_or_default();
+    let their0 = ConnectionId::from_slice(&[0xb0; 8]).unwrap_or_default();
+    let mut ids = Ids::new(our0, their0);
+    ids.peer_allows(3);
+    let our1 = ConnectionId::from_slice(&[0xa1; 8]).unwrap_or_default();
+    let _ = ids.bring(our1, ResetToken::new([0x11; 16]));
+    while let Some((what, _)) = ids.owed() {
+      ids.sent(what);
+      ids.settled(what, Fate::Acked);
+    }
+    Self {
+      ids,
+      our_active_num: 0,
+      our_active_cid: our0,
+      our_next_cid: our1,
+      peer_active_num: 0,
+      peer_next_seq: 1,
+      salt: 2,
+    }
+  }
+
+  /// Rotates one peer ID and one local ID `rounds` times.
+  pub fn run_rotate(&mut self, rounds: usize) -> u64 {
+    let mut acc = 0u64;
+    for _ in 0..rounds {
+      let seq = self.peer_next_seq;
+      self.peer_next_seq = seq.saturating_add(1);
+      let mut cid_bytes = seq.to_le_bytes();
+      if let Some(first) = cid_bytes.first_mut() {
+        *first ^= 0x55;
+      }
+      let mut tok = [0u8; 16];
+      if let Some(dst) = tok.get_mut(..8) {
+        dst.copy_from_slice(&seq.to_le_bytes());
+      }
+      if let Some(dst) = tok.get_mut(8..) {
+        dst.copy_from_slice(&seq.to_be_bytes());
+      }
+      if let Ok(cid) = ConnectionId::from_slice(&cid_bytes)
+        && let Ok(frame) = NewConnectionIdFrame::new(seq, seq, cid, tok)
+        && self.ids.from_peer(&frame).is_ok()
+        && let Some(new_peer) = self.ids.take()
+      {
+        let _ = self.ids.release(self.peer_active_num);
+        self.peer_active_num = new_peer;
+        acc = acc.wrapping_add(new_peer);
+      }
+
+      if self
+        .ids
+        .retired_by_peer(self.our_active_num, &self.our_next_cid)
+        .is_ok()
+      {
+        if let Some(gone) = self.ids.take_retired() {
+          acc = acc.wrapping_add(gone.len() as u64);
+        }
+        self.our_active_num = self.our_active_num.saturating_add(1);
+        self.our_active_cid = self.our_next_cid;
+        self.salt = self.salt.saturating_add(1);
+        let mut next_raw = self.salt.to_le_bytes();
+        if let Some(first) = next_raw.first_mut() {
+          *first ^= 0xaa;
+        }
+        let next_cid = ConnectionId::from_slice(&next_raw).unwrap_or(self.our_active_cid);
+        let mut our_tok = [0u8; 16];
+        if let Some(dst) = our_tok.get_mut(..8) {
+          dst.copy_from_slice(&self.salt.to_le_bytes());
+        }
+        if self.ids.bring(next_cid, ResetToken::new(our_tok)) {
+          self.our_next_cid = next_cid;
+        }
+      }
+
+      while let Some((what, _)) = self.ids.owed() {
+        self.ids.sent(what);
+        self.ids.settled(what, Fate::Acked);
+        acc = acc.wrapping_add(1);
+      }
+    }
+    acc
   }
 }

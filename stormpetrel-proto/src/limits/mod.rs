@@ -451,7 +451,7 @@ impl Limits {
   #[cfg_attr(docsrs, doc(cfg(any(feature = "alloc", feature = "std"))))]
   #[inline]
   pub const fn max_memory(&self) -> Reserved {
-    let rec = self.recovery_memory::<crate::stream::types::Item>();
+    let rec = self.recovery_memory::<[u8; MAX_ITEM_BYTES]>();
     crate::stream::streams_memory::<[usize; 4]>(self, rec)
   }
 }

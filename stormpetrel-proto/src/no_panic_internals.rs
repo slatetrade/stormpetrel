@@ -21,7 +21,7 @@ use crate::{
   packet::{InitialHeader, PacketType, ProtectedPacket, ShortHeader, decode_packet},
   packet_number,
   received::{EcnCodepoint, Received, Space},
-  recovery::{Fate, Recovery, Sent, View},
+  recovery::{Fate, Recovery, Sent, Settle, Settled, View},
   stream::{
     Needed, Streams,
     types::{Item, Level, PeerLimits, StreamId},
@@ -68,8 +68,32 @@ const fn ecn_of(code: u8) -> EcnCodepoint {
   }
 }
 
+struct NoPanicSettle<'a>(&'a mut u64);
+
+impl Settle<u32> for NoPanicSettle<'_> {
+  #[inline]
+  fn item(&mut self, id: u32, fate: Fate) {
+    let tag = match fate {
+      Fate::Acked => 1u64,
+      Fate::Lost => 2u64,
+    };
+    *self.0 = self.0.wrapping_add(u64::from(id)).wrapping_add(tag);
+  }
+
+  #[inline]
+  fn packet(&mut self, packet: Settled) {
+    *self.0 = self
+      .0
+      .wrapping_add(packet.number)
+      .wrapping_add(u64::from(packet.size))
+      .wrapping_add(u64::from(packet.path_probe));
+  }
+}
+
 /// Forwards to `Received::is_new`, `Received::insert`, `Received::should_ack`,
-/// `Received::ack_deadline`, `Received::write`, and `Received::ack_acked`.
+/// `Received::ack_deadline`, `Received::rides`, `Received::open_ranges`,
+/// `Received::set_ack_every`, `Received::encoded_len`, `Received::write`, and
+/// `Received::ack_acked`.
 #[inline]
 pub fn received_insert_and_write(
   space: u8,
@@ -81,25 +105,31 @@ pub fn received_insert_and_write(
   out: &mut [u8],
 ) -> usize {
   let eliciting = (flags & 1) != 0;
-  let ecn = flags >> 1;
+  let ecn = (flags >> 1) & 3;
+  let least = usize::from((flags >> 3) & 31);
+  let every = (flags >> 6) & 3;
   let mut rx = Received::new(space_of(space));
+  rx.set_ack_every(every);
   let t0 = Time::from_nanos(now_ns);
   let t1 = t0.saturating_add(Duration::from_millis(2));
   let mut acc = usize::from(rx.is_new(pn0));
   acc = acc.wrapping_add(usize::from(rx.insert(t0, pn0, eliciting, ecn_of(ecn))));
   acc = acc.wrapping_add(usize::from(rx.insert(t1, pn1, eliciting, ecn_of(ecn))));
   acc = acc.wrapping_add(usize::from(rx.should_ack(t1)));
+  acc = acc.wrapping_add(usize::from(rx.rides()));
+  acc = acc.wrapping_add(rx.open_ranges());
+  acc = acc.wrapping_add(rx.encoded_len(t1, room));
   if let Some(dl) = rx.ack_deadline() {
     acc = acc.wrapping_add(dl.as_nanos() as usize);
   }
-  if let Some((len, largest)) = rx.write(t1, room, out) {
+  if let Some((len, largest)) = rx.write(t1, room, least, out) {
     acc = acc.wrapping_add(len).wrapping_add(largest as usize);
     rx.ack_acked(largest);
   }
   acc.wrapping_add(rx.range_count())
 }
 
-/// Forwards to `Recovery::sent`.
+/// Forwards to non-allocating `Recovery::probe_timeout` and `Recovery::sent`.
 #[inline]
 pub fn recovery_sent(
   rec: &mut NoPanicRecovery,
@@ -108,9 +138,11 @@ pub fn recovery_sent(
   size: u16,
   flags: u8,
 ) -> u64 {
+  let now = Time::from_nanos(now_ns);
+  let sp = space_of(space);
   let pn = rec.0.sent(
-    Time::from_nanos(now_ns),
-    space_of(space),
+    now,
+    sp,
     Sent {
       size,
       eliciting: (flags & 1) != 0,
@@ -120,6 +152,7 @@ pub fn recovery_sent(
     },
   );
   pn.wrapping_add(rec.0.in_flight())
+    .wrapping_add(rec.0.probe_timeout().as_nanos() as u64)
 }
 
 /// Forwards to `Recovery::handle_ack`.
@@ -135,26 +168,20 @@ pub fn recovery_handle_ack(
   let Ok((_, Frame::Ack(ack))) = decode_frame(ack_wire) else {
     return 0;
   };
-  let mut settled = 0u64;
+  let mut acc = 0u64;
   let res = rec.0.handle_ack(
     Time::from_nanos(now_ns),
     space_of(space),
     &ack,
     Duration::from_nanos(delay_ns),
     confirmed,
-    |id, fate| {
-      let tag = match fate {
-        Fate::Acked => 1u64,
-        Fate::Lost => 2u64,
-      };
-      settled = settled.wrapping_add(u64::from(id)).wrapping_add(tag);
-    },
+    NoPanicSettle(&mut acc),
   );
   let code = match res {
     Ok(()) => 1u64,
     Err(err) => err.code(),
   };
-  settled
+  acc
     .wrapping_add(code)
     .wrapping_add(rec.0.window())
     .wrapping_add(rec.0.in_flight())
@@ -186,9 +213,7 @@ pub fn recovery_handle_deadline(
     may_send,
   };
   let mut acc = rec.0.deadline(&view).map_or(0u64, Time::as_nanos);
-  let owed = rec.0.handle_deadline(now, &view, |id, _| {
-    acc = acc.wrapping_add(u64::from(id));
-  });
+  let owed = rec.0.handle_deadline(now, &view, NoPanicSettle(&mut acc));
   acc
     .wrapping_add(u64::from(owed.get(Space::Initial)))
     .wrapping_add(u64::from(owed.get(Space::Handshake)))
@@ -210,25 +235,36 @@ pub fn recovery_lifecycle_ops(
     .0
     .set_peer_max_ack_delay(Duration::from_millis(delay_ms));
   rec.0.idle();
-  let skipped = rec.0.skip_next(space_of(space));
+  let sp = space_of(space);
+  let skipped = rec.0.skip_next(sp);
   let mut acc = skipped
     .wrapping_add(rec.0.window())
     .wrapping_add(rec.0.in_flight())
     .wrapping_add(u64::from(rec.0.ecn_capable()))
+    .wrapping_add(rec.0.probe_timeout().as_nanos() as u64)
     .wrapping_add(rec.0.min_rtt().map_or(0, |d| d.as_nanos() as u64));
   match mode & 3 {
-    0 => rec.0.discard(space_of(space), |id, _| {
-      acc = acc.wrapping_add(u64::from(id));
-    }),
-    1 => rec.0.retry(|id, _| {
-      acc = acc.wrapping_add(u64::from(id));
-    }),
-    2 => rec.0.cancel_pending(space_of(space), |id, _| {
-      acc = acc.wrapping_add(u64::from(id));
-    }),
-    _ => rec.0.new_path(),
+    0 => rec.0.discard(sp, NoPanicSettle(&mut acc)),
+    1 => rec.0.retry(NoPanicSettle(&mut acc)),
+    2 => rec.0.cancel_pending(sp, NoPanicSettle(&mut acc)),
+    _ => {
+      let state = rec.0.new_path();
+      acc = acc.wrapping_add(state.probe_timeout().as_nanos() as u64);
+    }
   }
   acc
+}
+
+/// Forwards to `Recovery::new_path`, `PathState::probe_timeout`, and
+/// `Recovery::restore_path`.
+#[inline]
+pub fn recovery_restore_path(rec: &mut NoPanicRecovery, now_ns: u64) -> u64 {
+  let state = rec.0.new_path();
+  let pto = state.probe_timeout().as_nanos() as u64;
+  rec.0.restore_path(Time::from_nanos(now_ns), state);
+  pto
+    .wrapping_add(rec.0.window())
+    .wrapping_add(rec.0.in_flight())
 }
 
 /// Opaque pre-reserved `Streams` wrapper constructed outside `#[no_panic]`

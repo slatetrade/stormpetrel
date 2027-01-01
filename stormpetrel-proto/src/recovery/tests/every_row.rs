@@ -1926,15 +1926,25 @@ fn sec3_point6_idle_and_full_suppress_window_growth() {
 
     // Fill congestion window so room() returns Window, clearing idle.
     let mut pn = 1u64;
-    while matches!(rec.room(ms(30), Space::Data, true), Room::Octets(_)) {
-      let _ = rec.sent(ms(30), Space::Data, pkt(1200, true));
-      pn += 1;
+    let mut send_t = ms(30);
+    loop {
+      match rec.room(send_t, Space::Data, true) {
+        Room::Octets(_) => {
+          let _ = rec.sent(send_t, Space::Data, pkt(1200, true));
+          pn += 1;
+        }
+        Room::Pace(until) => {
+          send_t = until;
+        }
+        Room::Window => break,
+        Room::Full => panic!("unexpected Room::Full"),
+      }
     }
     let last = pn - 1;
     let b1 = encode_ack_buf(&[(1, last)], None);
     rec
       .handle_ack(
-        ms(50),
+        send_t.saturating_add(Duration::from_millis(20)),
         Space::Data,
         &decode_ack_buf(&b1),
         Duration::ZERO,
@@ -2617,20 +2627,29 @@ fn sec7_pace_retains_sub_octet_credit_under_rapid_polling() {
   };
 
   let mut pacer = Pacer::new(d);
-  // Drain the initial 10-datagram burst bucket at t = 0 so steady-state refill
-  // alone supplies every subsequent octet.
-  for _ in 0..10 {
-    assert!(pacer.check(Time::from_nanos(0), window, rtt, d).is_ok());
-    pacer.on_sent(Time::from_nanos(0), d, window, rtt, d);
+  // Drain the initial bucket at t = 0 so steady-state refill alone supplies every
+  // subsequent octet.
+  let mut initial_burst = 0u64;
+  while pacer
+    .check(Time::from_nanos(0), window, Some(rtt), d)
+    .is_ok()
+  {
+    pacer.on_sent(Time::from_nanos(0), d, window, Some(rtt), d);
+    initial_burst += 1;
   }
-  assert!(pacer.check(Time::from_nanos(0), window, rtt, d).is_err());
+  assert!(initial_burst >= 1);
+  assert!(
+    pacer
+      .check(Time::from_nanos(0), window, Some(rtt), d)
+      .is_err()
+  );
 
   let mut now_ns = poll_ns;
   let mut sent = 0u64;
   while now_ns <= duration_ns {
     let now = Time::from_nanos(now_ns);
-    if pacer.check(now, window, rtt, d).is_ok() {
-      pacer.on_sent(now, d, window, rtt, d);
+    if pacer.check(now, window, Some(rtt), d).is_ok() {
+      pacer.on_sent(now, d, window, Some(rtt), d);
       sent += d;
     }
     now_ns += poll_ns;
@@ -2639,7 +2658,7 @@ fn sec7_pace_retains_sub_octet_credit_under_rapid_polling() {
   // Target rate: 1.25 * window / rtt = 150,000 octets/s (within 1%).
   let expected = if cfg!(miri) { 15_000u64 } else { 150_000u64 };
   let measured = if cfg!(miri) {
-    let _ = pacer.check(Time::from_nanos(duration_ns), window, rtt, d);
+    let _ = pacer.check(Time::from_nanos(duration_ns), window, Some(rtt), d);
     sent + pacer.tokens()
   } else {
     sent

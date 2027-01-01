@@ -26,7 +26,7 @@ use crate::{
   packet::{InitialHeader, LongHeader, LongHeaderKind, PacketType, ShortHeader, decode_packet},
   packet_number::{EncodedPacketNumber, PacketNumberLen},
   received::{EcnCodepoint, Received, Space},
-  recovery::{Fate, Recovery, Room, Sent, View},
+  recovery::{Fate, PathState, Recovery, Room, Sent, View},
   stream::{
     Needed, Streams,
     types::{Item, Level, PeerLimits, Rank, StreamId},
@@ -141,6 +141,7 @@ pub fn fuzz_recovery(data: &[u8]) -> Result<(), &'static str> {
   let mut next_item = 1u32;
   let mut tracker = FuzzTracker::new();
   let mut sent_pns: [Vec<u64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+  let mut saved_path: Option<PathState> = None;
 
   while let Some(op) = cur.u8() {
     let dt_ms = u64::from(op >> 4);
@@ -245,7 +246,14 @@ pub fn fuzz_recovery(data: &[u8]) -> Result<(), &'static str> {
           && let Some(slice) = wire.get(..len)
           && let Ok((_, Frame::Ack(ack))) = decode_frame(slice)
         {
-          let _ = rec.handle_ack(now, sp, &ack, delay, confirmed, |id, _| tracker.settle(id));
+          let ack_now = if (sel & 0x40) != 0 {
+            Time::from_nanos(now_ns.saturating_sub(5_000_000))
+          } else {
+            now
+          };
+          let _ = rec.handle_ack(ack_now, sp, &ack, delay, confirmed, |id, _| {
+            tracker.settle(id)
+          });
         }
       }
       6 => {
@@ -297,9 +305,16 @@ pub fn fuzz_recovery(data: &[u8]) -> Result<(), &'static str> {
         }
       }
       11 => {
-        rec.new_path();
+        if (op & 0x10) != 0
+          && let Some(state) = saved_path
+        {
+          let _ = state.probe_timeout();
+          rec.restore_path(now, state);
+        } else {
+          saved_path = Some(rec.new_path());
+        }
         if rec.in_flight() != 0 {
-          return Err("in_flight not zero after new_path");
+          return Err("in_flight not zero after path change");
         }
       }
       12 => {
@@ -312,10 +327,19 @@ pub fn fuzz_recovery(data: &[u8]) -> Result<(), &'static str> {
       }
       13 => {
         let Some(b) = cur.u8() else { break };
-        let _ = rec.skip_next(space_of(b));
+        let sp = space_of(b);
+        if (b & 0x80) != 0 {
+          let _ = rec.give_way(sp, |id, _| tracker.settle(id));
+        } else if (b & 0x40) != 0 {
+          rec.rest();
+        } else {
+          let _ = rec.skip_next(sp);
+        }
+        let _ = rec.probe_timeout();
       }
       14 | 15 => {
-        // Exercise `Received`: is_new, insert, should_ack, ack_deadline, write, ack_acked.
+        // Exercise `Received`: is_new, insert, should_ack, ack_deadline, rides,
+        // open_ranges, set_ack_every, encoded_len, write (with and without least), ack_acked.
         let Some(b) = cur.u8() else { break };
         let Some(pn_raw) = cur.u16() else { break };
         let sp = space_of(b);
@@ -323,6 +347,9 @@ pub fn fuzz_recovery(data: &[u8]) -> Result<(), &'static str> {
         let ecn = ecn_of(b >> 3);
         let pn = u64::from(pn_raw);
         if let Some(tracker) = rx.get_mut(sp.index()) {
+          if (b & 0x20) != 0 {
+            tracker.set_ack_every((b & 3).saturating_add(1));
+          }
           let was_new = tracker.is_new(pn);
           let inserted = tracker.insert(now, pn, eliciting, ecn);
           if was_new != inserted {
@@ -330,20 +357,41 @@ pub fn fuzz_recovery(data: &[u8]) -> Result<(), &'static str> {
           }
           let _ = tracker.should_ack(now);
           let _ = tracker.ack_deadline();
+          let _ = tracker.rides();
+          let _ = tracker.open_ranges();
           let room = usize::from(b).saturating_add(1);
+          let least = if (b & 0x40) != 0 {
+            usize::from(b & 0x1f).min(26)
+          } else {
+            0
+          };
+          let planned = tracker.encoded_len(now, room);
           let mut out = [0u8; 256];
-          if let Some((written, largest)) = tracker.write(now, room, &mut out) {
-            let Some(slice) = out.get(..written) else {
-              return Err("Received::write exceeded buffer");
-            };
-            let Ok((used, Frame::Ack(ack))) = decode_frame(slice) else {
-              return Err("Received::write produced undecodable ACK");
-            };
-            if used != written || ack.largest_acked() != largest {
-              return Err("Received::write decoded length or largest mismatch");
+          match tracker.write(now, room, least, &mut out) {
+            Some((written, largest)) => {
+              if least == 0 && written != planned {
+                return Err("Received::encoded_len disagreed with write(_, _, 0, _)");
+              }
+              if written < least || written > room {
+                return Err("Received::write violated least or room bound");
+              }
+              let Some(slice) = out.get(..written) else {
+                return Err("Received::write exceeded buffer");
+              };
+              let Ok((used, Frame::Ack(ack))) = decode_frame(slice) else {
+                return Err("Received::write produced undecodable ACK");
+              };
+              if used != written || ack.largest_acked() != largest {
+                return Err("Received::write decoded length or largest mismatch");
+              }
+              if (b & 0x80) != 0 {
+                tracker.ack_acked(largest);
+              }
             }
-            if (b & 0x80) != 0 {
-              tracker.ack_acked(largest);
+            None => {
+              if least == 0 && planned != 0 {
+                return Err("Received::encoded_len non-zero when write(_, _, 0, _) returned None");
+              }
             }
           }
         }

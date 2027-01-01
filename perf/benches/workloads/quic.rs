@@ -24,8 +24,12 @@
 //! - `quic_recovery_full_ring_1000`: packet ring held at its `8_192` bound while
 //!   `n` rounds (500 at `lo`, 1,000 at `hi`) each acknowledge two packets, send
 //!   two replacements, and query `room` against the full ring.
+//! - `quic_recovery_new_path`: `n` calls to `Recovery::new_path` while the
+//!   packet ring sits at its `8_192` bound.
 //! - `quic_received_in_order`: `n` pairs of in-order eliciting packets received,
 //!   each followed by encoding an `ACK` for two and pruning the range.
+//! - `quic_received_encoded_len`: `n` calls to `Received::encoded_len` over a
+//!   four-range received tracker.
 //! - `quic_stream_in_order_take`: `n` contiguous 1 KiB `STREAM` pieces received
 //!   in order and taken immediately.
 //! - `quic_stream_gap_64k`: `n` rounds buffering 64 KiB behind a 1 KiB gap then
@@ -436,6 +440,15 @@ pub(super) fn recovery_full_ring_1000(n: usize, region: &mut Region<'_>) {
   });
 }
 
+pub(super) fn recovery_new_path(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchFullRing::new().expect("reserve full-ring recovery");
+  assert!(bench.run_new_path(1) > 0);
+
+  region(&mut || {
+    black_box(bench.run_new_path(black_box(n)));
+  });
+}
+
 pub(super) fn received_in_order(n: usize, region: &mut Region<'_>) {
   let mut bench = BenchReceived::new();
   let mut out = [0u8; 64];
@@ -447,6 +460,21 @@ pub(super) fn received_in_order(n: usize, region: &mut Region<'_>) {
     for _ in 0..n {
       now_ns = now_ns.wrapping_add(1_000_000);
       acc = acc.wrapping_add(bench.run_in_order_pair(black_box(now_ns), black_box(&mut out)));
+    }
+    black_box(acc);
+  });
+}
+
+pub(super) fn received_encoded_len(n: usize, region: &mut Region<'_>) {
+  let bench = BenchReceived::with_four_ranges();
+  assert!(bench.run_encoded_len(10_000_000, 256) > 0);
+
+  let mut now_ns = 10_000_000u64;
+  region(&mut || {
+    let mut acc = 0usize;
+    for _ in 0..n {
+      now_ns = now_ns.wrapping_add(250_000);
+      acc = acc.wrapping_add(bench.run_encoded_len(black_box(now_ns), black_box(256)));
     }
     black_box(acc);
   });

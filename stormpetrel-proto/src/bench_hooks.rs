@@ -171,6 +171,17 @@ impl BenchFullRing {
     }
     full_hits
   }
+
+  /// Runs `rounds` calls to `new_path` while the packet ring sits at its full
+  /// `8_192` bound.
+  pub fn run_new_path(&mut self, rounds: usize) -> u64 {
+    let mut acc = 0u64;
+    for _ in 0..rounds {
+      let saved = self.rec.new_path();
+      acc = acc.wrapping_add(saved.probe_timeout().as_nanos() as u64);
+    }
+    acc
+  }
 }
 
 /// Zero-allocation received-packet benchmark harness.
@@ -207,12 +218,37 @@ impl BenchReceived {
     let t1 = t0.saturating_add(Duration::from_micros(500));
     let _ = self.rx.insert(t0, pn0, true, EcnCodepoint::NotEct);
     let _ = self.rx.insert(t1, pn1, true, EcnCodepoint::NotEct);
-    if let Some((len, largest)) = self.rx.write(t1, out.len(), out) {
+    if let Some((len, largest)) = self.rx.write(t1, out.len(), 0, out) {
       self.rx.ack_acked(largest);
       len
     } else {
       0
     }
+  }
+
+  /// Creates an Application Data received-packet tracker pre-populated with
+  /// four disjoint packet-number ranges for benchmarking `encoded_len`.
+  pub fn with_four_ranges() -> Self {
+    let mut rx = Received::new(Space::Data);
+    let mut t_ns = 1_000_000u64;
+    for base in [70u64, 80, 90, 100] {
+      for off in 0u64..=6 {
+        let _ = rx.insert(
+          Time::from_nanos(t_ns),
+          base.saturating_add(off),
+          true,
+          EcnCodepoint::NotEct,
+        );
+        t_ns = t_ns.saturating_add(200_000);
+      }
+    }
+    Self { rx, next_pn: 107 }
+  }
+
+  /// Computes `Received::encoded_len` for `room` octets at `now_ns`.
+  #[inline]
+  pub fn run_encoded_len(&self, now_ns: u64, room: usize) -> usize {
+    self.rx.encoded_len(Time::from_nanos(now_ns), room)
   }
 }
 

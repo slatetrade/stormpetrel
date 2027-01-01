@@ -119,3 +119,28 @@ fn buffer_too_small_writes_nothing() {
   );
   assert!(out.iter().all(|&b| b == 0xee));
 }
+
+#[test]
+fn overflowing_initial_token_length_reports_exact_truncation() {
+  // Initial header with empty DCID/SCID and token length 0xffff_ffff starting
+  // at offset 15: both 32-bit and 64-bit targets must report Truncated with the
+  // exact missing count rather than failing offset addition.
+  let wire = [
+    0xc0, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff,
+  ];
+  let expected = PacketError::Truncated(TruncatedDetail::new(u32::MAX as usize));
+  assert_eq!(decode_packet(&wire, 0).unwrap_err(), expected);
+
+  let mut iter = decode_datagram(&wire, 0);
+  assert_eq!(iter.next().unwrap().unwrap_err(), expected);
+  assert!(iter.next().is_none());
+
+  let wire_plus_one = [
+    0xc0, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0xc0, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xaa,
+  ];
+  let expected_minus_one = PacketError::Truncated(TruncatedDetail::new((u32::MAX - 1) as usize));
+  assert_eq!(
+    decode_packet(&wire_plus_one, 0).unwrap_err(),
+    expected_minus_one
+  );
+}

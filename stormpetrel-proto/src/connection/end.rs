@@ -228,12 +228,7 @@ impl End {
           }
         }
       }
-      State::Draining => {
-        if matches!(reason, Reason::Reset) {
-          self.clear_flag(FLAG_CLOSE_OWED);
-        }
-      }
-      State::Over => {}
+      State::Draining | State::Over => {}
     }
   }
 

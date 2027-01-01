@@ -1088,12 +1088,7 @@ impl ReferenceEnd {
           }
         }
       }
-      ModelState::Draining => {
-        if matches!(reason, Reason::Reset) {
-          self.close_owed = false;
-        }
-      }
-      ModelState::Over => {}
+      ModelState::Draining | ModelState::Over => {}
     }
   }
 

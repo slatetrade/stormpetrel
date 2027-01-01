@@ -3,7 +3,7 @@
 //! tracking, and RFC 9002 / ECN edge behaviors.
 
 use core::{cmp::Reverse, time::Duration};
-use std::{collections::BinaryHeap, vec, vec::Vec};
+use std::{alloc::Global, collections::BinaryHeap, vec, vec::Vec};
 
 use crate::{
   frame::{EcnCounts, Frame, decode_frame},
@@ -15,7 +15,7 @@ use crate::{
 use super::{
   super::{
     DEFAULT_PEER_MAX_ACK_DELAY, Fate, INITIAL_DATAGRAM, INITIAL_RTT, PathState, Recovery, Room,
-    Sent, Settle, Settled, View, pace::Pacer,
+    Settle, Settled, View, pace::Pacer,
   },
   MS, decode_ack_buf, encode_ack_buf, pkt,
 };
@@ -23,7 +23,7 @@ use super::{
 const NS: u64 = 1_000_000_000;
 
 fn new_rec(client: bool, limits: Limits) -> Recovery<u32> {
-  Recovery::new(client, limits)
+  Recovery::with_reserved(client, limits, Global).expect("reserve")
 }
 
 fn base_view(client: bool, confirmed: bool) -> View {
@@ -152,7 +152,7 @@ fn settled_delivered_after_items_and_for_evicted_path_probes_only() {
   let mut probe_info = pkt(1_200, true);
   probe_info.path_probe = true;
   assert!(rec_probe.item(Space::Data, 70));
-  let _ = rec_probe.sent(Time::from_nanos(1 * MS), Space::Data, probe_info);
+  let _ = rec_probe.sent(Time::from_nanos(MS), Space::Data, probe_info);
   assert!(rec_probe.item(Space::Data, 71));
   let _ = rec_probe.sent(Time::from_nanos(2 * MS), Space::Data, pkt(1_200, true));
   for k in 2..32u64 {
@@ -171,7 +171,7 @@ fn settled_delivered_after_items_and_for_evicted_path_probes_only() {
       Event::Packet(Settled {
         space: Space::Data,
         number: 0,
-        at: Time::from_nanos(1 * MS),
+        at: Time::from_nanos(MS),
         size: 1_200,
         path_probe: true,
         fate: Fate::Lost,
@@ -187,7 +187,7 @@ fn settled_delivered_after_items_and_for_evicted_path_probes_only() {
   // `give_way` eviction also reports `path_probe == true` only.
   let mut rec_gw = new_rec(true, limits);
   assert!(rec_gw.item(Space::Data, 80));
-  let _ = rec_gw.sent(Time::from_nanos(1 * MS), Space::Data, probe_info);
+  let _ = rec_gw.sent(Time::from_nanos(MS), Space::Data, probe_info);
   for k in 1..32u64 {
     let _ = rec_gw.sent(
       Time::from_nanos((k + 1) * MS),
@@ -205,7 +205,7 @@ fn settled_delivered_after_items_and_for_evicted_path_probes_only() {
       Event::Packet(Settled {
         space: Space::Data,
         number: 0,
-        at: Time::from_nanos(1 * MS),
+        at: Time::from_nanos(MS),
         size: 1_200,
         path_probe: true,
         fate: Fate::Lost,
@@ -221,7 +221,7 @@ fn settled_delivered_after_items_and_for_evicted_path_probes_only() {
   assert_eq!(events, vec![Event::Item(91, Fate::Lost)]);
 
   assert!(rec_life.item(Space::Initial, 92));
-  let _ = rec_life.sent(Time::from_nanos(1 * MS), Space::Initial, probe_info);
+  let _ = rec_life.sent(Time::from_nanos(MS), Space::Initial, probe_info);
   events.clear();
   rec_life.discard(Space::Initial, EventRecorder(&mut events));
   assert_eq!(events, vec![Event::Item(92, Fate::Acked)]);
@@ -321,10 +321,10 @@ fn rest_releases_empty_data_rings_and_keeps_live_ones() {
   let limits = Limits::new()
     .with_max_packets_in_flight(64)
     .with_max_items(128);
-  let mut rec = new_rec(true, limits);
+  let mut rec = Recovery::<u32>::new(true, limits);
 
   assert!(rec.item(Space::Data, 1));
-  let pn = rec.sent(Time::from_nanos(1 * MS), Space::Data, pkt(1_200, true));
+  let pn = rec.sent(Time::from_nanos(MS), Space::Data, pkt(1_200, true));
   let (pc, ic) = rec.ring_capacities(Space::Data);
   assert!(pc > 0 && ic > 0);
 
@@ -772,7 +772,7 @@ fn pacer_cap_exact_values_and_token_clamping_and_backwards_time() {
   );
   assert_eq!(pacer.tokens(), 0);
   let back = pacer.check(
-    Time::from_nanos(1 * MS),
+    Time::from_nanos(MS),
     14_500,
     Some(Duration::from_millis(100)),
     1_450,
@@ -1052,7 +1052,7 @@ fn coarse_driver_wakeups_deliver_95_percent_and_idle_stays_bounded() {
   // calls `idle()` keeps its window bounded (`dry` suppresses `paced`).
   for alg in [CongestionAlgorithm::Cubic, CongestionAlgorithm::NewReno] {
     let limits = Limits::new().with_congestion(alg);
-    let mut rec = Recovery::<u32>::new(true, limits);
+    let mut rec = new_rec(true, limits);
     let mut now_ns = 0u64;
     // Grow window once to 20 datagrams so burst of 4 is strictly under half window.
     let mut lo = 0u64;

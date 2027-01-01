@@ -1926,15 +1926,25 @@ fn sec3_point6_idle_and_full_suppress_window_growth() {
 
     // Fill congestion window so room() returns Window, clearing idle.
     let mut pn = 1u64;
-    while matches!(rec.room(ms(30), Space::Data, true), Room::Octets(_)) {
-      let _ = rec.sent(ms(30), Space::Data, pkt(1200, true));
-      pn += 1;
+    let mut send_t = ms(30);
+    loop {
+      match rec.room(send_t, Space::Data, true) {
+        Room::Octets(_) => {
+          let _ = rec.sent(send_t, Space::Data, pkt(1200, true));
+          pn += 1;
+        }
+        Room::Pace(until) => {
+          send_t = until;
+        }
+        Room::Window => break,
+        Room::Full => panic!("unexpected Room::Full"),
+      }
     }
     let last = pn - 1;
     let b1 = encode_ack_buf(&[(1, last)], None);
     rec
       .handle_ack(
-        ms(50),
+        send_t.saturating_add(Duration::from_millis(20)),
         Space::Data,
         &decode_ack_buf(&b1),
         Duration::ZERO,

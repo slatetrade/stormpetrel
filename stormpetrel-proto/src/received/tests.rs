@@ -712,8 +712,15 @@ fn received_rides_and_quiet_most() {
   assert!(!rx.should_ack(t0));
   assert!(rx.rides());
 
-  // Settling everything clears rides even if packets were not written yet via a later ACK.
+  // `ack_acked` before writing cannot settle an unwritten packet, so it still rides.
   rx.ack_acked(next_pn);
+  assert!(rx.rides());
+
+  // Writing clears rides; settling leaves nothing unsettled so rides stays false.
+  let (_, largest) = rx.write(t0, 64, 0, &mut buf).unwrap();
+  assert_eq!(largest, next_pn);
+  assert!(!rx.rides());
+  rx.ack_acked(largest);
   assert!(!rx.rides());
 }
 

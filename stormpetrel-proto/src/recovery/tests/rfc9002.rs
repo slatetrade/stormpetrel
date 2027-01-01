@@ -135,6 +135,7 @@ struct Rfc9002Model {
   prev_paced: bool,
   dry: bool,
   prev_dry: bool,
+  app_limited: bool,
   cap_pkts: [usize; 3],
 }
 
@@ -173,6 +174,7 @@ impl Rfc9002Model {
       prev_paced: false,
       dry: false,
       prev_dry: false,
+      app_limited: false,
       cap_pkts: [
         limits.handshake_packet_cap(),
         limits.handshake_packet_cap(),
@@ -442,7 +444,7 @@ impl Rfc9002Model {
           } else {
             !(self.window_limited || self.prev_window_limited)
           };
-        if !underused && !self.recovery_start.is_some_and(|s| p.sent_ns <= s) {
+        if !self.app_limited && !underused && !self.recovery_start.is_some_and(|s| p.sent_ns <= s) {
           if self.cwnd < self.ssthresh {
             self.cwnd += p.size as f64;
           } else {
@@ -644,9 +646,18 @@ fn recovery_matches_rfc9002_model_over_10_000_histories() {
       if roll < 48 {
         if rng.chance(0.35) {
           match rec.room(Time::from_nanos(now_ns), space, confirmed) {
-            Room::Full => model.dry = true,
-            Room::Pace(_) => model.paced = true,
-            Room::Window | Room::Octets(_) => {}
+            Room::Full => {
+              model.dry = true;
+              model.app_limited = true;
+            }
+            Room::Pace(_) => {
+              model.paced = true;
+              model.app_limited = false;
+            }
+            Room::Window => {
+              model.app_limited = false;
+            }
+            Room::Octets(_) => {}
           }
         }
         let eliciting = rng.chance(0.85);
@@ -679,6 +690,7 @@ fn recovery_matches_rfc9002_model_over_10_000_histories() {
       } else if roll < 52 {
         rec.idle();
         model.dry = true;
+        model.app_limited = true;
       } else if roll < 86 {
         let pool = &sent_nums[space.index()];
         if pool.is_empty() {

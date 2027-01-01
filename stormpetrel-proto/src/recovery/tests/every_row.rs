@@ -1626,6 +1626,92 @@ fn sec3_point5_path_probe_loss_and_gap_break_for_persistent_congestion() {
 }
 
 #[test]
+fn sec3_point5_acked_ack_only_packet_breaks_persistent_congestion() {
+  // 1. ACK-only packet acknowledged in the same multi-range ACK between two
+  //    lost eliciting packets breaks the persistent-congestion run.
+  let mut r1 = new_rec(
+    true,
+    Limits::new().with_congestion(CongestionAlgorithm::NewReno),
+  );
+  let _ = r1.sent(ms(0), Space::Data, pkt(1200, true)); // pn 0
+  let b0 = encode_ack_buf(&[(0, 0)], None);
+  r1.handle_ack(
+    ms(10),
+    Space::Data,
+    &decode_ack_buf(&b0),
+    Duration::ZERO,
+    true,
+    |_, _| {},
+  )
+  .unwrap();
+  let w_pre = r1.window();
+
+  let _ = r1.sent(ms(20), Space::Data, pkt(1200, true)); // pn 1 (lost)
+  let _ = r1.sent(ms(22), Space::Data, pkt(40, false)); // pn 2 (ACK-only, acked)
+  let _ = r1.sent(ms(300), Space::Data, pkt(1200, true)); // pn 3 (lost)
+  let _ = r1.sent(ms(301), Space::Data, pkt(1200, true)); // pn 4
+  let _ = r1.sent(ms(302), Space::Data, pkt(1200, true)); // pn 5
+  let _ = r1.sent(ms(303), Space::Data, pkt(1200, true)); // pn 6
+  let b_same = encode_ack_buf(&[(6, 6), (2, 2)], None);
+  r1.handle_ack(
+    ms(313),
+    Space::Data,
+    &decode_ack_buf(&b_same),
+    Duration::ZERO,
+    true,
+    |_, _| {},
+  )
+  .unwrap();
+  assert_eq!(r1.window(), w_pre / 2);
+
+  // 2. ACK-only packet acknowledged in an earlier ACK (not repeated in the
+  //    later ACK that declares both pn 1 and pn 3 lost) also breaks the run.
+  let mut r2 = new_rec(
+    true,
+    Limits::new().with_congestion(CongestionAlgorithm::NewReno),
+  );
+  let _ = r2.sent(ms(0), Space::Data, pkt(1200, true)); // pn 0
+  r2.handle_ack(
+    ms(10),
+    Space::Data,
+    &decode_ack_buf(&b0),
+    Duration::ZERO,
+    true,
+    |_, _| {},
+  )
+  .unwrap();
+  let w_pre2 = r2.window();
+
+  let _ = r2.sent(ms(20), Space::Data, pkt(1200, true)); // pn 1 (lost later)
+  let _ = r2.sent(ms(22), Space::Data, pkt(40, false)); // pn 2 (ACK-only)
+  let b2 = encode_ack_buf(&[(2, 2)], None);
+  r2.handle_ack(
+    ms(25),
+    Space::Data,
+    &decode_ack_buf(&b2),
+    Duration::ZERO,
+    true,
+    |_, _| {},
+  )
+  .unwrap();
+  let _ = r2.sent(ms(300), Space::Data, pkt(1200, true)); // pn 3 (lost)
+  let _ = r2.sent(ms(301), Space::Data, pkt(1200, true)); // pn 4
+  let _ = r2.sent(ms(302), Space::Data, pkt(1200, true)); // pn 5
+  let _ = r2.sent(ms(303), Space::Data, pkt(1200, true)); // pn 6
+  let b6 = encode_ack_buf(&[(6, 6)], None);
+  r2.handle_ack(
+    ms(313),
+    Space::Data,
+    &decode_ack_buf(&b6),
+    Duration::ZERO,
+    true,
+    |_, _| {},
+  )
+  .unwrap();
+  assert_eq!(r2.window(), w_pre2 / 2);
+}
+
+#[test]
 fn sec3_point6_loss_in_same_recovery_period_does_not_recut() {
   let mut rec = new_rec(
     true,

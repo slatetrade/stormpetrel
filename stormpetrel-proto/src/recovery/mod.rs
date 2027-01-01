@@ -1023,7 +1023,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     #[cfg(not(feature = "simulation"))]
     let _ = time_threshold_lost;
     if any_lost {
-      self.settle_lost(now, space, end_idx, true, &mut settle);
+      self.settle_lost(now, space, end_idx, Some((ack, prev_largest)), &mut settle);
     }
 
     // 6. Settle newly acknowledged records and grow the congestion window.
@@ -1216,17 +1216,64 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     now: Time,
     space: Space,
     end_idx: usize,
-    check_persistent: bool,
+    persistent_ack: Option<(&AckFrame<'_>, Option<u64>)>,
     settle: &mut impl FnMut(T, Fate),
   ) {
-    let pc_duration = self
-      .base_pto()
-      .saturating_add(self.peer_max_ack_delay)
-      .saturating_mul(PERSISTENT_CONGESTION_THRESHOLD);
-    let first_sample = self.first_rtt_sample;
-    let mut newest_lost_for_cc: Option<Time> = None;
-    let mut run_first_at: Option<Time> = None;
     let mut persistent = false;
+    if let (Some((ack, prev_largest)), Some(first_sample)) = (persistent_ack, self.first_rtt_sample)
+    {
+      let pc_duration = self
+        .base_pto()
+        .saturating_add(self.peer_max_ack_delay)
+        .saturating_mul(PERSISTENT_CONGESTION_THRESHOLD);
+      let mut run_last_at: Option<Time> = None;
+      let mut run_prev_pn: Option<u64> = None;
+      let mut ranges = ack.ranges();
+      let mut cur_range = ranges.next();
+
+      for idx in (0..end_idx).rev() {
+        let Some(&pkt) = self.space(space).packets.get(idx) else {
+          break;
+        };
+        if let Some(hi_pn) = run_prev_pn {
+          while cur_range.is_some_and(|r| r.smallest() >= hi_pn) {
+            cur_range = ranges.next();
+          }
+          let acked_between = cur_range.is_some_and(|r| r.largest() > pkt.number)
+            || prev_largest.is_some_and(|pl| pkt.number < pl && pl < hi_pn);
+          if acked_between {
+            run_last_at = None;
+            run_prev_pn = None;
+          }
+        }
+        if pkt.has(FLAG_JUST_LOST) {
+          if pkt.has(FLAG_ELICITING)
+            && pkt.has(FLAG_CURRENT_PATH)
+            && !pkt.has(FLAG_PATH_PROBE)
+            && pkt.at > first_sample
+          {
+            match run_last_at {
+              None => {
+                run_last_at = Some(pkt.at);
+                run_prev_pn = Some(pkt.number);
+              }
+              Some(last_at) => {
+                if last_at.since(pkt.at) > pc_duration {
+                  persistent = true;
+                  break;
+                }
+                run_prev_pn = Some(pkt.number);
+              }
+            }
+          }
+        } else if pkt.has(FLAG_SETTLED) || pkt.has(FLAG_JUST_ACKED) {
+          run_last_at = None;
+          run_prev_pn = None;
+        }
+      }
+    }
+
+    let mut newest_lost_for_cc: Option<Time> = None;
 
     for idx in 0..end_idx {
       let Some(&pkt) = self.space(space).packets.get(idx) else {
@@ -1250,23 +1297,6 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
             newest_lost_for_cc = Some(newest_lost_for_cc.map_or(pkt.at, |prev| prev.max(pkt.at)));
           }
         }
-        if check_persistent
-          && pkt.has(FLAG_ELICITING)
-          && pkt.has(FLAG_CURRENT_PATH)
-          && !pkt.has(FLAG_PATH_PROBE)
-          && first_sample.is_some_and(|first| pkt.at > first)
-        {
-          match run_first_at {
-            None => run_first_at = Some(pkt.at),
-            Some(first_at) if pkt.at.since(first_at) > pc_duration => persistent = true,
-            Some(_) => {}
-          }
-        }
-      } else if pkt.has(FLAG_SETTLED) || pkt.has(FLAG_JUST_ACKED) {
-        // An ACK-only packet acknowledged between two losses has no record here,
-        // so persistent congestion can collapse the window too early and never
-        // too late; RFC 9002 §7.6.2 allows that much.
-        run_first_at = None;
       }
     }
 
@@ -1466,7 +1496,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     #[cfg(not(feature = "simulation"))]
     let _ = (pkt_threshold_lost, time_threshold_lost);
     if any_lost {
-      self.settle_lost(now, space, end_idx, false, settle);
+      self.settle_lost(now, space, end_idx, None, settle);
     }
     self.space_mut(space).drain_settled();
   }

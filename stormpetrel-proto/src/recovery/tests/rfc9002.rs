@@ -275,7 +275,7 @@ impl Rfc9002Model {
     now_ns: f64,
     space: Space,
     check_persistent: bool,
-    acked_between: &[u64],
+    acked_between: &[(u64, u64)],
   ) -> Vec<u64> {
     let sp = &mut self.spaces[space.index()];
     let Some(largest) = sp.largest_acked else {
@@ -324,8 +324,11 @@ impl Rfc9002Model {
       let mut persistent = false;
       for &p in &lost {
         if let Some((prev_n, first_at)) = run_first {
-          // If any acked packet sits between prev_n and p.number, the gap broke.
-          if acked_between.iter().any(|&a| a > prev_n && a < p.number) {
+          // If any acked packet (including ACK-only) sits between prev_n and p.number, the gap broke.
+          if acked_between
+            .iter()
+            .any(|&(lo, hi)| lo < p.number && hi > prev_n)
+          {
             run_first = None;
           } else if p.eliciting
             && !p.path_probe
@@ -363,7 +366,7 @@ impl Rfc9002Model {
     ranges: &[(u64, u64)],
     delay_ns: f64,
     confirmed: bool,
-    acked_history: &mut Vec<u64>,
+    acked_history: &mut Vec<(u64, u64)>,
   ) -> Vec<u64> {
     let ack_largest = ranges[0].1;
     let sp = &mut self.spaces[space.index()];
@@ -379,11 +382,11 @@ impl Rfc9002Model {
     if quiet_hit.is_some() {
       sp.quiet = None;
     }
+    acked_history.extend_from_slice(ranges);
 
     let mut newly_acked = Vec::new();
     for k in acked_keys {
       let p = sp.sent.remove(&k).unwrap();
-      acked_history.push(k);
       newly_acked.push(p);
     }
 
@@ -511,7 +514,7 @@ impl Rfc9002Model {
     &mut self,
     now_ns: f64,
     view: &View,
-    acked_history: &[Vec<u64>; 3],
+    acked_history: &[Vec<(u64, u64)>; 3],
   ) -> Vec<u64> {
     let mut best_loss: Option<(f64, Space)> = None;
     for space in Space::ALL {
@@ -574,7 +577,7 @@ fn recovery_matches_rfc9002_model_over_10_000_histories() {
     let mut confirmed = false;
     let mut keys = [true, true, true];
     let mut sent_nums: [Vec<u64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-    let mut acked_hist: [Vec<u64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut acked_hist: [Vec<(u64, u64)>; 3] = [Vec::new(), Vec::new(), Vec::new()];
 
     let steps = if cfg!(miri) { 30 } else { 85 };
     for _ in 0..steps {

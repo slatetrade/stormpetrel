@@ -320,7 +320,17 @@ impl End {
       self.reason = Some(reason);
     }
     self.state = State::Over;
-    self.clear_flag(FLAG_CLOSE_OWED);
+    if matches!(
+      reason,
+      Reason::OursTransport {
+        error: TransportError::AeadLimitReached,
+        ..
+      }
+    ) {
+      self.set_flag(FLAG_CLOSE_OWED);
+    } else {
+      self.clear_flag(FLAG_CLOSE_OWED);
+    }
     self.clear_flag(FLAG_PING_OWED);
     self.end_at = Time::from_nanos(0);
   }

@@ -768,12 +768,6 @@ impl Paths {
     {
       return Some(Spot::Last);
     }
-    if self.probed.is_occupied()
-      && self.allows(Spot::Probed) >= PROBE_MIN_ALLOWS
-      && (self.has_answer(Spot::Probed) || self.owes_question(now, Spot::Probed))
-    {
-      return Some(Spot::Probed);
-    }
     None
   }
 

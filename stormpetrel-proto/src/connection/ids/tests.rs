@@ -813,6 +813,7 @@ impl SecondModel {
     self.from_peer(&frame)
   }
 
+  #[allow(clippy::wrong_self_convention)]
   fn from_peer(&mut self, frame: &NewConnectionIdFrame) -> Result<(), TransportError> {
     if self.peer_empty {
       return Err(TransportError::ProtocolViolation);
@@ -1033,7 +1034,11 @@ fn second_model_matches_10000_seeds_200_steps() {
   let steps = if cfg!(miri) { 60 } else { 200 };
 
   for seed in 0..seeds {
-    let mut rng = Rng::new((seed as u64).wrapping_add(1) * 0x517c_c1b7_2722_0a95);
+    let mut rng = Rng::new(
+      (seed as u64)
+        .wrapping_add(1)
+        .wrapping_mul(0x517c_c1b7_2722_0a95),
+    );
     let peer_empty = (rng.next() % 10) == 0;
     let our0 = cid(1);
     let their0 = if peer_empty {

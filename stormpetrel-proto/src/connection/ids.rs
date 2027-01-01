@@ -424,6 +424,7 @@ impl Ids {
   }
 
   /// Processes an incoming `NEW_CONNECTION_ID` frame (RFC 9000 §5.1, §19.15).
+  #[allow(clippy::wrong_self_convention)]
   pub(crate) fn from_peer(&mut self, frame: &NewConnectionIdFrame) -> Result<(), TransportError> {
     // Peer uses a zero-length connection ID (RFC 9000 §19.15).
     if self.peer_empty {

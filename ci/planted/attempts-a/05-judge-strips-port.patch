@@ -1,0 +1,13 @@
+diff --git a/stormpetrel-proto/src/endpoint/attempts.rs b/stormpetrel-proto/src/endpoint/attempts.rs
+index c19333b..8121636 100644
+--- a/stormpetrel-proto/src/endpoint/attempts.rs
++++ b/stormpetrel-proto/src/endpoint/attempts.rs
+@@ -227,7 +227,7 @@ pub(crate) fn judge<C: Crypto>(
+   if token.is_empty() {
+     return Judged::None;
+   }
+-  match read_token(crypto, token, from, to, date, ages) {
++  match read_token(crypto, token, SocketAddr::new(from.ip(), 0), to, date, ages) {
+     None => Judged::None,
+     Some(Err(_)) => Judged::Invalid,
+     Some(Ok(Token::Retry { first_id })) => Judged::Validated {

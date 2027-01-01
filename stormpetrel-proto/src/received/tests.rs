@@ -277,6 +277,42 @@ fn due_ack_triggers_for_every_rule_of_section_8() {
   assert_eq!(rx.ack_due(), AckDue::Immediate);
 }
 
+#[test]
+fn ack_only_packet_does_not_hide_hole_before_eliciting_packet() {
+  let t0 = Time::from_nanos(1_000_000);
+  let mut buf = [0u8; 64];
+
+  // 5 (eliciting), acked and cleared, then 8 (ACK-only), then 9 (eliciting):
+  // hole 6..=7 remains between 5 and the merged range [8..=9], so ACK is immediate.
+  let mut rx = Received::new(Space::Data);
+  assert!(rx.insert(t0, 5, true, EcnCodepoint::NotEct));
+  assert!(rx.write(t0, 64, &mut buf).is_some());
+  assert_eq!(rx.ack_due(), AckDue::None);
+  assert!(rx.insert(t0, 8, false, EcnCodepoint::NotEct));
+  assert_eq!(rx.ack_due(), AckDue::None);
+  assert!(rx.insert(t0, 9, true, EcnCodepoint::NotEct));
+  assert_eq!(rx.ack_due(), AckDue::Immediate);
+
+  // Control: 5 (eliciting), cleared, then 6 (ACK-only), then 7 (eliciting):
+  // range [5..=7] begins at 5 <= 5 + 1, so there is no hole and ACK is delayed.
+  let mut rx_contiguous = Received::new(Space::Data);
+  assert!(rx_contiguous.insert(t0, 5, true, EcnCodepoint::NotEct));
+  assert!(rx_contiguous.write(t0, 64, &mut buf).is_some());
+  assert!(rx_contiguous.insert(t0, 6, false, EcnCodepoint::NotEct));
+  assert!(rx_contiguous.insert(t0, 7, true, EcnCodepoint::NotEct));
+  assert_eq!(
+    rx_contiguous.ack_due(),
+    AckDue::Delayed(t0.saturating_add(DEFAULT_MAX_ACK_DELAY))
+  );
+
+  // Out-of-order eliciting packet below largest_eliciting triggers immediate ACK.
+  let mut rx_ooo = Received::new(Space::Data);
+  assert!(rx_ooo.insert(t0, 5, true, EcnCodepoint::NotEct));
+  assert!(rx_ooo.write(t0, 64, &mut buf).is_some());
+  assert!(rx_ooo.insert(t0, 0, true, EcnCodepoint::NotEct));
+  assert_eq!(rx_ooo.ack_due(), AckDue::Immediate);
+}
+
 #[cfg(feature = "simulation")]
 #[test]
 fn simulation_check_detects_corrupted_received_state() {

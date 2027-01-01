@@ -85,6 +85,7 @@ pub(crate) struct Received {
   /// The peer knows what we have below this one: it is not acknowledged again.
   settled: u64,
   largest_seen: Option<u64>,
+  largest_eliciting: Option<u64>,
   largest_at: Time,
   ack_due: AckDue,
   eliciting_since_ack: u32,
@@ -109,6 +110,7 @@ impl Received {
       floor: 0,
       settled: 0,
       largest_seen: None,
+      largest_eliciting: None,
       largest_at: Time::from_nanos(0),
       ack_due: AckDue::None,
       eliciting_since_ack: 0,
@@ -197,6 +199,13 @@ impl Received {
       }
     }
 
+    if self.largest_seen.is_none_or(|prev| number > prev) {
+      self.largest_seen = Some(number);
+      self.largest_at = now;
+    }
+
+    self.insert_range(number);
+
     if eliciting {
       match self.space {
         Space::Initial | Space::Handshake => {
@@ -204,10 +213,11 @@ impl Received {
         }
         Space::Data => {
           self.eliciting_since_ack = self.eliciting_since_ack.saturating_add(1);
-          let out_of_order = self.largest_seen.is_some_and(|prev| number < prev);
+          let out_of_order = self.largest_eliciting.is_some_and(|prev| number < prev);
+          let range_start = self.range_start_of(number);
           let new_gap = self
-            .largest_seen
-            .map_or(number > 0, |prev| number > prev.saturating_add(1));
+            .largest_eliciting
+            .map_or(range_start > 0, |prev| range_start > prev.saturating_add(1));
           if out_of_order || new_gap || ecn == EcnCodepoint::Ce {
             #[cfg(feature = "simulation")]
             {
@@ -221,15 +231,29 @@ impl Received {
           }
         }
       }
+      if self.largest_eliciting.is_none_or(|prev| number > prev) {
+        self.largest_eliciting = Some(number);
+      }
     }
 
-    if self.largest_seen.is_none_or(|prev| number > prev) {
-      self.largest_seen = Some(number);
-      self.largest_at = now;
-    }
-
-    self.insert_range(number);
     true
+  }
+
+  /// Returns the lowest packet number in the stored range containing `number`,
+  /// or `number` itself if it was evicted as the 33rd lowest singleton.
+  #[inline]
+  fn range_start_of(&self, number: u64) -> u64 {
+    if let Some(active) = self.ranges.get(..self.len) {
+      for range in active {
+        if number >= range.smallest() && number <= range.largest() {
+          return range.smallest();
+        }
+        if number > range.largest() {
+          break;
+        }
+      }
+    }
+    number
   }
 
   /// Inserts `number` into the descending disjoint range array, merging
@@ -625,6 +649,13 @@ impl Received {
         return Err(Broken::new("received: settled exceeds largest_seen + 1"));
       }
     }
+    if let Some(le) = self.largest_eliciting
+      && self.largest_seen.is_none_or(|seen| le > seen)
+    {
+      return Err(Broken::new(
+        "received: largest_eliciting exceeds largest_seen",
+      ));
+    }
     Ok(())
   }
 
@@ -641,6 +672,7 @@ impl Received {
     h.write_u64(self.floor);
     h.write_u64(self.settled);
     h.write_opt_u64(self.largest_seen);
+    h.write_opt_u64(self.largest_eliciting);
     h.write_u64(self.largest_at.as_nanos());
     match self.ack_due {
       AckDue::None => h.write_u8(0),

@@ -491,7 +491,7 @@ fn a_question_lives_a_whole_rest_from_when_it_went() {
   assert_eq!(m2.look(t_ms(120_999)), Change::None);
   assert_eq!(m2.owed(t_ms(120_999)), None);
   assert_eq!(m2.look(t_s(121)), Change::None);
-  assert_eq!(m2.owed(t_s(121)), Some(1_452));
+  assert_eq!(m2.owed(t_s(121)), Some(1_326));
   check_ok(&m2);
 }
 

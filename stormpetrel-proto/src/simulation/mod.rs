@@ -104,11 +104,11 @@ pub const MARKS: &[&str] = &[
   "",
   "",
   // 54..59: end
-  "",
-  "",
-  "",
-  "",
-  "",
+  "end.close_without_activity_over",
+  "end.closing_exponential_reply",
+  "end.closing_to_draining",
+  "end.handshake_timeout",
+  "end.keep_alive_owed",
   // 59..64: paths
   "",
   "",
@@ -248,6 +248,16 @@ pub(crate) const MARK_KEYS_NEXT_MISSING: u128 = 1 << 31;
 pub(crate) const MARK_KEYS_USED_UP: u128 = 1 << 32;
 #[allow(dead_code)]
 pub(crate) const MARK_KEYS_TOO_MANY_FAILED: u128 = 1 << 33;
+#[allow(dead_code)]
+pub(crate) const MARK_END_CLOSE_WITHOUT_ACTIVITY_OVER: u128 = 1 << 54;
+#[allow(dead_code)]
+pub(crate) const MARK_END_CLOSING_EXPONENTIAL_REPLY: u128 = 1 << 55;
+#[allow(dead_code)]
+pub(crate) const MARK_END_CLOSING_TO_DRAINING: u128 = 1 << 56;
+#[allow(dead_code)]
+pub(crate) const MARK_END_HANDSHAKE_TIMEOUT: u128 = 1 << 57;
+#[allow(dead_code)]
+pub(crate) const MARK_END_KEEP_ALIVE_OWED: u128 = 1 << 58;
 
 /// Architecture-independent 64-bit FNV-1a state digester.
 ///

@@ -43,10 +43,10 @@ use stormpetrel_proto::{
   frame::{ack_encoded_len, decode_frame, decode_payload, encode_ack},
   no_panic_internals::{
     NoPanicKeys, NoPanicRecovery, NoPanicStreams, RESET_CHANCE, keys_move_on, keys_open, keys_seal,
-    received_insert_and_write, recovery_handle_ack, recovery_handle_deadline,
-    recovery_lifecycle_ops, recovery_sent, reset_write_and_find, retry_write_and_check,
-    streams_receive, streams_settle, streams_write_control, streams_write_octets, token_read,
-    token_write,
+    params_config_keeps, params_peers, params_remembered, received_insert_and_write,
+    recovery_handle_ack, recovery_handle_deadline, recovery_lifecycle_ops, recovery_sent,
+    reset_write_and_find, retry_write_and_check, streams_receive, streams_settle,
+    streams_write_control, streams_write_octets, token_read, token_write,
   },
   packet::{decode_datagram, decode_packet, decode_unprotected_long, decode_unprotected_short},
   packet_number, transport_params, varint,
@@ -1174,6 +1174,94 @@ fn tokens_retries_and_resets_are_panic_free() {
     ),
     1
   );
+}
+
+// ── connection parameters & config ───────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `parameters::peers`.
+  fn shim_params_peers(
+    is_client: bool,
+    octets: &[u8],
+    first_id: &[u8],
+    retry_id: Option<&[u8]>,
+    theirs: &[u8],
+    then_octets: Option<&[u8]>,
+  ) -> u64 {
+    params_peers(is_client, octets, first_id, retry_id, theirs, then_octets)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `parameters::remembered`.
+  fn shim_params_remembered(octets: &[u8]) -> u64 {
+    params_remembered(octets)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Config::keeps`.
+  fn shim_params_config_keeps(
+    connection_window: u64,
+    stream_window: u64,
+    datagram_frame: Option<u64>,
+    then: &[u8],
+  ) -> bool {
+    params_config_keeps(connection_window, stream_window, datagram_frame, then)
+  }
+}
+
+#[test]
+fn params_are_panic_free() {
+  let first = [1u8; 8];
+  let theirs = [2u8; 8];
+  let mut wire = [0u8; 256];
+  let tp = TransportParameters::new()
+    .with_original_destination_connection_id(Some(ConnectionId::from_slice(&first).unwrap()))
+    .with_initial_source_connection_id(Some(ConnectionId::from_slice(&theirs).unwrap()))
+    .with_initial_max_data(65_536)
+    .unwrap()
+    .with_active_connection_id_limit(5)
+    .unwrap();
+  let n = transport_params::encode(&tp, EndpointRole::Server, 7, &mut wire).unwrap();
+
+  assert!(
+    shim_params_peers(
+      black_box(true),
+      black_box(&wire[..n]),
+      black_box(first.as_slice()),
+      black_box(None),
+      black_box(theirs.as_slice()),
+      black_box(Some(&wire[..n])),
+    ) > 0
+  );
+  assert!(
+    shim_params_peers(
+      black_box(false),
+      black_box([0xff, 0xff].as_slice()),
+      black_box(first.as_slice()),
+      black_box(Some(theirs.as_slice())),
+      black_box(theirs.as_slice()),
+      black_box(None),
+    ) > 0
+  );
+  assert!(shim_params_remembered(black_box(&wire[..n])) > 0);
+  assert_eq!(
+    shim_params_remembered(black_box([0xff, 0xff].as_slice())),
+    0
+  );
+  assert!(shim_params_config_keeps(
+    black_box(65_536),
+    black_box(65_536),
+    black_box(Some(1_200)),
+    black_box(&wire[..n]),
+  ));
+  assert!(!shim_params_config_keeps(
+    black_box(1_024),
+    black_box(1_024),
+    black_box(None),
+    black_box(&wire[..n]),
+  ));
 }
 
 // ── the lie-check: this file's own guard against going vacuous ────────────────

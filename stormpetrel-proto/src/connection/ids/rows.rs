@@ -1,6 +1,6 @@
-use super::ids::{Fate, IdFrame, Ids, OUR_IDS, RETIRED_MOST, THEIR_IDS};
 use crate::{
   cid::ConnectionId,
+  connection::ids::{Fate, IdFrame, Ids, OUR_IDS, RETIRED_MOST, THEIR_IDS},
   error::TransportError,
   frame::{Frame, NewConnectionIdFrame},
   keys::ResetToken,

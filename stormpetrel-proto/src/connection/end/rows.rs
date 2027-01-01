@@ -1,7 +1,11 @@
 use core::time::Duration;
 
-use super::end::{End, Reason, State};
-use crate::{error::TransportError, packet::PacketType, time::Time};
+use crate::{
+  connection::end::{End, Reason, State},
+  error::TransportError,
+  packet::PacketType,
+  time::Time,
+};
 
 fn ms(v: u64) -> Duration {
   Duration::from_millis(v)

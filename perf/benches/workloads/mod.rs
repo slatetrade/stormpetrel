@@ -34,6 +34,14 @@ pub enum Family {
   Keys,
   /// Connection state machine hot paths.
   Connection,
+  /// Endpoint lookup and admission state machines.
+  Endpoint,
+  /// Endpoint lookup and admission state machines.
+  Endpoint,
+  /// Connection state machines.
+  Connection,
+  /// Endpoint lookup, stranger handling, and admission state machines.
+  Endpoint,
 }
 
 impl Family {
@@ -45,6 +53,10 @@ impl Family {
       Self::Streams => "streams",
       Self::Keys => "keys",
       Self::Connection => "connection",
+      Self::Endpoint => "endpoint",
+      Self::Endpoint => "endpoint",
+      Self::Connection => "connection",
+      Self::Endpoint => "endpoint",
     }
   }
 }
@@ -220,6 +232,48 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 500,
     hi: 1_000,
     run: quic::paths_came_1000,
+  },
+  Workload {
+    name: "quic_table_find_1000",
+    family: Family::Endpoint,
+    lo: 500,
+    hi: 1_000,
+    run: quic::table_find_1000,
+  },
+  Workload {
+    name: "quic_table_open_close_1000",
+    family: Family::Endpoint,
+    lo: 500,
+    hi: 1_000,
+    run: quic::table_open_close_1000,
+  },
+  Workload {
+    name: "quic_attempt_begin_take_1000",
+    family: Family::Endpoint,
+    lo: 500,
+    hi: 1_000,
+    run: quic::attempt_begin_take_1000,
+  },
+  Workload {
+    name: "quic_mtu_acked_1000",
+    family: Family::Connection,
+    lo: 500,
+    hi: 1_000,
+    run: quic::mtu_acked_1000,
+  },
+  Workload {
+    name: "quic_nobody_reset_1000",
+    family: Family::Endpoint,
+    lo: 500,
+    hi: 1_000,
+    run: quic::nobody_reset_1000,
+  },
+  Workload {
+    name: "quic_destination_1000",
+    family: Family::Endpoint,
+    lo: 500,
+    hi: 1_000,
+    run: quic::destination_1000,
   },
 ];
 

@@ -9,16 +9,7 @@ use std::{alloc::Global, vec::Vec};
 
 use crate::{
   cid::ConnectionId,
-  connection::{
-    Path,
-    end::End,
-    ids::Ids,
-    paths::{Origin, Paths},
-  },
-  frame::{
-    AckFrame, AckRange, Frame, NewConnectionIdFrame, StreamDir, StreamFrame, decode_frame,
-    encode_ack,
-  },
+connection::{end::End, ids::Ids, paths::{Origin, Paths}, mtu::Mtu, Path}, frame::{AckFrame, AckRange, Frame, NewConnectionIdFrame, StreamDir, StreamFrame, decode_frame, encode_ack}, endpoint::{table::{TOKENS_EACH, Table}, attempts::{AttemptLimits, Attempts, First, Judged}, nobody::{Nobody, RESET_EVERY, destination}, Handle},
   keys::{
     ResetToken,
     hollow::{Hollow, HollowKeys},
@@ -705,5 +696,292 @@ impl BenchPaths {
       }
     }
     acc
+  }
+}
+
+/// Zero-allocation endpoint lookup table benchmark harness.
+pub struct BenchTable {
+  table: Table<Global>,
+  find_ids: Vec<[u8; 8]>,
+}
+
+impl BenchTable {
+  /// Pre-populates a table with `count` connections, each holding 3 IDs, a
+  /// first-packet entry, and 3 reset tokens.
+  pub fn populated(count: u32) -> Option<Self> {
+    let mut table = Table::new_in(count, [0x24; 16], Global).ok()?;
+    let mut find_ids = Vec::new();
+    let _ = find_ids.try_reserve_exact(count as usize);
+    for i in 0..count {
+      let h = table.open()?;
+      let b = i.to_le_bytes();
+      let id0 = [b[0], b[1], b[2], b[3], 0x10, 0x20, 0x30, 0x00];
+      let id1 = [b[0], b[1], b[2], b[3], 0x10, 0x20, 0x30, 0x01];
+      let id2 = [b[0], b[1], b[2], b[3], 0x10, 0x20, 0x30, 0x02];
+      let first_id = [b[0], b[1], b[2], b[3], 0xaa, 0xbb, 0xcc, 0xdd];
+      if let Ok(c) = ConnectionId::from_slice(&id0) {
+        let _ = table.add_id(h, &c);
+      }
+      if let Ok(c) = ConnectionId::from_slice(&id1) {
+        let _ = table.add_id(h, &c);
+      }
+      if let Ok(c) = ConnectionId::from_slice(&id2) {
+        let _ = table.add_id(h, &c);
+      }
+      let peer = SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(10, (i >> 16) as u8, (i >> 8) as u8, i as u8)),
+        40_000u16.wrapping_add((i & 0x3fff) as u16),
+      );
+      if let Ok(c) = ConnectionId::from_slice(&first_id) {
+        let _ = table.set_first(h, peer, &c);
+      }
+      let t0 = ResetToken::new([b[0], b[1], b[2], b[3], 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+      let t1 = ResetToken::new([b[0], b[1], b[2], b[3], 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+      let t2 = ResetToken::new([b[0], b[1], b[2], b[3], 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+      let toks: [Option<ResetToken>; TOKENS_EACH] = [Some(t0), Some(t1), Some(t2)];
+      table.set_tokens(h, toks);
+      find_ids.push(id0);
+    }
+    Some(Self { table, find_ids })
+  }
+
+  /// Creates an empty table with capacity `most` for open/close churn benchmarks.
+  pub fn empty(most: u32) -> Option<Self> {
+    let table = Table::new_in(most, [0x42; 16], Global).ok()?;
+    Some(Self {
+      table,
+      find_ids: Vec::new(),
+    })
+  }
+
+  /// Runs `n` `find_id` lookups across the pre-populated table.
+  #[inline]
+  pub fn run_find(&self, n: usize) -> u64 {
+    let len = self.find_ids.len();
+    if len == 0 {
+      return 0;
+    }
+    let mut acc = 0u64;
+    let mut idx = 0usize;
+    for _ in 0..n {
+      if let Some(id) = self.find_ids.get(idx)
+        && let Some(h) = self.table.find_id(id)
+      {
+        acc = acc.wrapping_add(u64::from(h.place()));
+      }
+      idx = idx.saturating_add(7);
+      if idx >= len {
+        idx = idx.saturating_sub(len);
+      }
+    }
+    acc
+  }
+
+  /// Runs `n` open -> add_id -> set_first -> set_tokens -> close cycles.
+  #[inline]
+  pub fn run_open_close(&mut self, n: usize) -> u64 {
+    let mut acc = 0u64;
+    let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 5000);
+    for i in 0..n {
+      if let Some(h) = self.table.open() {
+        let b = (i as u32).to_le_bytes();
+        let id = [b[0], b[1], b[2], b[3], 1, 2, 3, 4];
+        if let Ok(cid) = ConnectionId::from_slice(&id) {
+          let _ = self.table.add_id(h, &cid);
+          let _ = self.table.set_first(h, peer, &cid);
+        }
+        let tok = ResetToken::new([b[0], b[1], b[2], b[3], 9, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        self.table.set_tokens(h, [Some(tok), None, None]);
+        if self.table.close(h) {
+          acc = acc.wrapping_add(1);
+        }
+      }
+    }
+    acc
+  }
+}
+
+/// Zero-allocation server attempt begin/take benchmark harness.
+pub struct BenchAttempts {
+  attempts: Attempts<Global>,
+  path: Path,
+  first: First,
+}
+
+impl BenchAttempts {
+  /// Creates an `Attempts` queue pre-allocated for `begin`/`take` cycles.
+  pub fn new() -> Option<Self> {
+    let attempts = Attempts::new_in(AttemptLimits::new(), Global).ok()?;
+    let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 443);
+    let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 5000);
+    let first = First {
+      to: ConnectionId::from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]).ok()?,
+      from: ConnectionId::from_slice(&[8, 7, 6, 5, 4, 3, 2, 1]).ok()?,
+    };
+    Some(Self {
+      attempts,
+      path: Path::new(local, peer),
+      first,
+    })
+  }
+
+  /// Runs `n` `begin` + `more` + `take` cycles with zero heap allocations.
+  #[inline]
+  pub fn run_begin_take(&mut self, n: usize) -> u64 {
+    let mut acc = 0u64;
+    for i in 0..n {
+      let at = Time::from_nanos((i as u64).saturating_mul(1_000));
+      if let Some(slot) = self.attempts.begin(
+        at,
+        1_700_000_000,
+        self.path,
+        self.first,
+        Judged::None,
+        1_200,
+        Handle::new(i as u32, 0),
+      ) {
+        let _ = self.attempts.more(slot, 1_200);
+        if let Some(accepted) = self.attempts.take(slot) {
+          acc = acc.wrapping_add(accepted.at().as_nanos());
+        }
+      }
+    }
+    acc
+  }
+}
+
+/// Zero-allocation `Mtu::acked` + `Mtu::look` benchmark harness.
+pub struct BenchMtu {
+  mtu: Mtu,
+  next_pn: u64,
+  now_ns: u64,
+}
+
+impl Default for BenchMtu {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl BenchMtu {
+  /// Creates an `Mtu` already converged at 1,452 octets for steady-state ACK
+  /// accounting benchmarks.
+  pub fn new() -> Self {
+    let mut mtu = Mtu::new(0, 1_452);
+    mtu.begin(true);
+    if let Some(sz) = mtu.owed(Time::from_nanos(1)) {
+      mtu.asked(Time::from_nanos(1), 0, sz);
+      mtu.acked(0, sz, true);
+      let _ = mtu.look(Time::from_nanos(2));
+    }
+    Self {
+      mtu,
+      next_pn: 1,
+      now_ns: 1_000_000,
+    }
+  }
+
+  /// Runs `n` non-probe `acked` calls at 1,452 octets with periodic `look` calls.
+  #[inline]
+  pub fn run_acked(&mut self, n: usize) -> u64 {
+    let mut acc = 0u64;
+    for i in 0..n {
+      let pn = self.next_pn;
+      self.next_pn = pn.saturating_add(1);
+      self.mtu.acked(pn, 1_452, false);
+      if (i & 15) == 15 {
+        self.now_ns = self.now_ns.saturating_add(1_000_000);
+        let _ = self.mtu.look(Time::from_nanos(self.now_ns));
+      }
+      acc = acc.wrapping_add(u64::from(self.mtu.size()));
+    }
+    acc
+  }
+}
+
+/// Zero-allocation stranger-datagram benchmark harness (`Nobody::answer` and `destination`).
+pub struct BenchNobody {
+  nobody: Nobody,
+  now_ns: u64,
+  short_pkt: [u8; 64],
+  long_pkt: [u8; 64],
+  out: [u8; 128],
+}
+
+impl Default for BenchNobody {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl BenchNobody {
+  /// Constructs prebuilt short-header and long-header datagrams with 8-byte CIDs.
+  pub fn new() -> Self {
+    let mut short_pkt = [0x5au8; 64];
+    if let Some(b) = short_pkt.first_mut() {
+      *b = 0x41;
+    }
+    let mut long_pkt = [0x3cu8; 64];
+    if let Some(hdr) = long_pkt.get_mut(..6) {
+      hdr.copy_from_slice(&[0xc0, 0, 0, 0, 1, 8]);
+    }
+    if let Some(b) = long_pkt.get_mut(14) {
+      *b = 8;
+    }
+    Self {
+      nobody: Nobody::new(),
+      now_ns: 0,
+      short_pkt,
+      long_pkt,
+      out: [0u8; 128],
+    }
+  }
+
+  /// Writes `n` stateless resets paced `RESET_EVERY` apart over `Hollow` crypto.
+  #[inline]
+  pub fn run_resets(&mut self, n: usize) -> usize {
+    let step = RESET_EVERY.as_nanos() as u64;
+    let mut total = 0usize;
+    let mut s = 0x42u8;
+    for _ in 0..n {
+      let now = Time::from_nanos(self.now_ns);
+      self.now_ns = self.now_ns.saturating_add(step);
+      let written = self.nobody.answer(
+        now,
+        &self.short_pkt,
+        8,
+        &Hollow,
+        |buf| {
+          for b in buf.iter_mut() {
+            s = s.wrapping_add(1);
+            *b = s;
+          }
+        },
+        &mut self.out,
+      );
+      total = total.wrapping_add(written);
+    }
+    total
+  }
+
+  /// Extracts destination connection IDs `n` times, alternating short and long headers.
+  #[inline]
+  pub fn run_destination(&self, n: usize) -> usize {
+    let mut total = 0usize;
+    for i in 0..n {
+      let dgram: &[u8] = if (i & 1) == 0 {
+        &self.short_pkt
+      } else {
+        &self.long_pkt
+      };
+      if let Some(cid) = destination(dgram, 8) {
+        total = total
+          .wrapping_add(cid.len())
+          .wrapping_add(usize::from(cid.first().copied().unwrap_or(0)));
+      }
+    }
+    total
   }
 }

@@ -6,15 +6,7 @@ use std::alloc::Global;
 
 use crate::{
   cid::ConnectionId,
-  connection::{
-    Path,
-    config::Config,
-    end::{End, Reason},
-    ids::{IdFrame, Ids},
-    parameters::{Eight, Seen, peers, remembered},
-    paths::{Origin, Outcome, Paths, Spot},
-  },
-  frame::{Frame, NewConnectionIdFrame, StreamDir, decode_frame},
+connection::{config::Config, end::{End, Reason}, ids::{IdFrame, Ids}, parameters::{Eight, Seen, peers, remembered}, paths::{Origin, Outcome, Paths, Spot}, mtu::{Change, Mtu}, Path}, frame::{Frame, NewConnectionIdFrame, StreamDir, decode_frame}, endpoint::{table::{Added, TOKENS_EACH, Table}, attempts::{AttemptLimits, Attempts, First, Judged, judge, write_refusal}, used::{NoTokens, TwoPeriods, UsedTokens}, nobody::{Nobody, destination}, Handle}, error::TransportError,
   keys::{
     MAX_TOKEN_LEN, ResetToken, Token, TokenAges, TokenFor,
     hollow::{Hollow, HollowKeys},
@@ -951,4 +943,319 @@ pub fn paths_packet_ops(
     .wrapping_add(u64::from(paths.0.path(spot).is_some()))
     .wrapping_add(paths.0.theirs(spot).unwrap_or(0))
     .wrapping_add(paths.0.deadline().map_or(0, Time::as_nanos))
+}
+
+/// Opaque pre-allocated `Table` wrapper constructed outside `#[no_panic]` shims
+/// and passed by mutable reference through `black_box`.
+pub struct NoPanicTable(Table<Global>);
+
+impl NoPanicTable {
+  /// Allocates a fixed-capacity `Table` outside the `#[no_panic]` shim so all
+  /// runtime lookup and mutation operations are verified panic-free at link time.
+  pub fn new(most: u32, key: [u8; 16]) -> Option<Self> {
+    Table::new_in(most, key, Global).ok().map(Self)
+  }
+}
+
+/// Forwards to every post-construction `Table` operation.
+#[inline]
+pub fn table_packet_ops(
+  table: &mut NoPanicTable,
+  place: u32,
+  generation: u32,
+  peer: SocketAddr,
+  id_bytes: &[u8],
+  token_bytes: [u8; 16],
+  op: u8,
+) -> u64 {
+  let handle = Handle::new(place, generation);
+  let cid = ConnectionId::from_slice(id_bytes).unwrap_or(ConnectionId::EMPTY);
+  let token = ResetToken::new(token_bytes);
+  let mut acc = 0u64;
+  match op & 0x0f {
+    0 => {
+      if let Some(h) = table.0.open() {
+        acc = acc.wrapping_add(u64::from(h.place()));
+      }
+    }
+    1 => acc = acc.wrapping_add(u64::from(table.0.close(handle))),
+    2 => {
+      acc = acc.wrapping_add(match table.0.add_id(handle, &cid) {
+        Added::Yes => 1,
+        Added::Taken => 2,
+        Added::Full => 3,
+        Added::Gone => 4,
+      });
+    }
+    3 => acc = acc.wrapping_add(u64::from(table.0.remove_id(handle, &cid))),
+    4 => {
+      acc = acc.wrapping_add(match table.0.set_first(handle, peer, &cid) {
+        Added::Yes => 1,
+        Added::Taken => 2,
+        Added::Full => 3,
+        Added::Gone => 4,
+      });
+    }
+    5 => {
+      let arr: [Option<ResetToken>; TOKENS_EACH] = [Some(token), None, None];
+      table.0.set_tokens(handle, arr);
+    }
+    6 => {
+      if let Some(h) = table.0.find_id(id_bytes) {
+        acc = acc.wrapping_add(u64::from(h.place()));
+      }
+    }
+    7 => {
+      if let Some(h) = table.0.find_first(peer, id_bytes) {
+        acc = acc.wrapping_add(u64::from(h.place()));
+      }
+    }
+    8 => {
+      if let Some(h) = table.0.find_token(&token) {
+        acc = acc.wrapping_add(u64::from(h.place()));
+      }
+    }
+    9 => table.0.set_note(handle, place),
+    _ => acc = acc.wrapping_add(u64::from(table.0.note(handle).unwrap_or(0))),
+  }
+  acc.wrapping_add(u64::from(table.0.live()))
+}
+
+/// Opaque pre-allocated `Attempts` wrapper constructed outside `#[no_panic]`
+/// shims and passed by mutable reference through `black_box`.
+pub struct NoPanicAttempts(Attempts<Global>);
+
+impl NoPanicAttempts {
+  /// Allocates a fixed-capacity `Attempts` queue outside the `#[no_panic]` shim.
+  pub fn new(attempts: u32, datagrams: u8, octets: usize) -> Option<Self> {
+    let limits = AttemptLimits::new()
+      .with_attempts(attempts)
+      .with_datagrams(datagrams)
+      .with_octets(octets);
+    Attempts::new_in(limits, Global).ok().map(Self)
+  }
+}
+
+/// Opaque pre-allocated `TwoPeriods` wrapper constructed outside `#[no_panic]`
+/// shims and passed by mutable reference through `black_box`.
+pub struct NoPanicTwoPeriods(TwoPeriods<Global>);
+
+impl NoPanicTwoPeriods {
+  /// Allocates a fixed-capacity `TwoPeriods` filter outside the `#[no_panic]` shim.
+  pub fn new(most: u32, period_secs: u64, key: [u8; 16]) -> Option<Self> {
+    TwoPeriods::new_in(most, Duration::from_secs(period_secs), key, Global)
+      .ok()
+      .map(Self)
+  }
+}
+
+/// Forwards to every post-construction `Attempts` method.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn attempts_packet_ops(
+  attempts: &mut NoPanicAttempts,
+  now_ns: u64,
+  local: SocketAddr,
+  peer: SocketAddr,
+  to_bytes: &[u8],
+  from_bytes: &[u8],
+  octets: usize,
+  slot: u32,
+  op: u8,
+) -> u64 {
+  let now = Time::from_nanos(now_ns);
+  let path = Path::new(local, peer);
+  let first = First {
+    to: ConnectionId::from_slice(to_bytes).unwrap_or_default(),
+    from: ConnectionId::from_slice(from_bytes).unwrap_or_default(),
+  };
+  let mut acc = u64::from(attempts.0.has_room(octets));
+  match op & 0x07 {
+    0 => {
+      let judged = match (op >> 3) & 3 {
+        0 => Judged::None,
+        1 => Judged::Validated { first_id: None },
+        2 => Judged::Validated {
+          first_id: Some(first.from),
+        },
+        _ => Judged::Invalid,
+      };
+      if let Some(s) = attempts.0.begin(
+        now,
+        1_700_000_000,
+        path,
+        first,
+        judged,
+        octets,
+        Handle::new(slot, 0),
+      ) {
+        acc = acc.wrapping_add(u64::from(s));
+      }
+    }
+    1 => acc = acc.wrapping_add(u64::from(attempts.0.more(slot, octets))),
+    2 => {
+      if let Some(v) = attempts.0.view(slot) {
+        acc = acc
+          .wrapping_add(u64::from(v.is_validated()))
+          .wrapping_add(u64::from(v.may_retry()))
+          .wrapping_add(v.octets() as u64);
+      }
+    }
+    3 => {
+      if let Some(a) = attempts.0.take(slot) {
+        acc = acc.wrapping_add(a.at().as_nanos());
+      }
+    }
+    4 => {
+      if let Some(h) = attempts.0.forget(slot) {
+        acc = acc.wrapping_add(u64::from(h.place()));
+      }
+    }
+    _ => {
+      if let Some(h) = attempts.0.expire(now) {
+        acc = acc.wrapping_add(u64::from(h.place()));
+      }
+    }
+  }
+  acc.wrapping_add(attempts.0.deadline().map_or(0, Time::as_nanos))
+}
+
+/// Forwards to `judge`, `TwoPeriods::take`, `NoTokens::take`, and `write_refusal`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn attempts_judge_and_refuse(
+  used: &mut NoPanicTwoPeriods,
+  token: &[u8],
+  from: SocketAddr,
+  to_bytes: &[u8],
+  from_bytes: &[u8],
+  now_ns: u64,
+  date: u64,
+  salt: [u8; 16],
+  out: &mut [u8],
+) -> usize {
+  let now = Time::from_nanos(now_ns);
+  let to = ConnectionId::from_slice(to_bytes).unwrap_or_default();
+  let client = ConnectionId::from_slice(from_bytes).unwrap_or_default();
+  let ages = TokenAges::new();
+  let j = judge(&Hollow, token, from, &to, now, date, ages, &mut used.0);
+  let j_code = match j {
+    Judged::None => 1usize,
+    Judged::Validated { first_id: None } => 2,
+    Judged::Validated { first_id: Some(_) } => 3,
+    Judged::Invalid => 4,
+  };
+  let t1 = usize::from(NoTokens.take(&salt, now));
+  let t2 = usize::from(used.0.take(&salt, now));
+  let first = First { to, from: client };
+  let rlen = write_refusal(&Hollow, &first, TransportError::ConnectionRefused, out);
+  j_code.wrapping_add(t1).wrapping_add(t2).wrapping_add(rlen)
+}
+
+/// Opaque `Mtu` wrapper constructed outside `#[no_panic]` shims and passed by
+/// mutable reference through `black_box`.
+pub struct NoPanicMtu(Mtu);
+
+impl NoPanicMtu {
+  /// Constructs an `Mtu` instance for link-time panic-freedom verification.
+  pub const fn new(first: u64, most: u16) -> Self {
+    Self(Mtu::new(first, most))
+  }
+}
+
+/// Forwards to every per-packet and per-event `Mtu` method.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn mtu_packet_ops(
+  mtu: &mut NoPanicMtu,
+  now_ns: u64,
+  at_ns: u64,
+  number: u64,
+  size: u16,
+  rtt_ms: u64,
+  is_probe: bool,
+  op: u8,
+) -> u64 {
+  let now = Time::from_nanos(now_ns);
+  let at = Time::from_nanos(at_ns);
+  let rtt = Duration::from_millis(rtt_ms);
+  let mut acc = u64::from(mtu.0.size());
+  match op & 0x07 {
+    0 => mtu.0.peer_most(u64::from(size)),
+    1 => mtu.0.back(number),
+    2 => mtu.0.begin(is_probe),
+    3 => {
+      if let Some(s) = mtu.0.owed(now) {
+        acc = acc.wrapping_add(u64::from(s));
+        mtu.0.asked(now, number, s);
+      }
+    }
+    4 => mtu.0.sent_full(),
+    5 => mtu.0.acked(number, size, is_probe),
+    6 => mtu.0.lost(number, at, size, is_probe, rtt),
+    _ => {
+      acc = acc.wrapping_add(match mtu.0.look(now) {
+        Change::None => 0,
+        Change::Grown => 1,
+        Change::Fallen => 2,
+      });
+    }
+  }
+  acc.wrapping_add(u64::from(mtu.0.owed(now).unwrap_or(0)))
+}
+
+/// Opaque stranger-datagram responder for `#[no_panic]` link verification.
+pub struct NoPanicNobody(Nobody);
+
+impl Default for NoPanicNobody {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl NoPanicNobody {
+  /// Constructs a fresh stranger responder.
+  #[inline]
+  pub const fn new() -> Self {
+    Self(Nobody::new())
+  }
+}
+
+/// Forwards to `endpoint::nobody::destination`.
+#[inline]
+pub fn nobody_destination(datagram: &[u8], id_len: usize) -> usize {
+  match destination(datagram, id_len) {
+    Some(id) => id
+      .len()
+      .wrapping_add(usize::from(id.first().copied().unwrap_or(0)))
+      .wrapping_add(1),
+    None => 0,
+  }
+}
+
+/// Forwards to `Nobody::answer` over the opaque `Hollow` crypto backend.
+#[inline]
+pub fn nobody_answer(
+  nobody: &mut NoPanicNobody,
+  now_ns: u64,
+  datagram: &[u8],
+  id_len: usize,
+  seed: u8,
+  out: &mut [u8],
+) -> usize {
+  let mut s = seed;
+  nobody.0.answer(
+    Time::from_nanos(now_ns),
+    datagram,
+    id_len,
+    &Hollow,
+    |buf| {
+      for b in buf.iter_mut() {
+        s = s.wrapping_mul(31).wrapping_add(17);
+        *b = s;
+      }
+    },
+    out,
+  )
 }

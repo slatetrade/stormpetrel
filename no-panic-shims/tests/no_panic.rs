@@ -42,13 +42,14 @@ use stormpetrel_proto::{
   TransportParameters, TruncatedDetail, VERSION_1, VersionNegotiationHeader,
   frame::{ack_encoded_len, decode_frame, decode_payload, encode_ack},
   no_panic_internals::{
-    NoPanicEnd, NoPanicIds, NoPanicKeys, NoPanicPaths, NoPanicRecovery, NoPanicStreams,
-    RESET_CHANCE, end_packet_ops, ids_packet_ops, keys_move_on, keys_open, keys_seal,
-    params_config_keeps, params_peers, params_remembered, paths_packet_ops,
-    received_insert_and_write, recovery_handle_ack, recovery_handle_deadline,
-    recovery_lifecycle_ops, recovery_sent, reset_write_and_find, retry_write_and_check,
-    streams_receive, streams_settle, streams_write_control, streams_write_octets, token_read,
-    token_write,
+    NoPanicAttempts, NoPanicEnd, NoPanicIds, NoPanicKeys, NoPanicMtu, NoPanicNobody, NoPanicPaths,
+    NoPanicRecovery, NoPanicStreams, NoPanicTable, NoPanicTwoPeriods, RESET_CHANCE,
+    attempts_judge_and_refuse, attempts_packet_ops, end_packet_ops, ids_packet_ops, keys_move_on,
+    keys_open, keys_seal, mtu_packet_ops, nobody_answer, nobody_destination, params_config_keeps,
+    params_peers, params_remembered, paths_packet_ops, received_insert_and_write,
+    recovery_handle_ack, recovery_handle_deadline, recovery_lifecycle_ops, recovery_sent,
+    reset_write_and_find, retry_write_and_check, streams_receive, streams_settle,
+    streams_write_control, streams_write_octets, table_packet_ops, token_read, token_write,
   },
   packet::{decode_datagram, decode_packet, decode_unprotected_long, decode_unprotected_short},
   packet_number, transport_params, varint,
@@ -1393,6 +1394,227 @@ fn paths_is_panic_free() {
       black_box(op),
     ));
   }
+}
+
+// ── Endpoint Table ───────────────────────────────────────────────────────────
+
+no_panic_shim! {
+  fn shim_table_packet_ops(
+    table: &mut NoPanicTable,
+    place: u32,
+    generation: u32,
+    peer: SocketAddr,
+    id_bytes: &[u8],
+    token_bytes: [u8; 16],
+    op: u8,
+  ) -> u64 {
+    table_packet_ops(table, place, generation, peer, id_bytes, token_bytes, op)
+  }
+}
+
+#[test]
+fn table_is_panic_free() {
+  let mut table = NoPanicTable::new(8, [0x42; 16]).expect("table allocates");
+  let peer = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 5000));
+  let id = [1u8, 2, 3, 4, 5, 6, 7, 8];
+  for op in 0u8..16 {
+    black_box(shim_table_packet_ops(
+      black_box(&mut table),
+      black_box(0),
+      black_box(0),
+      black_box(peer),
+      black_box(id.as_slice()),
+      black_box([op; 16]),
+      black_box(op),
+    ));
+  }
+}
+
+// ── Server Attempts & UsedTokens ─────────────────────────────────────────────
+
+no_panic_shim! {
+  #[allow(clippy::too_many_arguments)]
+  fn shim_attempts_packet_ops(
+    attempts: &mut NoPanicAttempts,
+    now_ns: u64,
+    local: SocketAddr,
+    peer: SocketAddr,
+    to_bytes: &[u8],
+    from_bytes: &[u8],
+    octets: usize,
+    slot: u32,
+    op: u8,
+  ) -> u64 {
+    attempts_packet_ops(
+      attempts, now_ns, local, peer, to_bytes, from_bytes, octets, slot, op,
+    )
+  }
+}
+
+no_panic_shim! {
+  #[allow(clippy::too_many_arguments)]
+  fn shim_attempts_judge_and_refuse(
+    used: &mut NoPanicTwoPeriods,
+    token: &[u8],
+    from: SocketAddr,
+    to_bytes: &[u8],
+    from_bytes: &[u8],
+    now_ns: u64,
+    date: u64,
+    salt: [u8; 16],
+    out: &mut [u8],
+  ) -> usize {
+    attempts_judge_and_refuse(used, token, from, to_bytes, from_bytes, now_ns, date, salt, out)
+  }
+}
+
+#[test]
+fn attempts_is_panic_free() {
+  let mut attempts = NoPanicAttempts::new(8, 4, 32_768).expect("attempts allocates");
+  let mut used = NoPanicTwoPeriods::new(16, 60, [0x42; 16]).expect("two periods allocates");
+  let local = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 443));
+  let peer = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 5000));
+  let to = [1u8; 8];
+  let from = [2u8; 8];
+  for op in 0u8..24 {
+    black_box(shim_attempts_packet_ops(
+      black_box(&mut attempts),
+      black_box(u64::from(op).saturating_mul(1_000_000_000)),
+      black_box(local),
+      black_box(peer),
+      black_box(to.as_slice()),
+      black_box(from.as_slice()),
+      black_box(1_200),
+      black_box(0),
+      black_box(op),
+    ));
+  }
+  let mut out = [0u8; 128];
+  black_box(shim_attempts_judge_and_refuse(
+    black_box(&mut used),
+    black_box([0u8; 32].as_slice()),
+    black_box(peer),
+    black_box(to.as_slice()),
+    black_box(from.as_slice()),
+    black_box(1_000_000),
+    black_box(1_700_000_000),
+    black_box([7u8; 16]),
+    black_box(out.as_mut_slice()),
+  ));
+}
+
+// ── MTU discovery & black-hole detector ──────────────────────────────────────
+
+no_panic_shim! {
+  #[allow(clippy::too_many_arguments)]
+  fn shim_mtu_packet_ops(
+    mtu: &mut NoPanicMtu,
+    now_ns: u64,
+    at_ns: u64,
+    number: u64,
+    size: u16,
+    rtt_ms: u64,
+    is_probe: bool,
+    op: u8,
+  ) -> u64 {
+    mtu_packet_ops(mtu, now_ns, at_ns, number, size, rtt_ms, is_probe, op)
+  }
+}
+
+#[test]
+fn mtu_is_panic_free() {
+  let mut mtu = NoPanicMtu::new(0, 1_452);
+  for op in 0u8..32 {
+    black_box(shim_mtu_packet_ops(
+      black_box(&mut mtu),
+      black_box(u64::from(op).saturating_mul(1_000_000_000)),
+      black_box(u64::from(op).saturating_mul(500_000_000)),
+      black_box(u64::from(op)),
+      black_box(1_452),
+      black_box(50),
+      black_box((op & 1) != 0),
+      black_box(op),
+    ));
+  }
+}
+
+// ── endpoint stranger handling (Nobody & destination) ───────────────────────
+
+no_panic_shim! {
+  /// Shim over `endpoint::nobody::destination`.
+  fn shim_nobody_destination(datagram: &[u8], id_len: usize) -> usize {
+    nobody_destination(datagram, id_len)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Nobody::answer` (Version Negotiation and stateless resets).
+  fn shim_nobody_answer(
+    nobody: &mut NoPanicNobody,
+    now_ns: u64,
+    datagram: &[u8],
+    id_len: usize,
+    seed: u8,
+    out: &mut [u8],
+  ) -> usize {
+    nobody_answer(nobody, now_ns, datagram, id_len, seed, out)
+  }
+}
+
+#[test]
+fn nobody_is_panic_free() {
+  let mut nobody = NoPanicNobody::new();
+  let mut out = [0u8; 600];
+
+  // Short header reset path.
+  let mut short = [0x41u8; 64];
+  short[1..9].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+  assert!(shim_nobody_destination(black_box(short.as_slice()), black_box(8)) > 0);
+  assert!(
+    shim_nobody_answer(
+      black_box(&mut nobody),
+      black_box(0),
+      black_box(short.as_slice()),
+      black_box(8),
+      black_box(0x5a),
+      black_box(out.as_mut_slice()),
+    ) >= 21
+  );
+
+  // Unknown-version long header Version Negotiation path.
+  let mut unk = [0xaa; 1_200];
+  unk[0] = 0xc0;
+  unk[1..5].copy_from_slice(&0x1a2a_3a4au32.to_be_bytes());
+  unk[5] = 8;
+  unk[14] = 8;
+  assert!(shim_nobody_destination(black_box(unk.as_slice()), black_box(8)) > 0);
+  assert!(
+    shim_nobody_answer(
+      black_box(&mut nobody),
+      black_box(1_000_000),
+      black_box(unk.as_slice()),
+      black_box(8),
+      black_box(0x11),
+      black_box(out.as_mut_slice()),
+    ) > 0
+  );
+
+  // Empty & tiny buffer failure paths.
+  assert_eq!(
+    shim_nobody_destination(black_box([].as_slice()), black_box(8)),
+    0
+  );
+  assert_eq!(
+    shim_nobody_answer(
+      black_box(&mut nobody),
+      black_box(u64::MAX),
+      black_box([].as_slice()),
+      black_box(25),
+      black_box(0),
+      black_box([].as_mut_slice()),
+    ),
+    0
+  );
 }
 
 // ── the lie-check: this file's own guard against going vacuous ────────────────

@@ -12,13 +12,7 @@ use std::{
 };
 
 use crate::{
-  cid::ConnectionId,
-  connection::end::{End, Reason, State as EndState},
-  connection::ids::{IdFrame, Ids},
-  connection::{
-    config::Config,
-    parameters::{Eight, Seen, ours, peers, remembered},
-  },
+cid::{ConnectionId, MAX_CID_LEN}, connection::{end::{End, Reason, State as EndState}, ids::{IdFrame, Ids}, config::Config, parameters::{Eight, Seen, ours, peers, remembered}}, endpoint::{nobody::{MIN_VN_DATAGRAM_LEN, Nobody, destination}},
   error::TransportError,
   frame::{AckRange, EcnCounts, Frame, StreamDir, decode_frame, decode_payload, encode_ack},
   keys::{
@@ -29,7 +23,10 @@ use crate::{
     read_token, write_token,
   },
   limits::{CongestionAlgorithm, Limits},
-  packet::{InitialHeader, LongHeader, LongHeaderKind, PacketType, ShortHeader, decode_packet},
+  packet::{
+    InitialHeader, LongHeader, LongHeaderKind, PacketType, ProtectedPacket, ShortHeader, VERSION_1,
+    VERSION_NEGOTIATION, decode_packet,
+  },
   packet_number::{EncodedPacketNumber, PacketNumberLen},
   received::{EcnCodepoint, Received, Space},
   recovery::{Fate, Recovery, Room, Sent, View},
@@ -1608,6 +1605,9 @@ pub fn fuzz_paths(data: &[u8]) -> Result<(), &'static str> {
   let mut paths = Paths::new(is_client, may_move, make_path(0x00, 0x01), is_validated);
   let mut now_ns = 1_000_000u64;
   let mut next_id = 1u64;
+  let mut asked_ring = [[0u8; 8]; 8];
+  let mut asked_len = 0usize;
+  let mut asked_cursor = 0usize;
 
   while let Some((&op, tail)) = rest.split_first() {
     let a = tail.first().copied().unwrap_or(0);
@@ -1637,7 +1637,15 @@ pub fn fuzz_paths(data: &[u8]) -> Result<(), &'static str> {
         let _ = paths.question(&path, octets, payload);
       }
       7 => {
-        let _ = paths.answer(now, &payload);
+        let data = if (op & 0x10) != 0 && asked_len > 0 {
+          asked_ring
+            .get(usize::from(a) % asked_len)
+            .copied()
+            .unwrap_or(payload)
+        } else {
+          payload
+        };
+        let _ = paths.answer(now, &data);
       }
       8 => {
         let span = Duration::from_millis(u64::from(b).saturating_add(1).saturating_mul(10));
@@ -1679,11 +1687,25 @@ pub fn fuzz_paths(data: &[u8]) -> Result<(), &'static str> {
           }
           if paths.owes_question(now, s) {
             paths.asked(now, s, payload, (op & 0x20) != 0);
+            if let Some(slot) = asked_ring.get_mut(asked_cursor & 7) {
+              *slot = payload;
+            }
+            asked_cursor = asked_cursor.wrapping_add(1);
+            if asked_len < 8 {
+              asked_len = asked_len.saturating_add(1);
+            }
           }
         }
       }
       12 => {
         paths.asked(now, spot, payload, (op & 0x20) != 0);
+        if let Some(slot) = asked_ring.get_mut(asked_cursor & 7) {
+          *slot = payload;
+        }
+        asked_cursor = asked_cursor.wrapping_add(1);
+        if asked_len < 8 {
+          asked_len = asked_len.saturating_add(1);
+        }
       }
       13 => {
         paths.answered(spot);
@@ -1717,22 +1739,495 @@ pub fn fuzz_paths(data: &[u8]) -> Result<(), &'static str> {
 }
 
 /// Fuzzes the path MTU discovery and blackhole detection state machine.
-pub fn fuzz_mtu(_data: &[u8]) -> Result<(), &'static str> {
+pub fn fuzz_mtu(data: &[u8]) -> Result<(), &'static str> {
+  use crate::connection::mtu::Mtu;
+
+  let Some((&cfg, mut rest)) = data.split_first() else {
+    return Ok(());
+  };
+  let most = 1_200u16.saturating_add(u16::from(cfg).saturating_mul(2));
+  let mut cur_first = u64::from(cfg & 7);
+  let mut mtu = Mtu::new(cur_first, most);
+  let mut now_ns = 1_000_000u64;
+  let mut next_pn = cur_first;
+  let mut last_lost_pn: Option<u64> = None;
+  let mut last_lost_at_ns = 0u64;
+
+  while let Some((&op, tail)) = rest.split_first() {
+    let a = tail.first().copied().unwrap_or(0);
+    let b = tail.get(1).copied().unwrap_or(0);
+    let step = if tail.len() >= 2 { 2 } else { tail.len() };
+    rest = tail.get(step..).unwrap_or(&[]);
+
+    now_ns = now_ns.saturating_add(u64::from(a).saturating_mul(500_000_000));
+    let now = Time::from_nanos(now_ns);
+    let sz = 1_180u16.saturating_add(u16::from(b).saturating_mul(2));
+
+    match op & 0x07 {
+      0 => mtu.peer_most(u64::from(sz)),
+      1 => {
+        next_pn = next_pn.saturating_add(1);
+        cur_first = next_pn;
+        last_lost_pn = None;
+        last_lost_at_ns = 0;
+        mtu.back(next_pn);
+      }
+      2 => mtu.begin((op & 8) != 0),
+      3 => {
+        if let Some(p_sz) = mtu.owed(now) {
+          let pn = next_pn;
+          next_pn = next_pn.saturating_add(1);
+          mtu.asked(now, pn, p_sz);
+        }
+      }
+      4 => mtu.sent_full(),
+      5 => {
+        let pn = next_pn.saturating_sub(u64::from(a & 7));
+        mtu.acked(pn, sz, (op & 8) != 0);
+      }
+      6 => {
+        let is_probe = (op & 8) != 0;
+        let rtt = Duration::from_millis(u64::from(a & 0x3f).saturating_add(1));
+        if is_probe {
+          let pn = next_pn.saturating_sub(u64::from(a & 7));
+          let sent_at =
+            Time::from_nanos(now_ns.saturating_sub(u64::from(b).saturating_mul(1_000_000)));
+          mtu.lost(pn, sent_at, sz, true, rtt);
+        } else {
+          let pn = match last_lost_pn {
+            Some(prev) => prev
+              .max(cur_first)
+              .saturating_add(1)
+              .saturating_add(u64::from(a & 3)),
+            None => cur_first.saturating_add(u64::from(a & 3)),
+          };
+          if last_lost_pn.is_none_or(|prev| pn > prev) {
+            let sent_at_ns = last_lost_at_ns
+              .saturating_add(u64::from(b).saturating_mul(2_000_000))
+              .min(now_ns);
+            last_lost_pn = Some(pn);
+            last_lost_at_ns = sent_at_ns;
+            next_pn = next_pn.max(pn.saturating_add(1));
+            mtu.lost(pn, Time::from_nanos(sent_at_ns), sz, false, rtt);
+          }
+        }
+      }
+      _ => {
+        let _ = mtu.look(now);
+      }
+    }
+    let _ = mtu.size();
+
+    #[cfg(feature = "simulation")]
+    {
+      if mtu.check().is_err() {
+        return Err("mtu invariant broken");
+      }
+      let _ = mtu.digest();
+      let _ = mtu.marks();
+    }
+  }
   Ok(())
 }
 
 /// Fuzzes the endpoint connection ID and reset-token lookup table.
-pub fn fuzz_table(_data: &[u8]) -> Result<(), &'static str> {
+pub fn fuzz_table(data: &[u8]) -> Result<(), &'static str> {
+  use core::net::Ipv4Addr;
+  use std::alloc::Global;
+
+  use crate::{
+    endpoint::{
+      Handle,
+      table::{TOKENS_EACH, Table},
+    },
+    keys::ResetToken,
+  };
+
+  let Some((&cfg, mut rest)) = data.split_first() else {
+    return Ok(());
+  };
+  let most = u32::from(cfg & 0x1f).saturating_add(1);
+  let key = [cfg; 16];
+  let Ok(mut table) = Table::new_in(most, key, Global) else {
+    return Ok(());
+  };
+
+  let mut handles: [Option<Handle>; 16] = [None; 16];
+
+  let make_addr = |tag: u8| -> SocketAddr {
+    let port = 5_000u16.saturating_add(u16::from(tag & 0x07));
+    if (tag & 8) == 0 {
+      SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, (tag & 3).saturating_add(1))),
+        port,
+      )
+    } else {
+      SocketAddr::new(
+        IpAddr::V6(Ipv4Addr::new(192, 0, 2, (tag & 3).saturating_add(1)).to_ipv6_mapped()),
+        port,
+      )
+    }
+  };
+
+  while let Some((&op, tail)) = rest.split_first() {
+    let a = tail.first().copied().unwrap_or(0);
+    let b = tail.get(1).copied().unwrap_or(0);
+    let step = if tail.len() >= 2 { 2 } else { tail.len() };
+    rest = tail.get(step..).unwrap_or(&[]);
+
+    let slot_idx = usize::from(a & 0x0f);
+    let h = handles
+      .get(slot_idx)
+      .copied()
+      .flatten()
+      .unwrap_or_else(|| Handle::new(u32::from(a & 0x1f), u32::from(b & 3)));
+    let id_len = usize::from(b & 7).saturating_add(1);
+    let id_buf = [a, b, a ^ b, op, 1, 2, 3, 4];
+    let id_slice = id_buf.get(..id_len).unwrap_or(&[]);
+    let cid = ConnectionId::from_slice(id_slice).unwrap_or(ConnectionId::EMPTY);
+    let peer = make_addr(b);
+    let tok = ResetToken::new([a, b, a ^ b, 0x5a, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+
+    match op & 0x0f {
+      0 | 1 => {
+        if let Some(opened) = table.open()
+          && let Some(dst) = handles.get_mut(slot_idx)
+        {
+          *dst = Some(opened);
+        }
+      }
+      2 => {
+        let _ = table.close(h);
+      }
+      3 | 4 => {
+        let _ = table.add_id(h, &cid);
+      }
+      5 => {
+        let _ = table.remove_id(h, &cid);
+      }
+      6 | 7 => {
+        let _ = table.set_first(h, peer, &cid);
+      }
+      8 => {
+        let t2 = ResetToken::new([b; 16]);
+        let arr: [Option<ResetToken>; TOKENS_EACH] = match op >> 4 {
+          0 => [None, None, None],
+          1 => [Some(tok), None, None],
+          2 => [Some(tok), Some(t2), None],
+          _ => [Some(tok), Some(t2), Some(tok)],
+        };
+        table.set_tokens(h, arr);
+      }
+      9 => {
+        let _ = table.find_id(id_slice);
+      }
+      10 => {
+        let _ = table.find_first(peer, id_slice);
+      }
+      11 => {
+        let _ = table.find_token(&tok);
+      }
+      12 => {
+        table.set_note(h, u32::from(b));
+      }
+      13 => {
+        let _ = table.note(h);
+      }
+      _ => {
+        let _ = table.live();
+      }
+    }
+
+    #[cfg(feature = "simulation")]
+    {
+      if table.check().is_err() {
+        return Err("table invariant broken");
+      }
+      let _ = table.digest();
+      let _ = table.marks();
+    }
+  }
   Ok(())
 }
 
 /// Fuzzes endpoint stranger handling (Version Negotiation and stateless resets).
-pub fn fuzz_nobody(_data: &[u8]) -> Result<(), &'static str> {
+pub fn fuzz_nobody(data: &[u8]) -> Result<(), &'static str> {
+  let mut cur = Cursor::new(data);
+  let crypto = Plain::new(0x3a);
+  let mut nobody = Nobody::new();
+  let mut now_ns = 0u64;
+  let mut out = [0u8; 600];
+
+  while let Some(op) = cur.u8() {
+    let dt_ms = u64::from(op & 0x1f);
+    now_ns = now_ns.saturating_add(dt_ms.saturating_mul(1_000_000));
+    let now = Time::from_nanos(now_ns);
+    let Some(id_len_raw) = cur.u8() else { break };
+    let id_len = usize::from(id_len_raw & 0x1f);
+    let Some(out_cap_raw) = cur.u8() else { break };
+    let out_cap = usize::from(out_cap_raw).saturating_mul(3).min(out.len());
+    let Some(len_lo) = cur.u8() else { break };
+    let mut dgram_len = usize::from(len_lo);
+    if (op & 0x80) != 0 {
+      dgram_len = dgram_len.saturating_add(MIN_VN_DATAGRAM_LEN);
+    }
+    let Some(seed) = cur.u8() else { break };
+
+    // Build a bounded datagram from remaining fuzz bytes (padded with seed when >= 1200).
+    let mut dgram = Vec::with_capacity(dgram_len);
+    let take = dgram_len.min(64);
+    for _ in 0..take {
+      let Some(b) = cur.u8() else { break };
+      dgram.push(b);
+    }
+    if dgram.len() < dgram_len {
+      dgram.resize(dgram_len, seed);
+    }
+
+    let dest = destination(&dgram, id_len);
+    if let Some(&first) = dgram.first()
+      && (first & 0x80) == 0
+      && id_len > MAX_CID_LEN
+      && dest.is_some()
+    {
+      return Err("destination accepted short-header id_len > MAX_CID_LEN");
+    }
+
+    let mut draw_state = seed;
+    let Some(out_slice) = out.get_mut(..out_cap) else {
+      continue;
+    };
+    let written = nobody.answer(
+      now,
+      &dgram,
+      id_len,
+      &crypto,
+      |buf| {
+        for b in buf.iter_mut() {
+          draw_state = draw_state.wrapping_mul(31).wrapping_add(17);
+          *b = draw_state;
+        }
+      },
+      out_slice,
+    );
+    if written > out_cap || written > dgram.len() {
+      return Err("Nobody::answer exceeded output or input length");
+    }
+    if written > 0 {
+      let Some(reply) = out_slice.get(..written) else {
+        return Err("Nobody::answer slice out of bounds");
+      };
+      let Some(&first) = dgram.first() else {
+        return Err("Nobody::answer replied to empty datagram");
+      };
+      if (first & 0x80) != 0 {
+        let Ok((consumed, ProtectedPacket::VersionNegotiation(vn))) = decode_packet(reply, id_len)
+        else {
+          return Err("Nobody::answer produced invalid Version Negotiation");
+        };
+        if consumed != written {
+          return Err("Nobody::answer VN trailing bytes");
+        }
+        let mut vers_count = 0usize;
+        let mut saw_v1 = false;
+        let mut first_ver = 0u32;
+        for v in vn.supported_versions() {
+          if vers_count == 0 {
+            first_ver = v;
+          }
+          if v == VERSION_1 {
+            saw_v1 = true;
+          }
+          vers_count = vers_count.saturating_add(1);
+        }
+        if vers_count != 2 || !saw_v1 || (first_ver & 0x0f0f_0f0f) != 0x0a0a_0a0a {
+          return Err("Nobody::answer VN versions invalid");
+        }
+        if let Some(ver_bytes) = dgram.get(1..5)
+          && let Ok(arr) = <[u8; 4]>::try_from(ver_bytes)
+        {
+          let client_ver = u32::from_be_bytes(arr);
+          if client_ver == VERSION_NEGOTIATION || client_ver == VERSION_1 || first_ver == client_ver
+          {
+            return Err("Nobody::answer violated VN version rule");
+          }
+        }
+      } else {
+        if (first & 0x40) == 0 {
+          return Err("Nobody::answer replied to short header without QUIC bit");
+        }
+        if written >= dgram.len() {
+          return Err("Nobody::answer reset not strictly shorter than question");
+        }
+        if let Some(&r0) = reply.first()
+          && (r0 & 0xc0) != 0x40
+        {
+          return Err("Nobody::answer reset first byte invalid");
+        }
+      }
+    }
+
+    #[cfg(feature = "simulation")]
+    if nobody.check().is_err() {
+      return Err("Nobody::check failed");
+    }
+  }
   Ok(())
 }
 
 /// Fuzzes server-side incoming connection attempts and token replay tracking.
-pub fn fuzz_attempts(_data: &[u8]) -> Result<(), &'static str> {
+pub fn fuzz_attempts(data: &[u8]) -> Result<(), &'static str> {
+  use core::net::Ipv4Addr;
+  use std::alloc::Global;
+
+  use crate::{
+    connection::Path,
+    endpoint::{
+      Handle,
+      attempts::{AttemptLimits, Attempts, First, Judged, judge, write_refusal},
+      used::{NoTokens, TwoPeriods, UsedTokens},
+    },
+  };
+
+  let Some((&cfg, mut rest)) = data.split_first() else {
+    return Ok(());
+  };
+  let max_att_u8 = (cfg & 0x0f).saturating_add(1);
+  let max_att = u32::from(max_att_u8);
+  let max_dg = ((cfg >> 4) & 0x03).saturating_add(1);
+  let max_octets = usize::from(max_att_u8).saturating_mul(2_400);
+  let limits = AttemptLimits::new()
+    .with_attempts(max_att)
+    .with_datagrams(max_dg)
+    .with_octets(max_octets)
+    .with_age(Duration::from_secs(10));
+  let Ok(mut attempts) = Attempts::new_in(limits, Global) else {
+    return Ok(());
+  };
+  let Ok(mut used) = TwoPeriods::new_in(16, Duration::from_secs(5), [cfg; 16], Global) else {
+    return Ok(());
+  };
+  let plain = Plain::new(u64::from(cfg).saturating_add(1));
+  let ages = TokenAges::new();
+
+  let mut slots: [Option<u32>; 16] = [None; 16];
+  let mut now_ns = 1_000_000u64;
+  let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 443);
+
+  while let Some((&op, tail)) = rest.split_first() {
+    let a = tail.first().copied().unwrap_or(0);
+    let b = tail.get(1).copied().unwrap_or(0);
+    let step = if tail.len() >= 2 { 2 } else { tail.len() };
+    rest = tail.get(step..).unwrap_or(&[]);
+
+    now_ns = now_ns.saturating_add(u64::from(a).saturating_mul(100_000_000));
+    let now = Time::from_nanos(now_ns);
+    let peer = SocketAddr::new(
+      IpAddr::V4(Ipv4Addr::new(198, 51, 100, (a & 7).saturating_add(1))),
+      5_000u16.saturating_add(u16::from(b & 7)),
+    );
+    let path = Path::new(local, peer);
+    let to = ConnectionId::from_slice(&[a, b, 1, 2, 3, 4, 5, 6]).unwrap_or_default();
+    let from = ConnectionId::from_slice(&[b, a, 7, 8, 9, 10, 11, 12]).unwrap_or_default();
+    let first = First { to, from };
+    let idx = usize::from(a & 0x0f);
+    let slot = slots
+      .get(idx)
+      .copied()
+      .flatten()
+      .unwrap_or(u32::from(b & 0x1f));
+
+    match op & 0x07 {
+      0 | 1 => {
+        let octets = usize::from(b).saturating_mul(16).saturating_add(1_200);
+        let judged = match (op >> 3) & 3 {
+          0 => Judged::None,
+          1 => Judged::Validated { first_id: None },
+          2 => Judged::Validated {
+            first_id: Some(from),
+          },
+          _ => Judged::Invalid,
+        };
+        if let Some(s) = attempts.begin(
+          now,
+          1_700_000_000,
+          path,
+          first,
+          judged,
+          octets,
+          Handle::new(u32::from(a), u32::from(b)),
+        ) && let Some(dst) = slots.get_mut(idx)
+        {
+          *dst = Some(s);
+        }
+      }
+      2 => {
+        let _ = attempts.more(slot, usize::from(b).saturating_mul(16));
+      }
+      3 => {
+        let _ = attempts.view(slot);
+      }
+      4 => {
+        let _ = attempts.take(slot);
+      }
+      5 => {
+        let _ = attempts.forget(slot);
+      }
+      6 => {
+        let fire = if (op & 0x08) != 0 {
+          attempts.deadline().unwrap_or(now).max(now)
+        } else {
+          now
+        };
+        now_ns = fire.as_nanos();
+        let _ = attempts.expire(fire);
+      }
+      _ => {
+        let mut salt = [0u8; 16];
+        if let Some(first_two) = salt.get_mut(..2) {
+          first_two.copy_from_slice(&[a & 7, b & 7]);
+        }
+        let _ = NoTokens.take(&salt, now);
+        let _ = used.take(&salt, now);
+        let mut tok = [0u8; MAX_TOKEN_LEN];
+        let tlen = write_token(
+          &plain,
+          &salt,
+          &TokenFor::Address,
+          peer,
+          1_700_000_000,
+          &mut tok,
+        )
+        .unwrap_or(0);
+        let _ = judge(
+          &plain,
+          tok.get(..tlen).unwrap_or(&[]),
+          peer,
+          &to,
+          now,
+          1_700_000_000,
+          ages,
+          &mut used,
+        );
+        let mut out = [0u8; 128];
+        let _ = write_refusal(
+          &plain,
+          &first,
+          TransportError::ConnectionRefused,
+          out.get_mut(..usize::from(b).min(128)).unwrap_or(&mut []),
+        );
+      }
+    }
+
+    #[cfg(feature = "simulation")]
+    {
+      if attempts.check().is_err() {
+        return Err("attempts invariant broken");
+      }
+      let _ = attempts.digest();
+      let _ = attempts.marks();
+    }
+  }
   Ok(())
 }
 

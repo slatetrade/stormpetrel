@@ -116,29 +116,29 @@ pub const MARKS: &[&str] = &[
   "paths.probed_kept_under_flood",
   "paths.client_packet_to_old_local",
   // 64..69: mtu
-  "",
-  "",
-  "",
-  "",
-  "",
+  "mtu.grown",
+  "mtu.fallen",
+  "mtu.probe_retried",
+  "mtu.reprobe_after_again",
+  "mtu.probe_orphaned_cleared",
   // 69..74: table
-  "",
-  "",
-  "",
-  "",
-  "",
+  "table.full_open_rejected",
+  "table.stale_handle_rejected",
+  "table.backward_shift_moved",
+  "table.first_replaced",
+  "table.probe_collision_step",
   // 74..79: nobody
-  "",
-  "",
-  "",
-  "",
-  "",
+  "nobody.version_negotiation",
+  "nobody.grease_collision_flipped",
+  "nobody.short_vn_dropped",
+  "nobody.reset_rate_limited",
+  "nobody.reset_unwritable",
   // 79..84: attempts
-  "",
-  "",
-  "",
-  "",
-  "",
+  "attempts.rejected_no_room",
+  "attempts.more_rejected",
+  "attempts.expired",
+  "attempts.retry_validated",
+  "attempts.forgotten",
   // 84..89: packet
   "",
   "",
@@ -278,6 +278,48 @@ pub(crate) const MARK_PATHS_VALIDATION_LOST: u128 = 1 << 61;
 pub(crate) const MARK_PATHS_PROBED_KEPT_UNDER_FLOOD: u128 = 1 << 62;
 #[allow(dead_code)]
 pub(crate) const MARK_PATHS_CLIENT_PACKET_TO_OLD_LOCAL: u128 = 1 << 63;
+#[allow(dead_code)]
+pub(crate) const MARK_TABLE_FULL_OPEN_REJECTED: u128 = 1 << 69;
+#[allow(dead_code)]
+pub(crate) const MARK_TABLE_STALE_HANDLE_REJECTED: u128 = 1 << 70;
+#[allow(dead_code)]
+pub(crate) const MARK_TABLE_BACKWARD_SHIFT_MOVED: u128 = 1 << 71;
+#[allow(dead_code)]
+pub(crate) const MARK_TABLE_FIRST_REPLACED: u128 = 1 << 72;
+#[allow(dead_code)]
+pub(crate) const MARK_TABLE_PROBE_COLLISION_STEP: u128 = 1 << 73;
+#[allow(dead_code)]
+pub(crate) const MARK_ATTEMPTS_REJECTED_NO_ROOM: u128 = 1 << 79;
+#[allow(dead_code)]
+pub(crate) const MARK_ATTEMPTS_MORE_REJECTED: u128 = 1 << 80;
+#[allow(dead_code)]
+pub(crate) const MARK_ATTEMPTS_EXPIRED: u128 = 1 << 81;
+#[allow(dead_code)]
+pub(crate) const MARK_ATTEMPTS_RETRY_VALIDATED: u128 = 1 << 82;
+#[allow(dead_code)]
+pub(crate) const MARK_ATTEMPTS_FORGOTTEN: u128 = 1 << 83;
+#[allow(dead_code)]
+pub(crate) const MARK_MTU_GROWN: u128 = 1 << 64;
+#[allow(dead_code)]
+pub(crate) const MARK_MTU_FALLEN: u128 = 1 << 65;
+#[allow(dead_code)]
+pub(crate) const MARK_MTU_PROBE_RETRIED: u128 = 1 << 66;
+#[allow(dead_code)]
+pub(crate) const MARK_MTU_REPROBE_AFTER_AGAIN: u128 = 1 << 67;
+#[allow(dead_code)]
+pub(crate) const MARK_MTU_PROBE_ORPHANED_CLEARED: u128 = 1 << 68;
+#[allow(dead_code)]
+pub(crate) const MARK_NOBODY_SHIFT: u32 = 74;
+#[allow(dead_code)]
+pub(crate) const MARK_NOBODY_VERSION_NEGOTIATION: u8 = 1 << 0;
+#[allow(dead_code)]
+pub(crate) const MARK_NOBODY_GREASE_COLLISION_FLIPPED: u8 = 1 << 1;
+#[allow(dead_code)]
+pub(crate) const MARK_NOBODY_SHORT_VN_DROPPED: u8 = 1 << 2;
+#[allow(dead_code)]
+pub(crate) const MARK_NOBODY_RESET_RATE_LIMITED: u8 = 1 << 3;
+#[allow(dead_code)]
+pub(crate) const MARK_NOBODY_RESET_UNWRITABLE: u8 = 1 << 4;
 
 /// Architecture-independent 64-bit FNV-1a state digester.
 ///

@@ -43,8 +43,8 @@ use std::hint::black_box;
 
 use stormpetrel_proto::{
   __bench::{
-    BenchEnd, BenchFullRing, BenchIds, BenchKeys, BenchPaths, BenchReceived, BenchRecovery,
-    BenchStreamRecv, BenchStreamSend,
+    BenchAttempts, BenchEnd, BenchFullRing, BenchIds, BenchKeys, BenchMtu, BenchNobody, BenchPaths,
+    BenchReceived, BenchRecovery, BenchStreamRecv, BenchStreamSend, BenchTable,
   },
   AckRange, ConnectionId, EncodedPacketNumber, EndpointRole, Frame, InitialHeader, LongHeader,
   LongHeaderKind, PacketNumberLen, ShortHeader, StreamFrame, TransportParameters,
@@ -550,5 +550,59 @@ pub(super) fn paths_came_1000(n: usize, region: &mut Region<'_>) {
 
   region(&mut || {
     black_box(bench.run_came(black_box(n)));
+  });
+}
+
+pub(super) fn table_find_1000(n: usize, region: &mut Region<'_>) {
+  let bench = BenchTable::populated(10_000).expect("populated 10k table");
+  assert!(bench.run_find(10) > 0);
+
+  region(&mut || {
+    black_box(bench.run_find(black_box(n)));
+  });
+}
+
+pub(super) fn table_open_close_1000(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchTable::empty(64).expect("empty table");
+  assert_eq!(bench.run_open_close(4), 4);
+
+  region(&mut || {
+    black_box(bench.run_open_close(black_box(n)));
+  });
+}
+
+pub(super) fn attempt_begin_take_1000(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchAttempts::new().expect("attempts bench");
+  assert!(bench.run_begin_take(4) > 0);
+
+  region(&mut || {
+    black_box(bench.run_begin_take(black_box(n)));
+  });
+}
+
+pub(super) fn mtu_acked_1000(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchMtu::new();
+  assert!(bench.run_acked(4) > 0);
+
+  region(&mut || {
+    black_box(bench.run_acked(black_box(n)));
+  });
+}
+
+pub(super) fn nobody_reset_1000(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchNobody::new();
+  assert!(bench.run_resets(1) >= 21);
+
+  region(&mut || {
+    black_box(bench.run_resets(black_box(n)));
+  });
+}
+
+pub(super) fn destination_1000(n: usize, region: &mut Region<'_>) {
+  let bench = BenchNobody::new();
+  assert!(bench.run_destination(2) > 0);
+
+  region(&mut || {
+    black_box(bench.run_destination(black_box(n)));
   });
 }

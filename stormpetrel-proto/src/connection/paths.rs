@@ -450,8 +450,13 @@ impl Paths {
   }
 
   /// Records that the peer sent `disable_active_migration`.
+  ///
+  /// RFC 9000 §18.2 restricts active migration by the receiving endpoint only;
+  /// a server never migrates actively, so this changes nothing at a server.
   pub(crate) fn forbid_moves(&mut self) {
-    self.state_flags |= STATE_MOVES_FORBIDDEN;
+    if self.is_client() {
+      self.state_flags |= STATE_MOVES_FORBIDDEN;
+    }
   }
 
   /// Returns `true` when the handshake is confirmed and migration is allowed.
@@ -587,7 +592,7 @@ impl Paths {
       };
     }
 
-    // Moving back to `Last`: restore it without starting a round; forget former `InUse`.
+    // Moving back to `Last`: restore it without starting a round; leave former `InUse`.
     if let Some(last_path) = self.last.path
       && last_path == *path
     {
@@ -595,15 +600,19 @@ impl Paths {
         self.last.theirs().is_none() || self.last.theirs() == Some(theirs),
         "moved to Last with a different peer CID number"
       );
-      let old_in_use_theirs = self.in_use.theirs();
+      let left = self.in_use;
       let mut restored = self.last;
       restored.clear_round();
       restored.set_theirs(Some(theirs));
       self.in_use = restored;
       self.last = Place::empty();
-      self.drop_answers(Spot::InUse);
-      self.remap_answers(Spot::Last, Spot::InUse);
-      let gone = self.gone_if_unused(old_in_use_theirs);
+      let probed_has_answers = self.probed.is_occupied() && self.has_answer(Spot::Probed);
+      let gone = self.leave_place(
+        left,
+        Spot::InUse,
+        probed_has_answers,
+        [None, Some(Spot::InUse), Some(Spot::Probed)],
+      );
       return Moved {
         is_back: true,
         is_port_only,
@@ -634,32 +643,19 @@ impl Paths {
     let old_in_use = self.in_use;
     let save_old_in_use = old_in_use.validation == Validation::Whole;
 
-    let evicted_theirs = if save_old_in_use {
-      let old_last_theirs = self.last.theirs();
-      self.drop_answers(Spot::Last);
-      self.remap_answers(Spot::InUse, Spot::Last);
-      self.last = old_in_use;
-      self.last.start_round(now, span);
-      old_last_theirs
-    } else {
-      self.drop_answers(Spot::InUse);
-      old_in_use.theirs()
-    };
-
-    if from_probed {
+    let (probed_has_answers, probed_dst) = if from_probed {
       let mut next = self.probed;
       debug_assert!(
         next.theirs().is_none() || next.theirs() == Some(theirs),
         "moved to Probed with a different peer CID number"
       );
       self.probed = Place::empty();
-      self.remap_answers(Spot::Probed, Spot::InUse);
       next.set_theirs(Some(theirs));
-      if next.validation != Validation::Whole {
-        next.start_round(now, span);
-      }
+      next.start_round(now, span);
       self.in_use = next;
+      (false, Some(Spot::InUse))
     } else {
+      let has_answers = self.probed.is_occupied() && self.has_answer(Spot::Probed);
       let mut next = Place::empty();
       next.path = Some(*path);
       next.validation = Validation::Unknown;
@@ -667,9 +663,29 @@ impl Paths {
       next.set_theirs(Some(theirs));
       next.start_round(now, span);
       self.in_use = next;
-    }
+      (has_answers, Some(Spot::Probed))
+    };
 
-    let gone = self.gone_if_unused(evicted_theirs);
+    let gone = if save_old_in_use {
+      let left = self.last;
+      let mut new_last = old_in_use;
+      new_last.start_round(now, span);
+      self.last = new_last;
+      self.leave_place(
+        left,
+        Spot::Last,
+        probed_has_answers,
+        [Some(Spot::Last), None, probed_dst],
+      )
+    } else {
+      self.leave_place(
+        old_in_use,
+        Spot::InUse,
+        probed_has_answers,
+        [None, Some(Spot::Last), probed_dst],
+      )
+    };
+
     Moved {
       is_back: false,
       is_port_only,
@@ -694,12 +710,14 @@ impl Paths {
     let new_path = Path::new(local, old_path.peer());
     let old_theirs = self.in_use.theirs();
 
+    let mut last_dst = Some(Spot::Last);
     if self.last.path.is_some_and(|p| p == new_path) {
-      self.drop_answers(Spot::Last);
+      last_dst = None;
       self.last = Place::empty();
     }
+    let mut probed_dst = Some(Spot::Probed);
     if self.probed.path.is_some_and(|p| p == new_path) {
-      self.drop_answers(Spot::Probed);
+      probed_dst = None;
       self.probed = Place::empty();
     }
 
@@ -709,7 +727,7 @@ impl Paths {
     self.in_use.went = 0;
     self.in_use.clear_round();
     self.in_use.set_theirs(Some(theirs));
-    self.drop_answers(Spot::InUse);
+    self.remap_all_answers([None, last_dst, probed_dst]);
     let _ = self.maybe_forget_idle_last();
 
     let gone = self.gone_if_unused(old_theirs);
@@ -895,8 +913,7 @@ impl Paths {
         restored.clear_round();
         self.in_use = restored;
         self.last = Place::empty();
-        self.drop_answers(Spot::InUse);
-        self.remap_answers(Spot::Last, Spot::InUse);
+        self.remap_all_answers([None, Some(Spot::InUse), Some(Spot::Probed)]);
         let gone = self.gone_if_unused(old_in_use_theirs);
         self.mark(MARK_PATHS_VALIDATION_BACK_TO_LAST_BIT);
         return Outcome::Back { gone };
@@ -908,7 +925,7 @@ impl Paths {
 
     if self.last.is_occupied() && self.last.round_active() && now >= self.last.end_at() {
       let old_last_theirs = self.last.theirs();
-      self.drop_answers(Spot::Last);
+      self.remap_all_answers([Some(Spot::InUse), None, Some(Spot::Probed)]);
       self.last = Place::empty();
       let gone = self.gone_if_unused(old_last_theirs);
       return Outcome::LastGone { gone };
@@ -932,24 +949,62 @@ impl Paths {
     None
   }
 
+  /// Disposes of a vacated place: if answers wait for it and none wait on
+  /// `Probed`, it moves into `Probed` with its round cleared and validation
+  /// capped at `Address`; otherwise it is dropped with its answers.
+  ///
+  /// Remaps all queued answers in a single pass via `map` and returns the sole
+  /// peer CID sequence number that is no longer referenced by any slot, if any.
+  fn leave_place(
+    &mut self,
+    mut left: Place,
+    left_spot: Spot,
+    probed_has_answers: bool,
+    mut map: [Option<Spot>; 3],
+  ) -> Option<u64> {
+    let gone_candidate = if left.is_occupied() && self.has_answer(left_spot) && !probed_has_answers
+    {
+      let old_probed_theirs = self.probed.theirs();
+      left.clear_round();
+      if left.validation == Validation::Whole {
+        left.validation = Validation::Address;
+      }
+      self.probed = left;
+      if let Some(slot) = map.get_mut(left_spot as usize) {
+        *slot = Some(Spot::Probed);
+      }
+      if let Some(probed_dst) = map.get_mut(Spot::Probed as usize)
+        && *probed_dst == Some(Spot::Probed)
+      {
+        *probed_dst = None;
+      }
+      old_probed_theirs
+    } else {
+      if let Some(slot) = map.get_mut(left_spot as usize) {
+        *slot = None;
+      }
+      left.theirs()
+    };
+
+    self.remap_all_answers(map);
+    self.gone_if_unused(gone_candidate)
+  }
+
   fn maybe_forget_idle_last(&mut self) -> (bool, Option<u64>) {
     if self.in_use.validation == Validation::Whole
       && self.last.is_occupied()
       && !self.last.round_active()
     {
-      if self.has_answer(Spot::Last)
-        && (!self.probed.is_occupied() || !self.has_answer(Spot::Probed))
-      {
-        let old_probed_theirs = self.probed.theirs();
-        self.probed = self.last;
-        self.last = Place::empty();
-        self.remap_answers(Spot::Last, Spot::Probed);
-        return (true, self.gone_if_unused(old_probed_theirs));
-      }
-      let old_last_theirs = self.last.theirs();
-      self.drop_answers(Spot::Last);
+      let left = self.last;
       self.last = Place::empty();
-      return (true, self.gone_if_unused(old_last_theirs));
+      let probed_has_answers = self.probed.is_occupied() && self.has_answer(Spot::Probed);
+      let gone = self.leave_place(
+        left,
+        Spot::Last,
+        probed_has_answers,
+        [Some(Spot::InUse), None, Some(Spot::Probed)],
+      );
+      return (true, gone);
     }
     (false, None)
   }
@@ -1027,24 +1082,26 @@ impl Paths {
     self.answer_len = last as u8;
   }
 
-  fn drop_answers(&mut self, spot: Spot) {
-    let target = spot as u8;
+  /// Rewrites or drops every queued answer in one pass using a three-slot
+  /// destination table indexed by `Spot as usize`.
+  fn remap_all_answers(&mut self, map: [Option<Spot>; 3]) {
     let len = usize::from(self.answer_len).min(ANSWERS_MOST);
     let mut write = 0usize;
     let mut read = 0usize;
     while read < len {
-      if self.answer_spot.get(read).copied() != Some(target) {
-        if write != read {
-          if let Some(d) = self.answer_data.get(read).copied()
-            && let Some(dst) = self.answer_data.get_mut(write)
-          {
-            *dst = d;
-          }
-          if let Some(s) = self.answer_spot.get(read).copied()
-            && let Some(dst) = self.answer_spot.get_mut(write)
-          {
-            *dst = s;
-          }
+      let mapped = self
+        .answer_spot
+        .get(read)
+        .copied()
+        .and_then(|raw| map.get(usize::from(raw)).copied().flatten());
+      if let Some(new_spot) = mapped {
+        if let Some(d) = self.answer_data.get(read).copied()
+          && let Some(dst) = self.answer_data.get_mut(write)
+        {
+          *dst = d;
+        }
+        if let Some(dst) = self.answer_spot.get_mut(write) {
+          *dst = new_spot as u8;
         }
         write = write.saturating_add(1);
       }
@@ -1061,21 +1118,6 @@ impl Paths {
       clear = clear.saturating_add(1);
     }
     self.answer_len = write as u8;
-  }
-
-  fn remap_answers(&mut self, from: Spot, to: Spot) {
-    let src = from as u8;
-    let dst_val = to as u8;
-    let len = usize::from(self.answer_len).min(ANSWERS_MOST);
-    let mut i = 0usize;
-    while i < len {
-      if self.answer_spot.get(i).copied() == Some(src)
-        && let Some(slot) = self.answer_spot.get_mut(i)
-      {
-        *slot = dst_val;
-      }
-      i = i.saturating_add(1);
-    }
   }
 }
 
@@ -1126,6 +1168,10 @@ impl Paths {
 
     if self.probed.round_active() {
       return Err(Broken::new("paths: Probed slot has active round"));
+    }
+
+    if self.probed.is_occupied() && self.probed.validation == Validation::Whole {
+      return Err(Broken::new("paths: Probed slot is Whole"));
     }
 
     if self.last.is_occupied() && self.last.validation != Validation::Whole {

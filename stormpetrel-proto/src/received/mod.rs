@@ -6,7 +6,7 @@
 use core::time::Duration;
 
 use crate::{
-  frame::{AckRange, EcnCounts, encode_ack},
+  frame::{AckRange, EcnCounts},
   packet_number::MAX_PACKET_NUMBER,
   time::Time,
   transport_params::DEFAULT_ACK_DELAY_EXPONENT,
@@ -24,6 +24,15 @@ pub(crate) const MAX_RANGES: usize = 32;
 /// Default maximum delay before acknowledging an in-order ack-eliciting packet
 /// in Application Data (RFC 9000 §18.2).
 pub(crate) const DEFAULT_MAX_ACK_DELAY: Duration = Duration::from_millis(25);
+
+/// Non-ack-eliciting packets received since the last ACK before an outgoing
+/// packet piggybacks a voluntary ACK so the peer can prune its ACK history
+/// (RFC 9000 §13.2.4).
+pub(crate) const QUIET_MOST: u32 = 10;
+
+/// Default number of in-order ack-eliciting Application Data packets that make
+/// an ACK immediately due (RFC 9000 §13.2.1).
+const DEFAULT_ACK_EVERY: u8 = 2;
 
 /// QUIC packet number spaces (RFC 9000 §12.3, RFC 9002 Appendix A.2).
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
@@ -74,7 +83,7 @@ pub(crate) enum AckDue {
 }
 
 /// Per-space tracker for received packet numbers, ECN counts, and ACK timing.
-#[derive(Debug, Clone)]
+#[derive(Debug, Copy, Clone)]
 pub(crate) struct Received {
   space: Space,
   ranges: [AckRange; MAX_RANGES],
@@ -92,6 +101,8 @@ pub(crate) struct Received {
   largest_at: Time,
   ack_due: AckDue,
   eliciting_since_ack: u32,
+  quiet_since_ack: u32,
+  ack_every: u8,
   max_ack_delay: Duration,
   ack_delay_exponent: u8,
   ect0: u64,
@@ -100,6 +111,28 @@ pub(crate) struct Received {
   has_ecn: bool,
   #[cfg(feature = "simulation")]
   marks: u128,
+}
+
+impl Default for Received {
+  #[inline]
+  fn default() -> Self {
+    Self::new(Space::Initial)
+  }
+}
+
+/// Precomputed minimal ACK layout returned by [`Received::plan_ack`].
+#[derive(Copy, Clone)]
+struct AckPlan {
+  limit: usize,
+  fit: usize,
+  largest: u64,
+  delay_ticks: u64,
+  first_range: u64,
+  w_largest: usize,
+  w_delay: usize,
+  w_first: usize,
+  ecn: Option<EcnCounts>,
+  total: usize,
 }
 
 impl Received {
@@ -118,6 +151,8 @@ impl Received {
       largest_at: Time::from_nanos(0),
       ack_due: AckDue::None,
       eliciting_since_ack: 0,
+      quiet_since_ack: 0,
+      ack_every: DEFAULT_ACK_EVERY,
       max_ack_delay: DEFAULT_MAX_ACK_DELAY,
       ack_delay_exponent: DEFAULT_ACK_DELAY_EXPONENT,
       ect0: 0,
@@ -127,6 +162,13 @@ impl Received {
       #[cfg(feature = "simulation")]
       marks: 0,
     }
+  }
+
+  /// Overrides how many in-order ack-eliciting Application Data packets make
+  /// an ACK immediately due (`2` by default, clamped to at least `1`).
+  #[inline]
+  pub(crate) const fn set_ack_every(&mut self, n: u8) {
+    self.ack_every = if n == 0 { 1 } else { n };
   }
 
   /// Overrides the local maximum ACK delay for Application Data packets.
@@ -216,12 +258,12 @@ impl Received {
     self.unsent = self.unsent.max(self.floor);
 
     if eliciting {
+      self.eliciting_since_ack = self.eliciting_since_ack.saturating_add(1);
       match self.space {
         Space::Initial | Space::Handshake => {
           self.ack_due = AckDue::Immediate;
         }
         Space::Data => {
-          self.eliciting_since_ack = self.eliciting_since_ack.saturating_add(1);
           let out_of_order = self.largest_eliciting.is_some_and(|prev| number < prev);
           let range_start = self.range_start_of(number);
           let new_gap = self
@@ -233,7 +275,7 @@ impl Received {
               self.marks |= MARK_RECEIVED_OUT_OF_ORDER_ACK;
             }
             self.ack_due = AckDue::Immediate;
-          } else if self.eliciting_since_ack >= 2 {
+          } else if self.eliciting_since_ack >= u32::from(self.ack_every) {
             self.ack_due = AckDue::Immediate;
           } else if matches!(self.ack_due, AckDue::None) {
             self.ack_due = AckDue::Delayed(now.saturating_add(self.max_ack_delay));
@@ -243,6 +285,8 @@ impl Received {
       if self.largest_eliciting.is_none_or(|prev| number > prev) {
         self.largest_eliciting = Some(number);
       }
+    } else {
+      self.quiet_since_ack = self.quiet_since_ack.saturating_add(1);
     }
 
     true
@@ -464,6 +508,30 @@ impl Received {
     self.settled
   }
 
+  /// Returns `true` if an ACK frame should ride along on an outgoing packet:
+  /// at least one ack-eliciting packet has not yet been acknowledged, or more
+  /// than [`QUIET_MOST`] non-ack-eliciting packets arrived since the last ACK.
+  #[inline]
+  pub(crate) fn rides(&self) -> bool {
+    self.has_unsettled() && (self.eliciting_since_ack > 0 || self.quiet_since_ack > QUIET_MOST)
+  }
+
+  /// Returns the number of disjoint received ranges extending to or above
+  /// `settled` (`0..=32`).
+  #[inline]
+  pub(crate) fn open_ranges(&self) -> usize {
+    let mut limit = 0usize;
+    while limit < self.len
+      && self
+        .ranges
+        .get(limit)
+        .is_some_and(|range| range.largest() >= self.settled)
+    {
+      limit = limit.saturating_add(1);
+    }
+    limit
+  }
+
   /// Returns the number of tracked disjoint ranges (`0..=32`).
   #[inline]
   pub(crate) const fn range_count(&self) -> usize {
@@ -497,44 +565,34 @@ impl Received {
     }
   }
 
-  /// Encodes an `ACK` frame carrying the highest ranges that fit into `room`
-  /// octets of `out`, the delay since the largest packet arrived, and any ECN
-  /// counts.
-  ///
-  /// Returns `Some((bytes_written, largest_acknowledged))` on success and clears
-  /// the ACK-due state. Returns `None` without modifying `out` if nothing is
-  /// tracked or even the highest range does not fit.
-  pub(crate) fn write(&mut self, now: Time, room: usize, out: &mut [u8]) -> Option<(usize, u64)> {
+  #[inline]
+  fn ack_delay_ticks(&self, now: Time) -> u64 {
+    if now <= self.largest_at {
+      return 0;
+    }
+    let elapsed_ns = now.since(self.largest_at).as_nanos();
+    let delay_us = if let Ok(ns64) = u64::try_from(elapsed_ns) {
+      u128::from(ns64.checked_div(1_000).unwrap_or(0))
+    } else {
+      elapsed_ns.checked_div(1_000).unwrap_or(0)
+    };
+    let shift = u32::from(self.ack_delay_exponent.min(20));
+    let delay_ticks_u128 = delay_us.checked_shr(shift).unwrap_or(0);
+    u64::try_from(delay_ticks_u128)
+      .unwrap_or(varint::MAX)
+      .min(varint::MAX)
+  }
+
+  fn plan_ack(&self, now: Time, cap: usize) -> Option<AckPlan> {
     if self.len == 0 {
       return None;
     }
-    let mut limit = 0usize;
-    while limit < self.len
-      && self
-        .ranges
-        .get(limit)
-        .is_some_and(|range| range.largest() >= self.settled)
-    {
-      limit = limit.saturating_add(1);
-    }
-    if limit == 0 {
-      return None;
-    }
-    let cap = room.min(out.len());
     let first = *self.ranges.first()?;
     let largest = first.largest();
-
-    let delay_us = now
-      .since(self.largest_at)
-      .as_nanos()
-      .checked_div(1_000)
-      .unwrap_or(0);
-    let shift = u32::from(self.ack_delay_exponent.min(20));
-    let delay_ticks_u128 = delay_us.checked_shr(shift).unwrap_or(0);
-    let delay_ticks = u64::try_from(delay_ticks_u128)
-      .unwrap_or(varint::MAX)
-      .min(varint::MAX);
-
+    if largest < self.settled {
+      return None;
+    }
+    let delay_ticks = self.ack_delay_ticks(now);
     let ecn = self.ecn_counts();
     let ecn_len = match ecn {
       Some(c) => varint::len_of(c.ect0())
@@ -547,17 +605,19 @@ impl Received {
     // in exactly 1 varint octet.
     let first_smallest = first.smallest().max(self.settled);
     let first_range = largest.saturating_sub(first_smallest);
-    let mut total = 1usize
-      .saturating_add(varint::len_of(largest))
-      .saturating_add(varint::len_of(delay_ticks))
-      .saturating_add(1)
-      .saturating_add(varint::len_of(first_range))
+    let w_largest = varint::len_of(largest);
+    let w_delay = varint::len_of(delay_ticks);
+    let w_first = varint::len_of(first_range);
+    let mut total = 2usize
+      .saturating_add(w_largest)
+      .saturating_add(w_delay)
+      .saturating_add(w_first)
       .saturating_add(ecn_len);
-
     if total > cap {
       return None;
     }
 
+    let limit = self.open_ranges();
     let mut fit = 1usize;
     let mut prev_smallest = first_smallest;
     while fit < limit {
@@ -579,35 +639,128 @@ impl Received {
       fit = fit.saturating_add(1);
     }
 
-    let last_idx = fit.saturating_sub(1);
-    let saved = self
-      .ranges
-      .get(last_idx)
-      .copied()
-      .filter(|range| range.smallest() < self.settled);
-    if let Some(orig) = saved
-      && let Ok(trimmed) = AckRange::new(self.settled, orig.largest())
-      && let Some(slot) = self.ranges.get_mut(last_idx)
-    {
-      *slot = trimmed;
+    Some(AckPlan {
+      limit,
+      fit,
+      largest,
+      delay_ticks,
+      first_range,
+      w_largest,
+      w_delay,
+      w_first,
+      ecn,
+      total,
+    })
+  }
+
+  /// Returns the exact number of octets that `write(now, room, 0, ..)` will
+  /// write, or `0` if nothing can be written into `room`.
+  #[inline]
+  pub(crate) fn encoded_len(&self, now: Time, room: usize) -> usize {
+    self.plan_ack(now, room).map_or(0, |plan| plan.total)
+  }
+
+  /// Encodes an `ACK` frame carrying the highest ranges that fit into `room`
+  /// octets of `out`, the delay since the largest packet arrived, and any ECN
+  /// counts, using non-minimal varints for `ACK Delay`, `First ACK Range`, and
+  /// `Largest Acknowledged` (in that order) if needed to reach at least `least`
+  /// octets.
+  ///
+  /// Returns `Some((bytes_written, largest_acknowledged))` on success and clears
+  /// the ACK-due state. Returns `None` without modifying `out` if nothing is
+  /// tracked, the frame does not fit in `room`, or `least` cannot be reached.
+  pub(crate) fn write(
+    &mut self,
+    now: Time,
+    room: usize,
+    least: usize,
+    out: &mut [u8],
+  ) -> Option<(usize, u64)> {
+    let cap = room.min(out.len());
+    if least > cap {
+      return None;
     }
-    let encoded = self
-      .ranges
-      .get(..fit)
-      .zip(out.get_mut(..cap))
-      .and_then(|(ranges, dest)| encode_ack(delay_ticks, ranges, ecn, dest).ok());
-    if let Some(orig) = saved
-      && let Some(slot) = self.ranges.get_mut(last_idx)
-    {
-      *slot = orig;
+    let plan = self.plan_ack(now, cap)?;
+    let mut w_delay = plan.w_delay;
+    let mut w_first = plan.w_first;
+    let mut w_largest = plan.w_largest;
+    let mut total = plan.total;
+
+    if total < least {
+      let mut found: Option<(usize, usize, usize, usize)> = None;
+      'search: for wl in [1usize, 2, 4, 8] {
+        if wl < plan.w_largest {
+          continue;
+        }
+        for wf in [1usize, 2, 4, 8] {
+          if wf < plan.w_first {
+            continue;
+          }
+          for wd in [1usize, 2, 4, 8] {
+            if wd < plan.w_delay {
+              continue;
+            }
+            let cand = plan
+              .total
+              .saturating_add(wl.saturating_sub(plan.w_largest))
+              .saturating_add(wf.saturating_sub(plan.w_first))
+              .saturating_add(wd.saturating_sub(plan.w_delay));
+            if cand >= least && cand <= cap {
+              found = Some((wd, wf, wl, cand));
+              break 'search;
+            }
+          }
+        }
+      }
+      let Some((nd, nf, nl, nt)) = found else {
+        return None;
+      };
+      w_delay = nd;
+      w_first = nf;
+      w_largest = nl;
+      total = nt;
     }
-    let written = encoded?;
-    if fit == limit {
+
+    let mut cur = out.get_mut(..total)?;
+    let frame_type = if plan.ecn.is_some() { 0x03u8 } else { 0x02u8 };
+    put_u8(&mut cur, frame_type)?;
+    put_varint_width(&mut cur, plan.largest, w_largest)?;
+    put_varint_width(&mut cur, plan.delay_ticks, w_delay)?;
+    let range_count = u8::try_from(plan.fit.saturating_sub(1)).ok()?;
+    put_u8(&mut cur, range_count)?;
+    put_varint_width(&mut cur, plan.first_range, w_first)?;
+
+    let first = *self.ranges.first()?;
+    let mut prev_smallest = first.smallest().max(self.settled);
+    for idx in 1..plan.fit {
+      let range = *self.ranges.get(idx)?;
+      let eff_smallest = range.smallest().max(self.settled);
+      let gap = prev_smallest
+        .saturating_sub(range.largest())
+        .saturating_sub(2);
+      let span = range.largest().saturating_sub(eff_smallest);
+      put_varint_min(&mut cur, gap)?;
+      put_varint_min(&mut cur, span)?;
+      prev_smallest = eff_smallest;
+    }
+
+    if let Some(c) = plan.ecn {
+      put_varint_min(&mut cur, c.ect0())?;
+      put_varint_min(&mut cur, c.ect1())?;
+      put_varint_min(&mut cur, c.ecn_ce())?;
+    }
+
+    if !cur.is_empty() {
+      return None;
+    }
+
+    if plan.fit == plan.limit {
       self.unsent = u64::MAX;
     }
     self.ack_due = AckDue::None;
     self.eliciting_since_ack = 0;
-    Some((written, largest))
+    self.quiet_since_ack = 0;
+    Some((total, plan.largest))
   }
 
   /// Records that an outgoing packet carrying an ACK up to `largest` has been
@@ -630,6 +783,9 @@ impl Received {
     }
     if self.ack_delay_exponent > 20 {
       return Err(Broken::new("received: ack_delay_exponent exceeds 20"));
+    }
+    if self.ack_every == 0 {
+      return Err(Broken::new("received: ack_every is zero"));
     }
     if !self.has_ecn && (self.ect0 != 0 || self.ect1 != 0 || self.ce != 0) {
       return Err(Broken::new(
@@ -717,6 +873,8 @@ impl Received {
       AckDue::Immediate => h.write_u8(2),
     }
     h.write_u32(self.eliciting_since_ack);
+    h.write_u32(self.quiet_since_ack);
+    h.write_u8(self.ack_every);
     h.write_duration(self.max_ack_delay);
     h.write_u8(self.ack_delay_exponent);
     h.write_u64(self.ect0);
@@ -732,6 +890,67 @@ impl Received {
     let out = self.marks;
     self.marks = 0;
     out
+  }
+}
+
+#[inline]
+fn put_u8(cur: &mut &mut [u8], byte: u8) -> Option<()> {
+  let (dst, rest) = core::mem::take(cur).split_first_mut()?;
+  *dst = byte;
+  *cur = rest;
+  Some(())
+}
+
+#[inline]
+fn put_varint_min(cur: &mut &mut [u8], val: u64) -> Option<()> {
+  if val < 64 {
+    put_varint_width(cur, val, 1)
+  } else if val < 16_384 {
+    put_varint_width(cur, val, 2)
+  } else if val < 1_073_741_824 {
+    put_varint_width(cur, val, 4)
+  } else {
+    put_varint_width(cur, val, 8)
+  }
+}
+
+#[inline]
+fn put_varint_width(cur: &mut &mut [u8], val: u64, width: usize) -> Option<()> {
+  match width {
+    1 => {
+      if val >= 64 {
+        return None;
+      }
+      put_u8(cur, u8::try_from(val).ok()?)
+    }
+    2 => {
+      if val >= 16_384 {
+        return None;
+      }
+      let (dst, rest) = core::mem::take(cur).split_first_chunk_mut::<2>()?;
+      *dst = (u16::try_from(val).ok()? | 0x4000).to_be_bytes();
+      *cur = rest;
+      Some(())
+    }
+    4 => {
+      if val >= 1_073_741_824 {
+        return None;
+      }
+      let (dst, rest) = core::mem::take(cur).split_first_chunk_mut::<4>()?;
+      *dst = (u32::try_from(val).ok()? | 0x8000_0000).to_be_bytes();
+      *cur = rest;
+      Some(())
+    }
+    8 => {
+      if val > varint::MAX {
+        return None;
+      }
+      let (dst, rest) = core::mem::take(cur).split_first_chunk_mut::<8>()?;
+      *dst = (val | 0xc000_0000_0000_0000).to_be_bytes();
+      *cur = rest;
+      Some(())
+    }
+    _ => None,
   }
 }
 

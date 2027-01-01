@@ -75,7 +75,7 @@ pub fn exercise_q2_in<A: Allocator + Clone>(alloc: A) -> Result<usize, &'static 
       return Err("Received::check failed during arena gate");
     }
     if rx.should_ack(t)
-      && let Some((written, largest)) = rx.write(t, ack_buf.len(), &mut ack_buf)
+      && let Some((written, largest)) = rx.write(t, ack_buf.len(), 0, &mut ack_buf)
     {
       if written == 0 {
         return Err("Received::write wrote 0 bytes");

@@ -26,6 +26,8 @@
 //!   two replacements, and query `room` against the full ring.
 //! - `quic_received_in_order`: `n` pairs of in-order eliciting packets received,
 //!   each followed by encoding an `ACK` for two and pruning the range.
+//! - `quic_received_encoded_len`: `n` calls to `Received::encoded_len` over a
+//!   four-range received tracker.
 //! - `quic_stream_in_order_take`: `n` contiguous 1 KiB `STREAM` pieces received
 //!   in order and taken immediately.
 //! - `quic_stream_gap_64k`: `n` rounds buffering 64 KiB behind a 1 KiB gap then
@@ -447,6 +449,21 @@ pub(super) fn received_in_order(n: usize, region: &mut Region<'_>) {
     for _ in 0..n {
       now_ns = now_ns.wrapping_add(1_000_000);
       acc = acc.wrapping_add(bench.run_in_order_pair(black_box(now_ns), black_box(&mut out)));
+    }
+    black_box(acc);
+  });
+}
+
+pub(super) fn received_encoded_len(n: usize, region: &mut Region<'_>) {
+  let bench = BenchReceived::with_four_ranges();
+  assert!(bench.run_encoded_len(10_000_000, 256) > 0);
+
+  let mut now_ns = 10_000_000u64;
+  region(&mut || {
+    let mut acc = 0usize;
+    for _ in 0..n {
+      now_ns = now_ns.wrapping_add(250_000);
+      acc = acc.wrapping_add(bench.run_encoded_len(black_box(now_ns), black_box(256)));
     }
     black_box(acc);
   });

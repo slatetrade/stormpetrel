@@ -712,9 +712,7 @@ impl Received {
           }
         }
       }
-      let Some((nd, nf, nl, nt)) = found else {
-        return None;
-      };
+      let (nd, nf, nl, nt) = found?;
       w_delay = nd;
       w_first = nf;
       w_largest = nl;

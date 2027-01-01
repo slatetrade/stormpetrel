@@ -26,7 +26,7 @@ use crate::{
   packet::{InitialHeader, LongHeader, LongHeaderKind, PacketType, ShortHeader, decode_packet},
   packet_number::{EncodedPacketNumber, PacketNumberLen},
   received::{EcnCodepoint, Received, Space},
-  recovery::{Fate, Recovery, Room, Sent, View},
+  recovery::{Fate, PathState, Recovery, Room, Sent, View},
   stream::{
     Needed, Streams,
     types::{Item, Level, PeerLimits, Rank, StreamId},
@@ -141,7 +141,7 @@ pub fn fuzz_recovery(data: &[u8]) -> Result<(), &'static str> {
   let mut next_item = 1u32;
   let mut tracker = FuzzTracker::new();
   let mut sent_pns: [Vec<u64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
-  let mut saved_path = None;
+  let mut saved_path: Option<PathState> = None;
 
   while let Some(op) = cur.u8() {
     let dt_ms = u64::from(op >> 4);

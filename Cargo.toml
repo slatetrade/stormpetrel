@@ -2,12 +2,13 @@
 members = [
   "stormpetrel-proto",
   "stormpetrel",
+  "line",
   "oracle",
   "no-panic-shims",
   "perf",
   "xtask",
 ]
-exclude = ["stormpetrel-proto/fuzz"]
+exclude = ["stormpetrel-proto/fuzz", "against"]
 resolver = "3"
 
 [workspace.package]

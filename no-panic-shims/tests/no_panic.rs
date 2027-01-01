@@ -42,11 +42,11 @@ use stormpetrel_proto::{
   TransportParameters, TruncatedDetail, VERSION_1, VersionNegotiationHeader,
   frame::{ack_encoded_len, decode_frame, decode_payload, encode_ack},
   no_panic_internals::{
-    NoPanicKeys, NoPanicRecovery, NoPanicStreams, RESET_CHANCE, keys_move_on, keys_open, keys_seal,
-    received_insert_and_write, recovery_handle_ack, recovery_handle_deadline,
-    recovery_lifecycle_ops, recovery_sent, reset_write_and_find, retry_write_and_check,
-    streams_receive, streams_settle, streams_write_control, streams_write_octets, token_read,
-    token_write,
+    NoPanicIds, NoPanicKeys, NoPanicRecovery, NoPanicStreams, RESET_CHANCE, ids_packet_ops,
+    keys_move_on, keys_open, keys_seal, received_insert_and_write, recovery_handle_ack,
+    recovery_handle_deadline, recovery_lifecycle_ops, recovery_sent, reset_write_and_find,
+    retry_write_and_check, streams_receive, streams_settle, streams_write_control,
+    streams_write_octets, token_read, token_write,
   },
   packet::{decode_datagram, decode_packet, decode_unprotected_long, decode_unprotected_short},
   packet_number, transport_params, varint,
@@ -1173,6 +1173,47 @@ fn tokens_retries_and_resets_are_panic_free() {
       black_box([].as_mut_slice()),
     ),
     1
+  );
+}
+
+// ── connection IDs ───────────────────────────────────────────────────────────
+
+no_panic_shim! {
+  /// Shim over `Ids` per-packet and per-frame operations.
+  fn shim_ids_packet_ops(
+    ids: &mut NoPanicIds,
+    seq: u64,
+    rpt: u64,
+    cid_bytes: &[u8],
+    tok_bytes: [u8; 16],
+    flags: u8,
+  ) -> u64 {
+    ids_packet_ops(ids, seq, rpt, cid_bytes, tok_bytes, flags)
+  }
+}
+
+#[test]
+fn ids_are_panic_free() {
+  let mut ids = NoPanicIds::new(&[1, 2, 3, 4, 5, 6, 7, 8], &[9, 10, 11, 12, 13, 14, 15, 16]);
+  assert!(
+    shim_ids_packet_ops(
+      black_box(&mut ids),
+      black_box(1),
+      black_box(0),
+      black_box([0x11u8; 8].as_slice()),
+      black_box([0xaa; 16]),
+      black_box(0b0001_1001),
+    ) > 0
+  );
+  assert!(
+    shim_ids_packet_ops(
+      black_box(&mut ids),
+      black_box(2),
+      black_box(1),
+      black_box([0x22u8; 8].as_slice()),
+      black_box([0xbb; 16]),
+      black_box(0b0010_0110),
+    ) > 0
   );
 }
 

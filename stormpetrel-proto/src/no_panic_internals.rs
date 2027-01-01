@@ -6,9 +6,10 @@ use std::alloc::Global;
 
 use crate::{
   cid::ConnectionId,
-  frame::{Frame, StreamDir, decode_frame},
+  connection::ids::{IdFrame, Ids},
+  frame::{Frame, NewConnectionIdFrame, StreamDir, decode_frame},
   keys::{
-    MAX_TOKEN_LEN, Token, TokenAges, TokenFor,
+    MAX_TOKEN_LEN, ResetToken, Token, TokenAges, TokenFor,
     hollow::{Hollow, HollowKeys},
     levels::Levels,
     protect::{Purpose, Unopened},
@@ -600,3 +601,89 @@ pub fn reset_write_and_find(
 
 /// How many random octets [`reset_write_and_find`] takes.
 pub const RESET_CHANCE: usize = RESET_CHANCE_LEN;
+
+/// Opaque `Ids` wrapper for link-time `no_panic` verification.
+pub struct NoPanicIds(Ids);
+
+impl NoPanicIds {
+  /// Constructs a pair of non-empty sequence-0 connection IDs with peer limit 3.
+  pub fn new(ours: &[u8], theirs: &[u8]) -> Self {
+    let mut ids = Ids::new(
+      ConnectionId::from_slice(ours).unwrap_or(ConnectionId::EMPTY),
+      ConnectionId::from_slice(theirs).unwrap_or(ConnectionId::EMPTY),
+    );
+    ids.peer_allows(3);
+    Self(ids)
+  }
+}
+
+/// Forwards to all per-packet / per-frame operations on `Ids`.
+#[inline]
+pub fn ids_packet_ops(
+  ids: &mut NoPanicIds,
+  seq: u64,
+  rpt: u64,
+  cid_bytes: &[u8],
+  tok_bytes: [u8; 16],
+  flags: u8,
+) -> u64 {
+  let cid = ConnectionId::from_slice(cid_bytes).unwrap_or(ConnectionId::EMPTY);
+  let tok = ResetToken::new(tok_bytes);
+  let mut acc = ids.0.wanted() as u64;
+
+  if (flags & 1) != 0 {
+    acc = acc.wrapping_add(u64::from(ids.0.bring(cid, tok)));
+  }
+  if (flags & 2) != 0
+    && let Some(retired) = ids.0.take_retired()
+  {
+    acc = acc.wrapping_add(retired.len() as u64);
+  }
+  if (flags & 4) != 0 {
+    acc = acc.wrapping_add(match ids.0.retired_by_peer(seq, &cid) {
+      Ok(()) => 1,
+      Err(e) => e.code(),
+    });
+  }
+  if let Some(n) = ids.0.number_of_ours(&cid) {
+    acc = acc.wrapping_add(n);
+  }
+  if (flags & 8) != 0 {
+    ids.0.set_first_token(tok);
+  }
+  if let Ok(frame) = NewConnectionIdFrame::new(seq, rpt, cid, tok_bytes) {
+    acc = acc.wrapping_add(match ids.0.from_peer(&frame) {
+      Ok(()) => 1,
+      Err(e) => e.code(),
+    });
+  }
+  if let Some(taken) = ids.0.take() {
+    acc = acc.wrapping_add(taken);
+    if let Some(c) = ids.0.theirs(taken) {
+      acc = acc.wrapping_add(c.len() as u64);
+    }
+    if ids.0.token(taken).is_some() {
+      acc = acc.wrapping_add(1);
+    }
+    acc = acc.wrapping_add(u64::from(ids.0.asked_back(taken)));
+    if (flags & 16) != 0 {
+      acc = acc.wrapping_add(match ids.0.release(taken) {
+        Ok(()) => 1,
+        Err(e) => e.code(),
+      });
+    }
+  }
+  if let Some((what, _frame)) = ids.0.owed() {
+    ids.0.sent(what);
+    let fate = if (flags & 32) != 0 {
+      Fate::Lost
+    } else {
+      Fate::Acked
+    };
+    ids.0.settled(what, fate);
+    acc = acc.wrapping_add(match what {
+      IdFrame::New(n) | IdFrame::Retire(n) => n.wrapping_add(1),
+    });
+  }
+  acc
+}

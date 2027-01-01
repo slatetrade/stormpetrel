@@ -1198,3 +1198,6 @@ impl Ids {
     u128::from(bits) << MARK_IDS_SHIFT
   }
 }
+
+#[cfg(test)]
+mod tests;

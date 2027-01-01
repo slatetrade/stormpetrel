@@ -1276,7 +1276,191 @@ pub fn fuzz_end(_data: &[u8]) -> Result<(), &'static str> {
 }
 
 /// Fuzzes the connection path validation and migration state machine.
-pub fn fuzz_paths(_data: &[u8]) -> Result<(), &'static str> {
+pub fn fuzz_paths(data: &[u8]) -> Result<(), &'static str> {
+  use core::net::Ipv4Addr;
+
+  use crate::connection::{
+    Path,
+    paths::{Paths, Spot},
+  };
+
+  let Some((&cfg, mut rest)) = data.split_first() else {
+    return Ok(());
+  };
+  let is_client = (cfg & 1) != 0;
+  let may_move = (cfg & 2) != 0;
+  let is_validated = (cfg & 4) != 0;
+
+  let make_addr = |tag: u8| -> SocketAddr {
+    let port = 10_000u16.saturating_add(u16::from(tag & 0x0f));
+    match (tag >> 4) & 3 {
+      0 => SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, (tag & 3).saturating_add(1))),
+        port,
+      ),
+      1 => SocketAddr::new(
+        IpAddr::V6(Ipv4Addr::new(192, 0, 2, (tag & 3).saturating_add(1)).to_ipv6_mapped()),
+        port,
+      ),
+      2 => SocketAddr::new(
+        IpAddr::V6(Ipv6Addr::new(
+          0x2001,
+          0xdb8,
+          0,
+          0,
+          0,
+          0,
+          0,
+          u16::from((tag & 3).saturating_add(1)),
+        )),
+        port,
+      ),
+      _ => SocketAddr::new(
+        IpAddr::V4(Ipv4Addr::new(198, 51, 100, (tag & 7).saturating_add(1))),
+        port,
+      ),
+    }
+  };
+  let make_path = |l: u8, r: u8| Path::new(make_addr(l), make_addr(r));
+  let make_spot = |b: u8| match b % 3 {
+    0 => Spot::InUse,
+    1 => Spot::Last,
+    _ => Spot::Probed,
+  };
+
+  let mut paths = Paths::new(is_client, may_move, make_path(0x00, 0x01), is_validated);
+  let mut now_ns = 1_000_000u64;
+  let mut next_id = 1u64;
+  let mut asked_ring = [[0u8; 8]; 8];
+  let mut asked_len = 0usize;
+  let mut asked_cursor = 0usize;
+
+  while let Some((&op, tail)) = rest.split_first() {
+    let a = tail.first().copied().unwrap_or(0);
+    let b = tail.get(1).copied().unwrap_or(0);
+    let step = if tail.len() >= 2 { 2 } else { tail.len() };
+    rest = tail.get(step..).unwrap_or(&[]);
+
+    now_ns = now_ns.saturating_add(u64::from(a).saturating_mul(20_000_000));
+    let now = Time::from_nanos(now_ns);
+    let spot = make_spot(b);
+    let path = make_path(a & 0x1f, b & 0x3f);
+    let octets = usize::from(a).saturating_mul(16);
+    let payload = [a, b, op, a ^ b, 1, 2, 3, 4];
+
+    match op & 0x0f {
+      0 => {
+        let _ = paths.came(&path, octets);
+      }
+      1 => paths.went(spot, octets),
+      2 => {
+        let _ = paths.allows(spot);
+      }
+      3 => paths.validated(),
+      4 => paths.confirmed(),
+      5 => paths.forbid_moves(),
+      6 => {
+        let _ = paths.question(&path, octets, payload);
+      }
+      7 => {
+        let data = if (op & 0x10) != 0 && asked_len > 0 {
+          asked_ring
+            .get(usize::from(a) % asked_len)
+            .copied()
+            .unwrap_or(payload)
+        } else {
+          payload
+        };
+        let _ = paths.answer(now, &data);
+      }
+      8 => {
+        let span = Duration::from_millis(u64::from(b).saturating_add(1).saturating_mul(10));
+        let existing = if paths.path(Spot::Last) == Some(&path) {
+          paths.theirs(Spot::Last)
+        } else if paths.path(Spot::Probed) == Some(&path) {
+          paths.theirs(Spot::Probed)
+        } else {
+          None
+        };
+        let id = if let Some(keep) = existing {
+          keep
+        } else {
+          let v = next_id;
+          next_id = next_id.saturating_add(1);
+          v
+        };
+        let _ = paths.moved(now, &path, octets, id, span);
+      }
+      9 => {
+        let local = make_addr(a);
+        if paths.may_change(&local) {
+          let _ = paths.local_changed(local, next_id);
+          next_id = next_id.saturating_add(1);
+        }
+      }
+      10 => {
+        let num = if (op & 0x10) == 0 {
+          Some(u64::from(a & 7))
+        } else {
+          None
+        };
+        let _ = paths.set_theirs(spot, num);
+      }
+      11 => {
+        if let Some(s) = paths.owed_alone(now) {
+          if paths.answer_owed(s).is_some() {
+            paths.answered(s);
+          }
+          if paths.owes_question(now, s) {
+            paths.asked(now, s, payload, (op & 0x20) != 0);
+            if let Some(slot) = asked_ring.get_mut(asked_cursor & 7) {
+              *slot = payload;
+            }
+            asked_cursor = asked_cursor.wrapping_add(1);
+            if asked_len < 8 {
+              asked_len = asked_len.saturating_add(1);
+            }
+          }
+        }
+      }
+      12 => {
+        paths.asked(now, spot, payload, (op & 0x20) != 0);
+        if let Some(slot) = asked_ring.get_mut(asked_cursor & 7) {
+          *slot = payload;
+        }
+        asked_cursor = asked_cursor.wrapping_add(1);
+        if asked_len < 8 {
+          asked_len = asked_len.saturating_add(1);
+        }
+      }
+      13 => {
+        paths.answered(spot);
+      }
+      14 => {
+        let fire = if (op & 0x40) != 0 {
+          paths.deadline().unwrap_or(now).max(now)
+        } else {
+          now
+        };
+        now_ns = fire.as_nanos();
+        let _ = paths.handle_deadline(fire);
+      }
+      _ => {
+        let _ = paths.path(spot);
+        let _ = paths.theirs(spot);
+        let _ = paths.may_move();
+      }
+    }
+
+    #[cfg(feature = "simulation")]
+    {
+      if paths.check().is_err() {
+        return Err("paths invariant broken");
+      }
+      let _ = paths.digest();
+      let _ = paths.marks();
+    }
+  }
   Ok(())
 }
 

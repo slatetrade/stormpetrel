@@ -110,11 +110,11 @@ pub const MARKS: &[&str] = &[
   "",
   "",
   // 59..64: paths
-  "",
-  "",
-  "",
-  "",
-  "",
+  "paths.small_answer_address_only",
+  "paths.validation_back_to_last",
+  "paths.validation_lost",
+  "paths.probed_kept_under_flood",
+  "paths.client_packet_to_old_local",
   // 64..69: mtu
   "",
   "",
@@ -248,6 +248,16 @@ pub(crate) const MARK_KEYS_NEXT_MISSING: u128 = 1 << 31;
 pub(crate) const MARK_KEYS_USED_UP: u128 = 1 << 32;
 #[allow(dead_code)]
 pub(crate) const MARK_KEYS_TOO_MANY_FAILED: u128 = 1 << 33;
+#[allow(dead_code)]
+pub(crate) const MARK_PATHS_SMALL_ANSWER_ADDRESS_ONLY: u128 = 1 << 59;
+#[allow(dead_code)]
+pub(crate) const MARK_PATHS_VALIDATION_BACK_TO_LAST: u128 = 1 << 60;
+#[allow(dead_code)]
+pub(crate) const MARK_PATHS_VALIDATION_LOST: u128 = 1 << 61;
+#[allow(dead_code)]
+pub(crate) const MARK_PATHS_PROBED_KEPT_UNDER_FLOOD: u128 = 1 << 62;
+#[allow(dead_code)]
+pub(crate) const MARK_PATHS_CLIENT_PACKET_TO_OLD_LOCAL: u128 = 1 << 63;
 
 /// Architecture-independent 64-bit FNV-1a state digester.
 ///

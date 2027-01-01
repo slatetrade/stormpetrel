@@ -7,8 +7,8 @@ use crate::{
   error::{NoMemory, TransportError},
   frame::{
     CryptoFrame, DataBlockedFrame, MAX_STREAMS_LIMIT, MaxDataFrame, MaxStreamDataFrame,
-    MaxStreamsFrame, ResetStreamFrame, StopSendingFrame, StreamDataBlockedFrame, StreamFrame,
-    StreamsBlockedFrame,
+    MaxStreamsFrame, ResetStreamFrame, StopSendingFrame, StreamDataBlockedFrame, StreamDir,
+    StreamFrame, StreamsBlockedFrame,
   },
   stream::{
     Needed,
@@ -29,15 +29,17 @@ use crate::{
 use super::{EVT_OPENED, EVT_RESET, EVT_STOPPED, EVT_STREAM_ROOM, StreamEntry, Streams};
 #[cfg(test)]
 use super::{NONE, StreamSnapshot};
-#[cfg(any(test, feature = "simulation"))]
-use crate::frame::StreamDir;
 #[cfg(test)]
 use crate::stream::types::Item;
 
 impl<B, A: Allocator> Streams<B, A> {
   // ── Inbound Pre-Reservation & Stream Resolution ────────────────────────────
 
-  pub(crate) fn make_room_peer_stream(&mut self, stream: StreamId) -> Result<(), NoMemory> {
+  pub(crate) fn make_room_peer_stream(
+    &mut self,
+    needed: &mut Needed,
+    stream: StreamId,
+  ) -> Result<(), NoMemory> {
     let kind = StreamKind::of_id(stream, self.is_client);
     let (dir, seq) = (kind.dir(), stream.index());
     if kind.is_local()
@@ -55,10 +57,26 @@ impl<B, A: Allocator> Streams<B, A> {
     if let Some(st) = self.stores.by_kind.get_mut(kind.as_usize()) {
       st.ensure_places(count)?;
     }
-    let total_after = self.live_streams().saturating_add(count);
-    self.control.ensure_for_streams(total_after)
+    let (next_bidi, next_uni) = match dir {
+      StreamDir::Bidi => (needed.peer_bidi.max(count), needed.peer_uni),
+      StreamDir::Uni => (needed.peer_bidi, needed.peer_uni.max(count)),
+    };
+    let total_after = self
+      .live_streams()
+      .saturating_add(next_bidi)
+      .saturating_add(next_uni);
+    self.control.ensure_for_streams(total_after)?;
+    needed.peer_bidi = next_bidi;
+    needed.peer_uni = next_uni;
+    Ok(())
   }
 
+  /// Pre-reserves stream slots, control-ring room, and receive reassembly
+  /// blocks for one `STREAM` frame before pass 2 runs.
+  ///
+  /// A frame beyond the limit that the peer has been told gets no place; if a
+  /// frame in front of it in the same packet raises the limit, it may end as
+  /// `InternalError`.
   pub(crate) fn make_room(
     &mut self,
     needed: &mut Needed,
@@ -70,8 +88,13 @@ impl<B, A: Allocator> Streams<B, A> {
     if !kind.can_recv() {
       return Ok(());
     }
-    self.make_room_peer_stream(stream)?;
-    self.control.ensure_for_streams(self.live_streams())?;
+    self.make_room_peer_stream(needed, stream)?;
+    self.control.ensure_for_streams(
+      self
+        .live_streams()
+        .saturating_add(needed.peer_bidi)
+        .saturating_add(needed.peer_uni),
+    )?;
     let Some(end) = (len > 0).then(|| offset.checked_add(len as u64)).flatten() else {
       return Ok(());
     };
@@ -939,6 +962,10 @@ impl<B, A: Allocator> Streams<B, A> {
 
   pub(crate) fn recv_rows_capacity(&self) -> usize {
     self.recv_pool.rows_capacity()
+  }
+
+  pub(crate) fn control_ring_capacity(&self) -> usize {
+    self.control.capacity()
   }
 
   pub(crate) fn wait_len(&self, level: Level) -> usize {

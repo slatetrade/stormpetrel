@@ -23,6 +23,8 @@ pub(crate) const FIRST: usize = 1;
 pub(crate) struct Needed {
   blocks: usize,
   rows: usize,
+  pub(in crate::stream) peer_bidi: usize,
+  pub(in crate::stream) peer_uni: usize,
 }
 
 /// One 4 KiB receive reassembly block with a 64-word presence bitmap.
@@ -391,7 +393,7 @@ impl<A: Allocator> RecvPool<A> {
         .min(self.bounds.max_recv_streams);
       let row_len = self.bounds.stream_row_len;
       let need_entries = need_fresh.saturating_mul(row_len);
-      if need_entries > self.rows.len() {
+      if need_fresh > self.row_next.len() {
         let ample = self
           .row_next
           .len()
@@ -400,9 +402,20 @@ impl<A: Allocator> RecvPool<A> {
           .max(need_fresh)
           .min(self.bounds.max_recv_streams);
         self.row_next.grow(need_fresh, ample)?;
+      }
+      if need_entries > self.rows.len() {
+        let ample_rows = self
+          .rows
+          .len()
+          .checked_div(row_len)
+          .unwrap_or(0)
+          .saturating_mul(2)
+          .max(FIRST)
+          .max(need_fresh)
+          .min(self.bounds.max_recv_streams);
         self
           .rows
-          .grow(need_entries, ample.saturating_mul(row_len))?;
+          .grow(need_entries, ample_rows.saturating_mul(row_len))?;
       }
       needed.rows = next_rows;
     }
@@ -418,6 +431,16 @@ impl<A: Allocator> RecvPool<A> {
         .fresh_blocks
         .saturating_add(extra)
         .min(self.bounds.total_blocks_cap);
+      if need_fresh > self.block_next.len() {
+        let ample = self
+          .block_next
+          .len()
+          .saturating_mul(2)
+          .max(FIRST)
+          .max(need_fresh)
+          .min(self.bounds.total_blocks_cap);
+        self.block_next.grow(need_fresh, ample)?;
+      }
       if need_fresh > self.blocks.len() {
         let ample = self
           .blocks
@@ -426,7 +449,6 @@ impl<A: Allocator> RecvPool<A> {
           .max(FIRST)
           .max(need_fresh)
           .min(self.bounds.total_blocks_cap);
-        self.block_next.grow(need_fresh, ample)?;
         self.blocks.grow(need_fresh, ample)?;
       }
       needed.blocks = next_blocks;
@@ -447,7 +469,7 @@ impl<A: Allocator> RecvPool<A> {
       let i = usize::try_from(self.free_block).ok()?;
       self.free_block = *self.block_next.as_slice().get(i)?;
       i
-    } else if self.fresh_blocks < self.blocks.len() {
+    } else if self.fresh_blocks < self.blocks.len() && self.fresh_blocks < self.block_next.len() {
       let i = self.fresh_blocks;
       self.fresh_blocks = self.fresh_blocks.saturating_add(1);
       i

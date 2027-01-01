@@ -296,3 +296,6 @@ pub(crate) fn remembered(octets: &[u8]) -> Option<Eight> {
   let tp = transport_params::decode(octets, EndpointRole::Server).ok()?;
   Some(Eight::of(&tp))
 }
+
+#[cfg(test)]
+mod tests;

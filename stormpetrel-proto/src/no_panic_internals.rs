@@ -6,6 +6,10 @@ use std::alloc::Global;
 
 use crate::{
   cid::ConnectionId,
+  connection::{
+    config::Config,
+    parameters::{Eight, Seen, peers, remembered},
+  },
   frame::{Frame, StreamDir, decode_frame},
   keys::{
     MAX_TOKEN_LEN, Token, TokenAges, TokenFor,
@@ -600,3 +604,58 @@ pub fn reset_write_and_find(
 
 /// How many random octets [`reset_write_and_find`] takes.
 pub const RESET_CHANCE: usize = RESET_CHANCE_LEN;
+
+/// Forwards to `connection::parameters::peers`.
+#[inline]
+pub fn params_peers(
+  is_client: bool,
+  octets: &[u8],
+  first_id: &[u8],
+  retry_id: Option<&[u8]>,
+  theirs: &[u8],
+  then_octets: Option<&[u8]>,
+) -> u64 {
+  let seen = Seen {
+    first_id: ConnectionId::from_slice(first_id).unwrap_or(ConnectionId::EMPTY),
+    retry_id: retry_id.map(|b| ConnectionId::from_slice(b).unwrap_or(ConnectionId::EMPTY)),
+    theirs: ConnectionId::from_slice(theirs).unwrap_or(ConnectionId::EMPTY),
+  };
+  let then: Option<Eight> = then_octets.and_then(remembered);
+  match peers(is_client, octets, &seen, then.as_ref()) {
+    Ok(tp) => tp
+      .initial_max_data()
+      .wrapping_add(tp.active_connection_id_limit())
+      .wrapping_add(1),
+    Err(err) => err.code().wrapping_add(1),
+  }
+}
+
+/// Forwards to `connection::parameters::remembered`.
+#[inline]
+pub fn params_remembered(octets: &[u8]) -> u64 {
+  match remembered(octets) {
+    Some(eight) => eight
+      .limits
+      .initial_max_data
+      .wrapping_add(eight.active_connection_id_limit)
+      .wrapping_add(1),
+    None => 0,
+  }
+}
+
+/// Forwards to `Config::keeps`.
+#[inline]
+pub fn params_config_keeps(
+  connection_window: u64,
+  stream_window: u64,
+  datagram_frame: Option<u64>,
+  then: &[u8],
+) -> bool {
+  let limits = Limits::for_server()
+    .with_connection_window(connection_window)
+    .with_stream_window(stream_window);
+  let cfg = Config::for_server()
+    .with_limits(limits)
+    .with_datagram_frame(datagram_frame);
+  cfg.keeps(then)
+}

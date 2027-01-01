@@ -13,6 +13,10 @@ use std::{
 
 use crate::{
   cid::ConnectionId,
+  connection::{
+    config::Config,
+    parameters::{Eight, Seen, ours, peers, remembered},
+  },
   error::TransportError,
   frame::{AckRange, EcnCounts, Frame, StreamDir, decode_frame, decode_payload, encode_ack},
   keys::{
@@ -1301,7 +1305,71 @@ pub fn fuzz_attempts(_data: &[u8]) -> Result<(), &'static str> {
 }
 
 /// Fuzzes local/peer transport parameter construction and validation.
-pub fn fuzz_params(_data: &[u8]) -> Result<(), &'static str> {
+pub fn fuzz_params(data: &[u8]) -> Result<(), &'static str> {
+  let Some((&flags, rest)) = data.split_first() else {
+    return Ok(());
+  };
+  let is_client = (flags & 1) != 0;
+  let has_retry = (flags & 2) != 0;
+  let has_then = (flags & 4) != 0;
+
+  let first_id = ConnectionId::from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88])
+    .unwrap_or(ConnectionId::EMPTY);
+  let retry_id = has_retry.then(|| {
+    ConnectionId::from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02])
+      .unwrap_or(ConnectionId::EMPTY)
+  });
+  let theirs = ConnectionId::from_slice(&[0x01, 0x02, 0x03, 0x04]).unwrap_or(ConnectionId::EMPTY);
+  let seen = Seen {
+    first_id,
+    retry_id,
+    theirs,
+  };
+
+  let rem = remembered(rest);
+  let then_ref = if has_then { rem.as_ref() } else { None };
+  if let Ok(tp) = peers(is_client, rest, &seen, then_ref)
+    && let Some(prev) = then_ref
+    && !Eight::of(&tp).holds(prev)
+  {
+    return Err("peers accepted shrunk 0-RTT limits");
+  }
+
+  let cfg = if is_client {
+    Config::for_client()
+  } else {
+    Config::for_server()
+  }
+  .with_idle(Duration::from_millis(u64::from(flags).saturating_mul(100)))
+  .with_datagram_frame(((flags & 8) != 0).then_some(u64::from(flags).saturating_mul(16)))
+  .with_may_move((flags & 16) == 0);
+  let _ = cfg.keeps(rest);
+
+  let our_id = ConnectionId::from_slice(&[0x55; 8]).unwrap_or(ConnectionId::EMPTY);
+  let tok = crate::keys::ResetToken::new([0x77; 16]);
+  let local = ours(&cfg, our_id, (!is_client).then_some((&seen, tok)));
+  let role = if is_client {
+    EndpointRole::Client
+  } else {
+    EndpointRole::Server
+  };
+  let mut wire = [0u8; 512];
+  if let Ok(len) = crate::transport_params::encode(&local, role, u64::from(flags), &mut wire)
+    && let Some(encoded) = wire.get(..len)
+  {
+    let peer_seen = Seen {
+      first_id,
+      retry_id,
+      theirs: our_id,
+    };
+    let expected_then = (!is_client).then(|| Eight::of(&local));
+    if peers(!is_client, encoded, &peer_seen, expected_then.as_ref()).is_err() {
+      return Err("encoded local parameters rejected by peer validation");
+    }
+    if !is_client && !cfg.keeps(encoded) {
+      return Err("Config::keeps rejected its own local parameters");
+    }
+  }
   Ok(())
 }
 

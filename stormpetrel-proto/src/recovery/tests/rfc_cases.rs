@@ -4634,8 +4634,8 @@ fn cubic_idle_epoch_shift_transient_zero_flight_and_zero_byte_send() {
   let w_at_epoch = shifted.window();
 
   shifted.set_idle(Some(ms(100)));
-  // 5-second idle gap ends at t = 5_100 ms -> epoch shifts from 100 ms to 5_100 ms.
-  shifted.clear_idle(ms(5_100));
+  // 5-second idle gap ends at t = 5_100 ms -> epoch shifts forward on next ACK.
+  shifted.clear_idle();
   shifted.on_ack(1_200, ms(5_100), ms(5_200), Duration::from_millis(100));
   unshifted.on_ack(1_200, ms(5_100), ms(5_200), Duration::from_millis(100));
   assert!(shifted.window() < unshifted.window());
@@ -4755,7 +4755,7 @@ fn cubic_idle_epoch_shift_transient_zero_flight_and_zero_byte_send() {
       now_ms += 200;
       continue;
     }
-    c_app.clear_idle(ms(now_ms));
+    c_app.clear_idle();
     let mut rem = flight;
     while rem > 0 {
       let step = rem.min(1_200);

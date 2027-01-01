@@ -794,6 +794,17 @@ impl<A: Allocator> Attempts<A> {
       }
       guard = guard.saturating_add(1);
     }
+    let mut cur_free = self.free_head;
+    let mut free_guard = 0usize;
+    while cur_free != NONE_SLOT && free_guard < entries.len() {
+      h.write_u32(cur_free);
+      let Some(e) = entries.get(cur_free as usize) else {
+        break;
+      };
+      cur_free = e.next;
+      free_guard = free_guard.saturating_add(1);
+    }
+    h.write_u32(NONE_SLOT);
     h.finish()
   }
 

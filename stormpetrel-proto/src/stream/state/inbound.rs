@@ -26,9 +26,9 @@ use crate::{
   },
 };
 
-use super::{EVT_OPENED, EVT_RESET, EVT_STOPPED, EVT_STREAM_ROOM, StreamEntry, Streams};
 #[cfg(test)]
-use super::{NONE, StreamSnapshot};
+use super::StreamSnapshot;
+use super::{EVT_OPENED, EVT_RESET, EVT_STOPPED, EVT_STREAM_ROOM, StreamEntry, Streams};
 #[cfg(test)]
 use crate::stream::types::Item;
 

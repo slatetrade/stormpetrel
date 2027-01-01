@@ -19,7 +19,7 @@ use super::congestion::Congestion;
 pub(crate) const UNDO_BITS: usize = 1_024;
 
 /// Number of 64-bit words in [`Undo`].
-const UNDO_WORDS: usize = UNDO_BITS / 64;
+const UNDO_WORDS: usize = UNDO_BITS >> 6;
 
 /// One 64-packet bitmap word and the timestamp of its oldest declared loss.
 #[derive(Debug, Copy, Clone)]
@@ -68,6 +68,18 @@ impl Undo {
       active: 0,
       kept: None,
     }
+  }
+
+  /// Returns whether any declared-lost packet bits are currently tracked.
+  #[inline]
+  pub(super) const fn is_active(&self) -> bool {
+    self.active != 0
+  }
+
+  /// Returns whether a pre-cut congestion snapshot is currently held.
+  #[inline]
+  pub(super) const fn has_kept(&self) -> bool {
+    self.kept.is_some()
   }
 
   /// Shifts leading empty words out so `words[0]` holds the oldest active word
@@ -235,11 +247,13 @@ impl Undo {
     }
   }
 
-  /// Records Application Data packet `number` as declared lost at `now`.
+  /// Records a bitmask of Application Data packets in 64-packet word
+  /// `word_idx` as declared lost at `now`.
   #[inline]
-  pub(super) fn lost(&mut self, now: Time, number: u64) {
-    let word_idx = number >> 6;
-    let bit = 1u64.wrapping_shl((number & 63) as u32);
+  pub(super) fn lost_word(&mut self, now: Time, word_idx: u64, mask: u64) {
+    if mask == 0 {
+      return;
+    }
     let diff = word_idx.wrapping_sub(self.first);
     if self.active != 0 && diff < UNDO_WORDS as u64 {
       let slot_idx = diff as usize;
@@ -250,20 +264,30 @@ impl Undo {
         } else {
           slot.at = slot.at.min(now);
         }
-        slot.lost |= bit;
+        slot.lost |= mask;
       }
       return;
     }
-    self.lost_slow(now, word_idx, bit);
+    self.lost_slow(now, word_idx, mask);
+  }
+
+  /// Records Application Data packet `number` as declared lost at `now`.
+  #[cfg(test)]
+  #[inline]
+  pub(super) fn lost(&mut self, now: Time, number: u64) {
+    self.lost_word(now, number >> 6, 1u64.wrapping_shl((number & 63) as u32));
   }
 
   #[cold]
   #[inline(never)]
-  fn lost_slow(&mut self, now: Time, word_idx: u64, bit: u64) {
+  fn lost_slow(&mut self, now: Time, word_idx: u64, mask: u64) {
     if self.active == 0 {
       self.first = word_idx;
       if let Some(slot) = self.words.get_mut(0) {
-        *slot = Word { lost: bit, at: now };
+        *slot = Word {
+          lost: mask,
+          at: now,
+        };
       }
       self.active = 1;
       return;
@@ -280,7 +304,10 @@ impl Undo {
         self.words = [Word::EMPTY; UNDO_WORDS];
         self.first = word_idx;
         if let Some(slot) = self.words.get_mut(0) {
-          *slot = Word { lost: bit, at: now };
+          *slot = Word {
+            lost: mask,
+            at: now,
+          };
         }
         self.active = 1;
         return;
@@ -295,7 +322,7 @@ impl Undo {
       } else {
         slot.at = slot.at.min(now);
       }
-      slot.lost |= bit;
+      slot.lost |= mask;
     }
   }
 

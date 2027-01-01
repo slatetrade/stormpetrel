@@ -77,7 +77,7 @@ fn undo_restores_cubic_and_newreno_and_preserves_datagram_and_idle() {
     // Send packets p0, p1, p2, p3, p4; ACK only p4 -> p0 and p1 are declared lost.
     let p0 = rec.sent(Time::from_nanos(t * MS), Space::Data, pkt(1_200, true));
     t += 1;
-    let p1 = rec.sent(Time::from_nanos(t * MS), Space::Data, pkt(1_200, true));
+    let _p1 = rec.sent(Time::from_nanos(t * MS), Space::Data, pkt(1_200, true));
     t += 1;
     let _p2 = rec.sent(Time::from_nanos(t * MS), Space::Data, pkt(1_200, true));
     t += 1;

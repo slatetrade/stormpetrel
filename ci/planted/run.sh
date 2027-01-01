@@ -5,18 +5,19 @@ set -euo pipefail
 # unit's test suite catches it (compiles cleanly and reports `test result: FAILED.`).
 # Shipping files contain no planted mistakes or fault switches.
 
-ALL_UNITS=(ids params end-a paths-a mtu tables nobody attempts-a)
+ALL_UNITS=(ids params end-a paths-a mtu tables nobody attempts-a streams-plus)
 
 unit_filter() {
   case "$1" in
-    ids)        echo "connection::ids::tests::" ;;
-    params)     echo "connection::parameters::tests::" ;;
-    end-a)      echo "connection::end::tests::" ;;
-    paths-a)    echo "connection::paths::tests::" ;;
-    mtu)        echo "connection::mtu::tests::" ;;
-    tables)     echo "endpoint::table::tests::" ;;
-    nobody)     echo "endpoint::nobody::tests::" ;;
-    attempts-a) echo "endpoint::attempts::tests::" ;;
+    ids)          echo "connection::ids::tests::" ;;
+    params)       echo "connection::parameters::tests::" ;;
+    end-a)        echo "connection::end::tests::" ;;
+    paths-a)      echo "connection::paths::tests::" ;;
+    mtu)          echo "connection::mtu::tests::" ;;
+    tables)       echo "endpoint::table::tests::" ;;
+    nobody)       echo "endpoint::nobody::tests::" ;;
+    attempts-a)   echo "endpoint::attempts::tests::" ;;
+    streams-plus) echo "stream::tests::streams_plus::" ;;
     *)
       echo "error: unknown unit '$1' (expected one of: ${ALL_UNITS[*]} all)" >&2
       return 2

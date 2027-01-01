@@ -1,0 +1,13 @@
+diff --git a/stormpetrel-proto/src/stream/state.rs b/stormpetrel-proto/src/stream/state.rs
+--- a/stormpetrel-proto/src/stream/state.rs
++++ b/stormpetrel-proto/src/stream/state.rs
+@@ -1068,9 +1068,6 @@ impl<B, A: Allocator> Streams<B, A> {
+       return;
+     };
+     let limit = s.peer_max_data;
+-    if s.blocked_at == limit {
+-      return;
+-    }
+     if (s.ctrl_queued & CTRL_STREAM_DATA_BLOCKED) != 0 {
+       if let Some((_, s)) = self.stores.get_mut(place) {
+         s.blocked_at = limit;

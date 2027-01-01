@@ -1,0 +1,12 @@
+diff --git a/stormpetrel-proto/src/stream/send.rs b/stormpetrel-proto/src/stream/send.rs
+--- a/stormpetrel-proto/src/stream/send.rs
++++ b/stormpetrel-proto/src/stream/send.rs
+@@ -393,8 +393,6 @@ impl<B, A: Allocator> ChunkPool<B, A> {
+     let meta_before = self.meta.len();
+     self.meta.release();
+     let bufs_released = self.bufs.release();
+-    self.free_head = NONE;
+-    self.fresh = 0;
+     self.meta.len() < meta_before || bufs_released
+   }
+ }

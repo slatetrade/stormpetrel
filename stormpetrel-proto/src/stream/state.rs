@@ -13,7 +13,7 @@ use crate::{
     Frame, MAX_STREAMS_LIMIT, MaxDataFrame, MaxStreamDataFrame, MaxStreamsFrame, ResetStreamFrame,
     StopSendingFrame, StreamDir,
   },
-  limits::Limits,
+  limits::{HANDSHAKE_MAX_ITEMS, Limits},
   recovery::Fate,
   stream::{
     control::{CTRL_RESET, CTRL_STOP, CTRL_STREAM_WINDOW, ControlRing, control_ring_memory},
@@ -370,9 +370,28 @@ impl<B, A: Allocator> Streams<B, A> {
   }
 
   #[inline]
-  pub(crate) fn has_new(&self, level: Level) -> bool {
+  fn can_write_crypto_new(&self, level: Level) -> bool {
     let c = self.crypto.get(level);
-    (!c.discarded && c.unsent_head != NONE) || (level == Level::Data && !self.ranks.is_empty())
+    !c.discarded && c.unsent_head != NONE && c.live_items < HANDSHAKE_MAX_ITEMS
+  }
+
+  #[inline]
+  fn can_write_stream_new(&self) -> bool {
+    let Some((_, place)) = self.ranks.front() else {
+      return false;
+    };
+    if self.live_data_items < self.limits.max_items() {
+      return true;
+    }
+    self
+      .stores
+      .get(place)
+      .is_some_and(|(_, s)| s.unsent_head == NONE && s.finish_called && !s.end_sent)
+  }
+
+  #[inline]
+  pub(crate) fn has_new(&self, level: Level) -> bool {
+    self.can_write_crypto_new(level) || (level == Level::Data && self.can_write_stream_new())
   }
 
   #[inline]
@@ -574,6 +593,11 @@ impl<B, A: Allocator> Streams<B, A> {
 
   // ── Configuration & Lifecycle ──────────────────────────────────────────────
 
+  /// Applies peer transport-parameter flow-control and stream limits.
+  ///
+  /// Takes effect immediately on all live streams, so after early data it
+  /// must be called only once no more 0-RTT packets are sent (RFC 9000
+  /// Section 7.4.1).
   pub(crate) fn peer_limits(&mut self, next: PeerLimits) -> Result<(), TransportError> {
     if self.peer_limits_applied {
       let p = self.peer_initial;
@@ -612,21 +636,50 @@ impl<B, A: Allocator> Streams<B, A> {
       StreamKind::PeerBidi,
     ] {
       let window = self.initial_send_window(kind);
-      let cap = self
-        .stores
-        .by_kind
-        .get(kind.as_usize())
-        .map_or(0, StreamStore::cap);
-      for slot in 0..u32::try_from(cap).unwrap_or(u32::MAX) {
-        let place = make_place(kind, slot);
-        let Some((_, s)) = self.stores.get_mut(place) else {
-          continue;
-        };
-        s.peer_max_data = s.peer_max_data.max(window);
-        if s.want_stream_room && s.can_accept_send() && s.peer_max_data > s.queued_end {
-          s.want_stream_room = false;
-          self.raise_event(place, EVT_STREAM_ROOM);
+      let mut add_head = NONE;
+      let mut add_tail = NONE;
+      if let Some(st) = self.stores.by_kind.get_mut(kind.as_usize()) {
+        st.for_each_mut(|slot, _, s| {
+          s.peer_max_data = s.peer_max_data.max(window);
+          if s.want_stream_room && s.can_accept_send() && s.peer_max_data > s.queued_end {
+            s.want_stream_room = false;
+            if !s.released {
+              s.events |= EVT_STREAM_ROOM;
+              if !s.in_event_list {
+                let place = make_place(kind, slot);
+                s.in_event_list = true;
+                s.event_prev = add_tail;
+                s.event_next = NONE;
+                if add_head == NONE {
+                  add_head = place;
+                }
+                add_tail = place;
+              }
+            }
+          }
+        });
+      }
+      if add_head != NONE {
+        let mut cur = add_tail;
+        while let Some(prev) = self.stores.get(cur).map(|(_, s)| s.event_prev) {
+          if prev == NONE {
+            break;
+          }
+          if let Some((_, p)) = self.stores.get_mut(prev) {
+            p.event_next = cur;
+          }
+          cur = prev;
         }
+        let old_tail = self.event_tail;
+        if let Some((_, h)) = self.stores.get_mut(add_head) {
+          h.event_prev = old_tail;
+        }
+        if old_tail == NONE {
+          self.event_head = add_head;
+        } else if let Some((_, t)) = self.stores.get_mut(old_tail) {
+          t.event_next = add_head;
+        }
+        self.event_tail = add_tail;
       }
     }
     self.maybe_fire_conn_room();
@@ -687,6 +740,11 @@ impl<B, A: Allocator> Streams<B, A> {
     true
   }
 
+  /// Discards all outbound and inbound CRYPTO state for `level`.
+  ///
+  /// `Recovery::discard` must be called before `Streams::discard` so every
+  /// in-flight item for `level` is settled before its chunk slots are cleared
+  /// and reused.
   pub(crate) fn discard(&mut self, level: Level) {
     if level == Level::Data {
       let target = CRYPTO_DATA;
@@ -712,6 +770,11 @@ impl<B, A: Allocator> Streams<B, A> {
     }
   }
 
+  /// Resets all application-data stream state after 0-RTT is rejected.
+  ///
+  /// `Recovery::discard` for `Space::Data` must be called before
+  /// `Streams::begin_again` so stale 0-RTT items are settled before chunk and
+  /// stream slots are cleared and reused for 1-RTT data.
   pub(crate) fn begin_again(&mut self) {
     self.chunks.clear_stream_chunks();
     let chunks = &self.chunks;
@@ -866,9 +929,25 @@ impl<B, A: Allocator> Streams<B, A> {
     let dir = kind.dir();
     let gone = self.peer_gone.get(dir).saturating_add(1);
     *self.peer_gone.get_mut(dir) = gone;
+    self.maybe_advertise_peer_streams(dir);
+  }
+
+  fn maybe_advertise_peer_streams(&mut self, dir: StreamDir) {
     let max_open = *self.peer_max_open.get(dir);
+    let gone = *self.peer_gone.get(dir);
     let target = gone.saturating_add(max_open).min(MAX_STREAMS_LIMIT);
-    if target.saturating_sub(*self.peer_advertised_streams.get(dir)) >= (max_open >> 2).max(1) {
+    let advertised = *self.peer_advertised_streams.get(dir);
+    let pending = target.saturating_sub(advertised);
+    if pending == 0 {
+      return;
+    }
+    let avail = advertised.saturating_sub(*self.next_peer_seq.get(dir));
+    let threshold = if avail == 0 {
+      1
+    } else {
+      (max_open >> 2).max(1)
+    };
+    if pending >= threshold {
       *self.peer_advertised_streams.get_mut(dir) = target;
       let _ = self.control.push_streams(dir);
       #[cfg(feature = "simulation")]
@@ -882,13 +961,13 @@ impl<B, A: Allocator> Streams<B, A> {
 
   pub(crate) fn send_room(&mut self, stream: StreamId) -> SendRoom {
     let Some(place) = self.stores.find(stream, self.is_client) else {
-      return SendRoom::blocked(Held::Stream);
+      return SendRoom::closed();
     };
     let Some((_, s)) = self.stores.get_mut(place) else {
-      return SendRoom::blocked(Held::Stream);
+      return SendRoom::closed();
     };
     if !s.can_accept_send() {
-      return SendRoom::blocked(Held::Stream);
+      return SendRoom::closed();
     }
     let by_stream = s.peer_max_data.saturating_sub(s.queued_end);
     let by_conn = self.peer_max_data.saturating_sub(self.conn_send_used);
@@ -1022,13 +1101,19 @@ impl<B, A: Allocator> Streams<B, A> {
   // ── Receive Window Updates ─────────────────────────────────────────────────
 
   fn credit_connection(&mut self, octets: u64) {
-    if octets == 0 {
-      return;
+    if octets > 0 {
+      self.conn_recv_consumed = self.conn_recv_consumed.saturating_add(octets);
     }
-    self.conn_recv_consumed = self.conn_recv_consumed.saturating_add(octets);
+    self.maybe_update_conn_window();
+  }
+
+  fn maybe_update_conn_window(&mut self) {
     let cap = self.limits.connection_window();
     let target = self.conn_recv_consumed.saturating_add(cap).min(varint::MAX);
     let pending = target.saturating_sub(self.conn_recv_max_data);
+    if pending == 0 {
+      return;
+    }
     let avail = self
       .conn_recv_max_data
       .saturating_sub(self.conn_recv_highest);

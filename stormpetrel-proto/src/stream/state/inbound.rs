@@ -11,7 +11,7 @@ use crate::{
     StreamsBlockedFrame,
   },
   stream::{
-    recv::Needed,
+    Needed,
     types::{CryptoPiece, Level, Piece, StreamId, StreamKind, make_place},
   },
   varint,

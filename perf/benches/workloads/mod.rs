@@ -10,6 +10,7 @@
 //! | streams | `quic_stream_in_order_take`, `quic_stream_gap_64k`, `quic_stream_send_1m_in_order`, `quic_stream_send_1m_reverse_ack` | stream reassembly and 1 MiB chunked send/ack hot paths |
 //! | keys | `quic_seal_1200`, `quic_open_1200` | 1-RTT packets of 1,200 octets sealed and opened, without the cryptography |
 //! | connection | `quic_ids_rotate_1000` | connection ID issuance, peer rotation, and retirement |
+//! | connection | `quic_end_opened_sent_1000` | connection end opened/sent/deadline updates |
 
 #![allow(dead_code)]
 
@@ -205,6 +206,13 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 500,
     hi: 1_000,
     run: quic::ids_rotate_1000,
+  },
+  Workload {
+    name: "quic_end_opened_sent_1000",
+    family: Family::Connection,
+    lo: 500,
+    hi: 1_000,
+    run: quic::end_opened_sent_1000,
   },
 ];
 

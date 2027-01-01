@@ -43,7 +43,7 @@ use std::hint::black_box;
 
 use stormpetrel_proto::{
   __bench::{
-    BenchFullRing, BenchIds, BenchKeys, BenchReceived, BenchRecovery, BenchStreamRecv,
+    BenchEnd, BenchFullRing, BenchIds, BenchKeys, BenchReceived, BenchRecovery, BenchStreamRecv,
     BenchStreamSend,
   },
   AckRange, ConnectionId, EncodedPacketNumber, EndpointRole, Frame, InitialHeader, LongHeader,
@@ -532,5 +532,14 @@ pub(super) fn ids_rotate_1000(n: usize, region: &mut Region<'_>) {
 
   region(&mut || {
     black_box(bench.run_rotate(black_box(n)));
+  });
+}
+
+pub(super) fn end_opened_sent_1000(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchEnd::new();
+  assert!(bench.run_opened_sent(1) > 0);
+
+  region(&mut || {
+    black_box(bench.run_opened_sent(black_box(n)));
   });
 }

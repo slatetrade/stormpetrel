@@ -6,7 +6,7 @@ use std::{alloc::Global, vec::Vec};
 
 use crate::{
   cid::ConnectionId,
-  connection::ids::Ids,
+  connection::{end::End, ids::Ids},
   frame::{
     AckFrame, AckRange, Frame, NewConnectionIdFrame, StreamDir, StreamFrame, decode_frame,
     encode_ack,
@@ -589,6 +589,56 @@ impl BenchIds {
         self.ids.sent(what);
         self.ids.settled(what, Fate::Acked);
         acc = acc.wrapping_add(1);
+      }
+    }
+    acc
+  }
+}
+
+/// Zero-allocation `End` opened/sent hot-path benchmark harness.
+pub struct BenchEnd {
+  end: End,
+  now_ns: u64,
+}
+
+impl Default for BenchEnd {
+  #[inline]
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl BenchEnd {
+  /// Constructs a confirmed connection end tracker with idle timeout and keep-alive.
+  pub fn new() -> Self {
+    let mut end = End::new(
+      Time::from_nanos(1_000_000),
+      Duration::from_secs(30),
+      Some(Duration::from_secs(10)),
+      Duration::from_secs(10),
+    );
+    end.peer_idle(Duration::from_secs(30));
+    end.completed();
+    end.confirmed();
+    Self {
+      end,
+      now_ns: 1_000_000,
+    }
+  }
+
+  /// Exercises `opened`, `sent`, and `deadline` `rounds` times.
+  pub fn run_opened_sent(&mut self, rounds: usize) -> u64 {
+    let pto = Duration::from_millis(50);
+    let mut acc = 0u64;
+    for _ in 0..rounds {
+      self.now_ns = self.now_ns.saturating_add(500_000);
+      let t0 = Time::from_nanos(self.now_ns);
+      self.end.opened(t0, true);
+      self.now_ns = self.now_ns.saturating_add(500_000);
+      let t1 = Time::from_nanos(self.now_ns);
+      self.end.sent(t1, true);
+      if let Some(dl) = self.end.deadline(pto) {
+        acc = acc.wrapping_add(dl.as_nanos());
       }
     }
     acc

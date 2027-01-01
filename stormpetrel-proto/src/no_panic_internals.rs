@@ -8,6 +8,7 @@ use crate::{
   cid::ConnectionId,
   connection::{
     config::Config,
+    end::{End, Reason},
     ids::{IdFrame, Ids},
     parameters::{Eight, Seen, peers, remembered},
   },
@@ -745,4 +746,92 @@ pub fn params_config_keeps(
     .with_limits(limits)
     .with_datagram_frame(datagram_frame);
   cfg.keeps(then)
+}
+
+/// Opaque `End` wrapper for link-time `no_panic` verification.
+pub struct NoPanicEnd(End);
+
+impl NoPanicEnd {
+  /// Constructs a connection end tracker with standard defaults.
+  pub fn new(now_ns: u64, idle_ms: u64, keep_alive_ms: Option<u64>, hs_ms: u64) -> Self {
+    Self(End::new(
+      Time::from_nanos(now_ns),
+      Duration::from_millis(idle_ms),
+      keep_alive_ms.map(Duration::from_millis),
+      Duration::from_millis(hs_ms),
+    ))
+  }
+}
+
+/// Forwards to all per-packet / per-timer operations on `End`.
+#[inline]
+pub fn end_packet_ops(
+  end: &mut NoPanicEnd,
+  now_ns: u64,
+  pto_ns: u64,
+  mode: u8,
+  room: usize,
+  text: &[u8],
+) -> u64 {
+  let now = Time::from_nanos(now_ns);
+  let pto = Duration::from_nanos(pto_ns);
+  let mut acc = 0u64;
+
+  match mode & 7 {
+    0 => end.0.opened(now, (mode & 8) != 0),
+    1 => end.0.sent(now, (mode & 8) != 0),
+    2 => {
+      end.0.peer_idle(Duration::from_millis(u64::from(mode)));
+      end.0.completed();
+      end.0.confirmed();
+    }
+    3 => {
+      let reason = if (mode & 8) == 0 {
+        Reason::OursApplication {
+          code: u64::from(mode),
+        }
+      } else {
+        Reason::OursTransport {
+          error: crate::error::TransportError::ProtocolViolation,
+          frame: 0x06,
+        }
+      };
+      end.0.close(now, pto, reason);
+    }
+    4 => {
+      let reason = if (mode & 8) == 0 {
+        Reason::Reset
+      } else {
+        Reason::PeerApplication { code: 7 }
+      };
+      end.0.came(now, pto, reason);
+    }
+    5 => end.0.stop(Reason::Idle),
+    _ => end.0.handle_deadline(now, pto),
+  }
+
+  if let Some(dl) = end.0.deadline(pto) {
+    acc = acc.wrapping_add(dl.as_nanos());
+  }
+  if end.0.owes_close() {
+    let kind = if (mode & 16) == 0 {
+      PacketType::Initial
+    } else {
+      PacketType::OneRtt
+    };
+    if let Some(frame) = end.0.frame(kind, room, text) {
+      acc = acc
+        .wrapping_add(frame.error_code())
+        .wrapping_add(frame.reason().len() as u64);
+    }
+    end.0.close_sent();
+  }
+  if end.0.owes_ping() {
+    end.0.ping_sent();
+    acc = acc.wrapping_add(1);
+  }
+  if end.0.take_closed().is_some() {
+    acc = acc.wrapping_add(1);
+  }
+  acc.wrapping_add(end.0.state() as u64)
 }

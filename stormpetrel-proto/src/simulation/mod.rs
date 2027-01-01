@@ -104,11 +104,11 @@ pub const MARKS: &[&str] = &[
   "ids.protocol_violation",
   "ids.our_frame_retransmitted",
   // 54..59: end
-  "",
-  "",
-  "",
-  "",
-  "",
+  "end.close_without_activity_over",
+  "end.closing_exponential_reply",
+  "end.closing_to_draining",
+  "end.handshake_timeout",
+  "end.keep_alive_owed",
   // 59..64: paths
   "",
   "",
@@ -258,6 +258,16 @@ pub(crate) const MARK_IDS_PEER_LIMIT_EXCEEDED: u128 = 1 << 51;
 pub(crate) const MARK_IDS_PROTOCOL_VIOLATION: u128 = 1 << 52;
 #[allow(dead_code)]
 pub(crate) const MARK_IDS_OUR_FRAME_RETRANSMITTED: u128 = 1 << 53;
+#[allow(dead_code)]
+pub(crate) const MARK_END_CLOSE_WITHOUT_ACTIVITY_OVER: u128 = 1 << 54;
+#[allow(dead_code)]
+pub(crate) const MARK_END_CLOSING_EXPONENTIAL_REPLY: u128 = 1 << 55;
+#[allow(dead_code)]
+pub(crate) const MARK_END_CLOSING_TO_DRAINING: u128 = 1 << 56;
+#[allow(dead_code)]
+pub(crate) const MARK_END_HANDSHAKE_TIMEOUT: u128 = 1 << 57;
+#[allow(dead_code)]
+pub(crate) const MARK_END_KEEP_ALIVE_OWED: u128 = 1 << 58;
 
 /// Architecture-independent 64-bit FNV-1a state digester.
 ///

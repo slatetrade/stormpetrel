@@ -13,6 +13,7 @@ use std::{
 
 use crate::{
   cid::ConnectionId,
+  connection::end::{End, Reason, State as EndState},
   connection::ids::{IdFrame, Ids},
   connection::{
     config::Config,
@@ -1435,7 +1436,119 @@ pub fn fuzz_ids(data: &[u8]) -> Result<(), &'static str> {
 }
 
 /// Fuzzes the connection close, drain, idle, and keep-alive state machine.
-pub fn fuzz_end(_data: &[u8]) -> Result<(), &'static str> {
+pub fn fuzz_end(data: &[u8]) -> Result<(), &'static str> {
+  let mut cur = Cursor::new(data);
+  let Some(cfg) = cur.u8() else {
+    return Ok(());
+  };
+  let idle = if (cfg & 1) == 0 {
+    Duration::ZERO
+  } else {
+    Duration::from_millis(u64::from(cfg >> 4).saturating_mul(500).max(1))
+  };
+  let keep_alive = ((cfg & 2) != 0).then(|| {
+    Duration::from_millis(
+      u64::from((cfg >> 2) & 3)
+        .saturating_add(1)
+        .saturating_mul(50),
+    )
+  });
+  let hs_most = Duration::from_secs(u64::from((cfg >> 4) & 3).saturating_add(1));
+
+  let mut now_ns = 1_000_000u64;
+  let mut end = End::new(Time::from_nanos(now_ns), idle, keep_alive, hs_most);
+  #[cfg(feature = "simulation")]
+  end.check().map_err(|_| "End::check failed after new")?;
+
+  let mut closed_seen = 0u32;
+  let reason_text = b"closing: \xc3\xa9 \xf0\x9f\x98\x80 trailing bytes";
+
+  while let Some(op) = cur.u8() {
+    let dt_ms = u64::from(op >> 4).saturating_mul(50);
+    now_ns = now_ns.saturating_add(dt_ms.saturating_mul(1_000_000));
+    let now = Time::from_nanos(now_ns);
+    let pto = Duration::from_millis(u64::from(cur.u8().unwrap_or(50)).saturating_add(1));
+
+    match op & 0x0f {
+      0 => end.peer_idle(Duration::from_millis(u64::from(dt_ms))),
+      1 => end.completed(),
+      2 => end.confirmed(),
+      3 | 4 => end.opened(now, (op & 1) == 0),
+      5 | 6 => end.sent(now, (op & 1) == 0),
+      7 => {
+        let r = if (op & 0x10) == 0 {
+          Reason::OursApplication {
+            code: u64::from(op),
+          }
+        } else {
+          Reason::OursTransport {
+            error: TransportError::ProtocolViolation,
+            frame: 0x06,
+          }
+        };
+        end.close(now, pto, r);
+      }
+      8 => {
+        let r = match (op >> 4) & 3 {
+          0 => Reason::Reset,
+          1 => Reason::PeerApplication { code: 42 },
+          _ => Reason::PeerTransport {
+            error: TransportError::NoError,
+            frame: 0,
+          },
+        };
+        end.came(now, pto, r);
+      }
+      9 => end.stop(Reason::PathLost),
+      10 => {
+        if end.owes_close() {
+          let kind = kind_of(op >> 4);
+          let room = usize::from(op).saturating_add(1);
+          if let Some(frame) = end.frame(kind, room, reason_text) {
+            if let Ok(len) = Frame::ConnectionClose(frame).encoded_len()
+              && len > room
+            {
+              return Err("End::frame exceeded requested room");
+            }
+            if frame.reason_str().is_none() {
+              return Err("End::frame cut valid UTF-8 inside a character");
+            }
+          }
+          end.close_sent();
+        }
+      }
+      11 => {
+        if end.owes_ping() {
+          end.ping_sent();
+        }
+      }
+      _ => {
+        let dl = end.deadline(pto);
+        if end.state() == EndState::Over && dl.is_some() {
+          return Err("End::deadline returned Some in Over");
+        }
+        let fire = if (op & 0x10) != 0
+          && let Some(t) = dl
+          && t >= now
+        {
+          now_ns = t.as_nanos();
+          t
+        } else {
+          now
+        };
+        end.handle_deadline(fire, pto);
+      }
+    }
+
+    if end.take_closed().is_some() {
+      closed_seen = closed_seen.saturating_add(1);
+      if closed_seen > 1 {
+        return Err("End::take_closed returned Some more than once");
+      }
+    }
+    #[cfg(feature = "simulation")]
+    end.check().map_err(|_| "End::check failed")?;
+  }
   Ok(())
 }
 

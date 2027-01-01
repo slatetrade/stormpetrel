@@ -3,6 +3,7 @@
 
 pub(crate) mod congestion;
 pub(crate) mod pace;
+pub(crate) mod undo;
 
 use core::time::Duration;
 use std::alloc::{Allocator, Global};
@@ -19,6 +20,7 @@ use crate::{
 use self::{
   congestion::Congestion,
   pace::{Pacer, clamp_u64, duration_from_ns},
+  undo::Undo,
 };
 
 #[cfg(feature = "simulation")]
@@ -453,6 +455,8 @@ pub(crate) struct Recovery<T: Copy + Default, A: Allocator = Global> {
   last_now: Option<Time>,
   congestion: Congestion,
   pace: Pacer,
+  undo: Undo,
+  wrong_losses: u64,
   #[cfg(feature = "simulation")]
   marks: u128,
 }
@@ -512,6 +516,8 @@ impl<T: Copy + Default, A: Allocator + Clone> Recovery<T, A> {
       last_now: None,
       congestion: Congestion::new(limits.congestion(), INITIAL_DATAGRAM),
       pace: Pacer::new(INITIAL_DATAGRAM),
+      undo: Undo::new(),
+      wrong_losses: 0,
       #[cfg(feature = "simulation")]
       marks: 0,
     }
@@ -580,6 +586,14 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.quiet_marks.clear_from(data_next);
     self.congestion.reset(self.datagram);
     self.pace.reset(self.datagram);
+    self.undo.clear();
+  }
+
+  /// Returns the number of Application Data packets declared lost and later
+  /// named by an acknowledgement.
+  #[inline]
+  pub(crate) const fn wrong_losses(&self) -> u64 {
+    self.wrong_losses
   }
 
   /// Returns the base probe timeout (`smoothed + max(4 * variance, 1 ms) +
@@ -1089,6 +1103,19 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       }
     }
 
+    if space == Space::Data {
+      let keep = self.probe_timeout().saturating_mul(2);
+      let named = self.undo.named(eff_now, keep, ack);
+      if named.wrong > 0 {
+        self.wrong_losses = self.wrong_losses.saturating_add(u64::from(named.wrong));
+        if let Some(back) = named.back
+          && back.window() > self.congestion.window()
+        {
+          self.congestion.take_back(&back);
+        }
+      }
+    }
+
     let new_largest = prev_largest.map_or(ack_largest, |prev| prev.max(ack_largest));
     let raised_largest = prev_largest.is_none_or(|prev| ack_largest > prev);
 
@@ -1449,6 +1476,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
           self.marks |= MARK_RECOVERY_ECN_CE_CONGESTION;
         }
         self.congestion.on_congestion_event(sent_at, now);
+        self.undo.drop_kept();
       } else if !in_old_path_window
         && let Ok(kept) = EcnCounts::new(counts.ect0(), counts.ect1(), prev.ecn_ce())
       {
@@ -1562,6 +1590,9 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
         if pkt.has(FLAG_IN_FLIGHT) && pkt.has(FLAG_CURRENT_PATH) {
           self.in_flight = self.in_flight.saturating_sub(u64::from(pkt.size));
           if !pkt.has(FLAG_PATH_PROBE) {
+            if space == Space::Data {
+              self.undo.lost(now, pkt.number);
+            }
             newest_lost_for_cc = Some(newest_lost_for_cc.map_or(pkt.at, |prev| prev.max(pkt.at)));
           }
         }
@@ -1569,7 +1600,11 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     }
 
     if let Some(sent_at) = newest_lost_for_cc {
+      let before = self.congestion;
       self.congestion.on_congestion_event(sent_at, now);
+      if space == Space::Data && self.congestion.window() < before.window() {
+        self.undo.cut(before);
+      }
     }
     if persistent {
       #[cfg(feature = "simulation")]
@@ -1578,6 +1613,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       }
       self.min_rtt = self.latest_rtt;
       self.congestion.on_persistent_congestion();
+      self.undo.drop_kept();
     }
   }
 
@@ -1789,6 +1825,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     } else {
       let data_next = self.space(Space::Data).next;
       self.quiet_marks.clear_from(data_next);
+      self.undo.clear();
     }
   }
 
@@ -1895,6 +1932,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.congestion = state.congestion;
     self.congestion.set_datagram(self.datagram, false);
     self.pace = state.pace;
+    self.undo.clear();
   }
 
   /// Verifies all internal invariants of `Recovery` against live state.
@@ -2039,6 +2077,8 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     h.write_opt_time(self.last_now);
     self.congestion.digest(&mut h);
     self.pace.digest(&mut h);
+    self.undo.digest(&mut h);
+    h.write_u64(self.wrong_losses);
     h.write_u64(self.quiet_marks.floor);
     h.write_u8(self.quiet_marks.len);
     for i in 0..usize::from(self.quiet_marks.len) {
@@ -2129,6 +2169,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.pto_count = 0;
     self.handshake_acked = false;
     self.old_path_until = None;
+    self.wrong_losses = 0;
     #[cfg(feature = "simulation")]
     {
       self.marks = 0;

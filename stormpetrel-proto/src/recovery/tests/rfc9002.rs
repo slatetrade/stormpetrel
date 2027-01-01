@@ -1,7 +1,7 @@
 //! Independent `BTreeMap` + `f64` reference model of RFC 9002 Appendices A
 //! and B compared against `Recovery` (NewReno) over 10,000 random histories.
 //!
-//! Five deliberate divergences from verbatim Appendices A and B are documented
+//! Six deliberate divergences from verbatim Appendices A and B are documented
 //! inline where this implementation makes a different choice:
 //! 1. No ACK delay is subtracted in Initial (`Space::Initial`).
 //! 2. Persistent congestion inspects a single space and only behind an ACK
@@ -12,6 +12,9 @@
 //!    Initial/Handshake frames and client anti-deadlock.
 //! 5. Congestion-window growth is gated on recent bytes in flight over the
 //!    current and previous round trip (RFC 9438 §4.6, RFC 9002 §7.8).
+//! 6. `undo_of_a_wrong_loss`: spurious Application Data losses undo the
+//!    congestion cut once every tracked lost packet is acknowledged within
+//!    two probe timeouts and 1,024 packet numbers.
 
 use core::time::Duration;
 use std::{collections::BTreeMap, vec::Vec};
@@ -137,6 +140,10 @@ struct Rfc9002Model {
   prev_dry: bool,
   app_limited: bool,
   cap_pkts: [usize; 3],
+  // Divergence #6 (`undo_of_a_wrong_loss`): pre-cut NewReno snapshot and bitmap.
+  undo_words: [(u64, f64); 16],
+  undo_first: u64,
+  undo_kept: Option<(f64, f64, u64, u64, u64, Option<f64>)>,
 }
 
 impl Rfc9002Model {
@@ -180,6 +187,141 @@ impl Rfc9002Model {
         limits.handshake_packet_cap(),
         limits.max_packets_in_flight(),
       ],
+      undo_words: [(0, 0.0); 16],
+      undo_first: 0,
+      undo_kept: None,
+    }
+  }
+
+  fn undo_any(&self) -> bool {
+    self.undo_words.iter().any(|&(bits, _)| bits != 0)
+  }
+
+  fn undo_compact(&mut self) {
+    let lead = self
+      .undo_words
+      .iter()
+      .position(|&(bits, _)| bits != 0)
+      .unwrap_or(16);
+    if lead == 0 {
+      return;
+    }
+    if lead == 16 {
+      self.undo_first = 0;
+      return;
+    }
+    for i in 0..(16 - lead) {
+      self.undo_words[i] = self.undo_words[i + lead];
+    }
+    for slot in &mut self.undo_words[(16 - lead)..] {
+      *slot = (0, 0.0);
+    }
+    self.undo_first += lead as u64;
+  }
+
+  fn undo_lost(&mut self, now_ns: f64, number: u64) {
+    let word = number >> 6;
+    let bit = 1u64 << (number & 63);
+    if !self.undo_any() {
+      self.undo_first = word;
+      self.undo_words[0] = (bit, now_ns);
+      return;
+    }
+    if word < self.undo_first {
+      self.undo_kept = None;
+      return;
+    }
+    let diff = word - self.undo_first;
+    if diff >= 16 {
+      self.undo_kept = None;
+      let shift = diff - 15;
+      if shift >= 16 {
+        self.undo_words = [(0, 0.0); 16];
+        self.undo_first = word;
+        self.undo_words[0] = (bit, now_ns);
+        return;
+      }
+      let s = shift as usize;
+      for i in 0..(16 - s) {
+        self.undo_words[i] = self.undo_words[i + s];
+      }
+      for slot in &mut self.undo_words[(16 - s)..] {
+        *slot = (0, 0.0);
+      }
+      self.undo_first += shift;
+    }
+    let idx = (word - self.undo_first) as usize;
+    let (bits, at) = &mut self.undo_words[idx];
+    if *bits == 0 {
+      *at = now_ns;
+    } else {
+      *at = at.min(now_ns);
+    }
+    *bits |= bit;
+  }
+
+  fn undo_named(&mut self, now_ns: f64, ranges: &[(u64, u64)]) {
+    let pto = self.smoothed_rtt + (4.0 * self.rtt_var).max(MS as f64) + self.max_ack_delay_ns;
+    let keep = 2.0 * pto;
+    let mut expired = false;
+    for slot in &mut self.undo_words {
+      if slot.0 != 0 && (now_ns - slot.1) > keep {
+        *slot = (0, 0.0);
+        expired = true;
+      }
+    }
+    if expired {
+      self.undo_kept = None;
+      self.undo_compact();
+    }
+    if !self.undo_any() {
+      return;
+    }
+    let min_pn = self.undo_first * 64;
+    let max_pn = (self.undo_first + 16) * 64 - 1;
+    let mut wrong = 0u32;
+    for &(r_lo, r_hi) in ranges {
+      if r_hi < min_pn {
+        break;
+      }
+      if r_lo > max_pn {
+        continue;
+      }
+      let lo = r_lo.max(min_pn);
+      let hi = r_hi.min(max_pn);
+      let lo_w = ((lo >> 6) - self.undo_first) as usize;
+      let hi_w = ((hi >> 6) - self.undo_first) as usize;
+      for wi in lo_w..=hi_w {
+        let bit_lo = if wi == lo_w { (lo & 63) as u32 } else { 0 };
+        let bit_hi = if wi == hi_w { (hi & 63) as u32 } else { 63 };
+        let mask = (u64::MAX >> (63 - (bit_hi - bit_lo))) << bit_lo;
+        let hit = self.undo_words[wi].0 & mask;
+        if hit != 0 {
+          self.undo_words[wi].0 &= !hit;
+          if self.undo_words[wi].0 == 0 {
+            self.undo_words[wi].1 = 0.0;
+          }
+          wrong += hit.count_ones();
+        }
+      }
+    }
+    if wrong > 0 {
+      if !self.undo_any() {
+        self.undo_first = 0;
+        if let Some((cwnd, ssthresh, cwnd_bc, ssthresh_bc, acked_bc, rec_start)) =
+          self.undo_kept.take()
+          && cwnd_bc > self.cwnd_bc
+        {
+          self.cwnd = cwnd;
+          self.ssthresh = ssthresh;
+          self.cwnd_bc = cwnd_bc;
+          self.ssthresh_bc = ssthresh_bc;
+          self.acked_bytes_bc = acked_bc;
+          self.recovery_start = rec_start;
+        }
+      } else {
+        self.undo_compact();
+      }
     }
   }
 
@@ -330,12 +472,26 @@ impl Rfc9002Model {
       if p.in_flight {
         self.in_flight -= p.size;
         if !p.path_probe {
+          if space == Space::Data {
+            self.undo_lost(now_ns, p.number);
+          }
           newest_cc = Some(newest_cc.map_or(p.sent_ns, |prev| prev.max(p.sent_ns)));
         }
       }
     }
     if let Some(sent_ns) = newest_cc {
+      let before = (
+        self.cwnd,
+        self.ssthresh,
+        self.cwnd_bc,
+        self.ssthresh_bc,
+        self.acked_bytes_bc,
+        self.recovery_start,
+      );
       self.on_congestion_event(sent_ns, now_ns);
+      if space == Space::Data && self.cwnd_bc < before.2 && self.undo_kept.is_none() {
+        self.undo_kept = Some(before);
+      }
     }
 
     // Divergence #3: persistent congestion inspects a single space and only
@@ -376,6 +532,7 @@ impl Rfc9002Model {
         self.cwnd_bc = 2 * INITIAL_DATAGRAM;
         self.acked_bytes_bc = 0;
         self.recovery_start = None;
+        self.undo_kept = None;
       }
     }
 
@@ -392,6 +549,9 @@ impl Rfc9002Model {
     acked_history: &mut Vec<(u64, u64)>,
   ) -> Vec<u64> {
     let ack_largest = ranges[0].1;
+    if space == Space::Data {
+      self.undo_named(now_ns, ranges);
+    }
     let sp = &mut self.spaces[space.index()];
     let raised = sp.largest_acked.is_none_or(|prev| ack_largest > prev);
     let in_ranges = |n: u64| ranges.iter().any(|&(lo, hi)| lo <= n && n <= hi);
@@ -579,6 +739,9 @@ impl Rfc9002Model {
       self.pto_count = 0;
     } else {
       self.quiet_marks.clear();
+      self.undo_words = [(0, 0.0); 16];
+      self.undo_first = 0;
+      self.undo_kept = None;
     }
   }
 }

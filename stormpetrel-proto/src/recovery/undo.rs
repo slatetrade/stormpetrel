@@ -249,7 +249,7 @@ impl Undo {
 
   /// Records a bitmask of Application Data packets in 64-packet word
   /// `word_idx` as declared lost at `now`.
-  #[inline]
+  #[inline(never)]
   pub(super) fn lost_word(&mut self, now: Time, word_idx: u64, mask: u64) {
     if mask == 0 {
       return;

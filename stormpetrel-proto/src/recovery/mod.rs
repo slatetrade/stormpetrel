@@ -1605,7 +1605,6 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       .saturating_add(self.rtt_var.saturating_mul(4).max(GRANULARITY))
   }
 
-  #[cold]
   #[inline(never)]
   fn settle_lost(
     &mut self,
@@ -1622,13 +1621,14 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
         .base_pto()
         .saturating_add(self.peer_max_ack_delay)
         .saturating_mul(PERSISTENT_CONGESTION_THRESHOLD);
+      let sp = self.space(space);
       let mut run_last_at: Option<Time> = None;
       let mut run_prev_pn: Option<u64> = None;
       let mut ranges = ack.ranges();
       let mut cur_range = ranges.next();
 
       for idx in (0..end_idx).rev() {
-        let Some(&pkt) = self.space(space).packets.get(idx) else {
+        let Some(&pkt) = sp.packets.get(idx) else {
           break;
         };
         if let Some(hi_pn) = run_prev_pn {
@@ -1669,47 +1669,54 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       }
     }
 
+    let [init, hs, data] = &mut self.spaces;
+    let sp = match space {
+      Space::Initial => init,
+      Space::Handshake => hs,
+      Space::Data => data,
+    };
+    let in_flight = &mut self.in_flight;
+    let undo = &mut self.undo;
+    let track_undo = space == Space::Data;
     let mut newest_lost_for_cc: Option<Time> = None;
-    let mut undo_word = 0u64;
+    let mut undo_word = u64::MAX;
     let mut undo_mask = 0u64;
 
     for idx in 0..end_idx {
-      let Some(&pkt) = self.space(space).packets.get(idx) else {
+      let Some(&pkt) = sp.packets.get(idx) else {
         break;
       };
       if pkt.has(FLAG_JUST_LOST) {
-        {
-          let sp = self.space_mut(space);
+        if pkt.items > 0 {
           sp.settle_packet_items(pkt, Fate::Lost, settle);
-          settle.packet(Settled {
-            space,
-            number: pkt.number,
-            at: pkt.at,
-            size: pkt.size,
-            path_probe: pkt.has(FLAG_PATH_PROBE),
-            fate: Fate::Lost,
-          });
-          if let Some(slot) = sp.packets.get_mut(idx) {
-            slot.items = 0;
-            slot.flags = (slot.flags & !FLAG_JUST_LOST) | FLAG_SETTLED;
-          }
-          if pkt.has(FLAG_ELICITING) {
-            sp.eliciting = sp.eliciting.saturating_sub(1);
-          }
+        }
+        settle.packet(Settled {
+          space,
+          number: pkt.number,
+          at: pkt.at,
+          size: pkt.size,
+          path_probe: pkt.has(FLAG_PATH_PROBE),
+          fate: Fate::Lost,
+        });
+        if let Some(slot) = sp.packets.get_mut(idx) {
+          slot.items = 0;
+          slot.flags = (slot.flags & !FLAG_JUST_LOST) | FLAG_SETTLED;
+        }
+        if pkt.has(FLAG_ELICITING) {
+          sp.eliciting = sp.eliciting.saturating_sub(1);
         }
         if pkt.has(FLAG_IN_FLIGHT) && pkt.has(FLAG_CURRENT_PATH) {
-          self.in_flight = self.in_flight.saturating_sub(u64::from(pkt.size));
+          *in_flight = in_flight.saturating_sub(u64::from(pkt.size));
           if !pkt.has(FLAG_PATH_PROBE) {
-            if space == Space::Data {
+            if track_undo {
               let w = pkt.number >> 6;
               let b = 1u64.wrapping_shl((pkt.number & 63) as u32);
-              if undo_mask == 0 {
-                undo_word = w;
-                undo_mask = b;
-              } else if w == undo_word {
+              if w == undo_word {
                 undo_mask |= b;
               } else {
-                self.undo.lost_word(now, undo_word, undo_mask);
+                if undo_mask != 0 {
+                  undo.lost_word(now, undo_word, undo_mask);
+                }
                 undo_word = w;
                 undo_mask = b;
               }
@@ -1720,7 +1727,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       }
     }
     if undo_mask != 0 {
-      self.undo.lost_word(now, undo_word, undo_mask);
+      undo.lost_word(now, undo_word, undo_mask);
     }
 
     if let Some(sent_at) = newest_lost_for_cc {

@@ -4,7 +4,7 @@ use crate::{
   TransportError,
   frame::{StreamDir, StreamFrame},
   limits::Limits,
-  stream::{Streams, types::StreamId},
+  stream::{Needed, Streams, recv, types::StreamId},
 };
 
 fn block_bound(limits: &Limits) -> usize {
@@ -219,9 +219,10 @@ fn lazy_new_in_make_room_bounds_and_rollback() {
   let sid = StreamId::new(0).unwrap();
 
   // Multiple frames in one packet pre-reserved before first frame acts.
-  s.make_room(sid, 4_096, 2_000).unwrap();
-  s.make_room(sid, 8_192, 2_000).unwrap();
-  s.make_room(sid, 0, 4_096).unwrap();
+  let mut needed = Needed::default();
+  s.make_room(&mut needed, sid, 4_096, 2_000).unwrap();
+  s.make_room(&mut needed, sid, 8_192, 2_000).unwrap();
+  s.make_room(&mut needed, sid, 0, 4_096).unwrap();
 
   let mut got = Vec::new();
   s.receive(
@@ -253,4 +254,104 @@ fn lazy_new_in_make_room_bounds_and_rollback() {
   assert_eq!(&got[..4_096], &[1u8; 4_096][..]);
   assert_eq!(&got[4_096..6_096], &[2u8; 2_000][..]);
   assert!(s.live_stream_blocks() <= block_bound(&limits));
+}
+
+#[test]
+fn taken_at_once_holds_one_block() {
+  let limits = Limits::new()
+    .with_max_local_bidi_streams(0)
+    .with_max_peer_bidi_streams(4)
+    .with_max_peer_uni_streams(0)
+    .with_connection_window(16 * 1024 * 1024)
+    .with_stream_window(16 * 1024 * 1024);
+  let mut s: Streams<Vec<u8>, Global> = Streams::new_in(false, limits, Global);
+  let sid = StreamId::new(0).unwrap();
+  let payload = [0x42u8; 1_024];
+  let packets = if cfg!(miri) { 64usize } else { 10_000usize };
+  let mut off = 0u64;
+  let mut taken = 0usize;
+
+  for _ in 0..packets {
+    let mut needed = Needed::default();
+    s.make_room(&mut needed, sid, off, payload.len()).unwrap();
+    let sf = StreamFrame::new(sid.get(), off, &payload, false).unwrap();
+    s.receive(&sf, |p| {
+      taken += p.octets.len();
+      p.octets.len()
+    })
+    .unwrap();
+    off += payload.len() as u64;
+  }
+
+  assert_eq!(taken, packets * payload.len());
+  assert_eq!(s.live_stream_blocks(), 0);
+  assert_eq!(s.live_rows(), 0);
+  assert!(
+    s.recv_blocks_capacity() <= recv::FIRST,
+    "blocks capacity grew to {} past first step {}",
+    s.recv_blocks_capacity(),
+    recv::FIRST
+  );
+  assert!(
+    s.recv_rows_capacity() <= recv::FIRST,
+    "rows capacity grew to {} past first step {}",
+    s.recv_rows_capacity(),
+    recv::FIRST
+  );
+}
+
+#[test]
+fn one_packet_three_streams_gets_all_three_blocks() {
+  let limits = Limits::new()
+    .with_max_local_bidi_streams(0)
+    .with_max_peer_bidi_streams(4)
+    .with_max_peer_uni_streams(0)
+    .with_connection_window(64 * 1024)
+    .with_stream_window(16 * 1024);
+  let mut s: Streams<Vec<u8>, Global> = Streams::new_in(false, limits, Global);
+  let sids = [
+    StreamId::new(0).unwrap(),
+    StreamId::new(4).unwrap(),
+    StreamId::new(8).unwrap(),
+  ];
+
+  // Ask for all three streams' blocks with one per-packet `Needed` before any
+  // frame acts.
+  let mut needed = Needed::default();
+  for &sid in &sids {
+    s.make_room(&mut needed, sid, 100, 100).unwrap();
+  }
+  assert!(s.recv_blocks_capacity() >= 3);
+  assert!(s.recv_rows_capacity() >= 3);
+
+  // Deliver all three out-of-order frames; each stores its block cleanly.
+  for (i, &sid) in sids.iter().enumerate() {
+    let tail = [(i as u8) + 10; 100];
+    let sf = StreamFrame::new(sid.get(), 100, &tail, true).unwrap();
+    s.receive(&sf, |_| 0).unwrap();
+  }
+  assert_eq!(s.live_stream_blocks(), 3);
+  assert_eq!(s.live_rows(), 3);
+
+  // Deliver the missing heads and confirm exact reassembly and release.
+  for (i, &sid) in sids.iter().enumerate() {
+    let head = [(i as u8) + 1; 100];
+    let mut got = Vec::new();
+    let mut saw_end = false;
+    let sf = StreamFrame::new(sid.get(), 0, &head, false).unwrap();
+    s.receive(&sf, |p| {
+      got.extend_from_slice(p.octets);
+      if p.end {
+        saw_end = true;
+      }
+      p.octets.len()
+    })
+    .unwrap();
+    assert!(saw_end);
+    assert_eq!(got.len(), 200);
+    assert_eq!(&got[..100], &head[..]);
+    assert_eq!(&got[100..], &[(i as u8) + 10; 100][..]);
+  }
+  assert_eq!(s.live_stream_blocks(), 0);
+  assert_eq!(s.live_rows(), 0);
 }

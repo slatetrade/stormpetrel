@@ -10,7 +10,7 @@ use crate::{
   received::{EcnCodepoint, Received, Space},
   recovery::{Fate, Recovery, Sent, View},
   stream::{
-    Streams,
+    Needed, Streams,
     types::{Item, Level, PeerLimits, StreamId},
   },
   time::Time,
@@ -240,10 +240,11 @@ impl NoPanicStreams {
     }
     let _ = s.write_crypto(Level::Initial, b"no-panic crypto payload".as_slice());
     let _ = s.send_datagram(b"no-panic dgram".as_slice(), 1_200);
+    let mut needed = Needed::default();
     if let Some(peer) = StreamId::from_parts(0, !is_client, StreamDir::Bidi) {
-      let _ = s.make_room(peer, 0, 1_024);
+      let _ = s.make_room(&mut needed, peer, 0, 1_024);
     }
-    let _ = s.make_room_crypto(Level::Initial, 0, 1_024);
+    let _ = s.make_room_crypto(&mut needed, Level::Initial, 0, 1_024);
     Some(Self(s))
   }
 }

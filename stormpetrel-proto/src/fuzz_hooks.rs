@@ -10,7 +10,7 @@ use crate::{
   received::{EcnCodepoint, Received, Space},
   recovery::{Fate, Recovery, Room, Sent, View},
   stream::{
-    Streams,
+    Needed, Streams,
     types::{Item, Level, PeerLimits, Rank, StreamId},
   },
   time::Time,
@@ -413,7 +413,11 @@ pub fn fuzz_stream_frames(data: &[u8]) -> Result<(), &'static str> {
     match frame {
       Frame::Stream(sf) => {
         if let Some(id) = StreamId::new(sf.stream_id()) {
-          if st.make_room(id, sf.offset(), sf.data().len()).is_ok() {
+          let mut needed = Needed::default();
+          if st
+            .make_room(&mut needed, id, sf.offset(), sf.data().len())
+            .is_ok()
+          {
             let _ = st.receive(&sf, |p| p.octets.len().min(take_cap));
           }
           if let Some(piece) = st.read(id) {
@@ -423,8 +427,9 @@ pub fn fuzz_stream_frames(data: &[u8]) -> Result<(), &'static str> {
         }
       }
       Frame::Crypto(cf) => {
+        let mut needed = Needed::default();
         if st
-          .make_room_crypto(level, cf.offset(), cf.data().len())
+          .make_room_crypto(&mut needed, level, cf.offset(), cf.data().len())
           .is_ok()
         {
           let _ = st.receive_crypto(level, &cf, |p| p.octets.len().min(take_cap));

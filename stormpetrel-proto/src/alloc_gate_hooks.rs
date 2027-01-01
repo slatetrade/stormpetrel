@@ -13,7 +13,7 @@ use crate::{
   received::{EcnCodepoint, Received, Space},
   recovery::{Fate, Recovery, Sent, View},
   stream::{
-    Streams,
+    Needed, Streams,
     types::{Item, Level, PeerLimits, StreamId},
   },
   time::Time,
@@ -159,7 +159,8 @@ fn drive_streams<A: Allocator>(
   // Receive out-of-order + in-order on a peer stream, then reset another peer stream.
   let peer_id =
     StreamId::from_parts(0, !is_client, StreamDir::Bidi).ok_or("peer stream id invalid")?;
-  st.make_room(peer_id, 0, 16)
+  let mut needed = Needed::default();
+  st.make_room(&mut needed, peer_id, 0, 16)
     .map_err(|_| "make_room failed")?;
   let tail = StreamFrame::new(peer_id.get(), 8, b"89abcdef", true).map_err(|_| "tail frame")?;
   st.receive(&tail, |p| p.octets.len())

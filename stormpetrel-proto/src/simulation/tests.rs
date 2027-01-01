@@ -15,7 +15,7 @@ use crate::{
   limits::{CongestionAlgorithm, Limits},
   recovery::{Fate, Recovery, Room, Sent, View},
   stream::{
-    Streams,
+    Needed, Streams,
     types::{Item, Level, PeerLimits, StreamId},
   },
 };
@@ -420,7 +420,8 @@ fn recovery_all_marks_are_reachable_and_named() {
 
   // Peer skips stream 0 and sends FIN at offset 10 on stream 4 -> implicit_open + fin_before_last_bytes.
   let id4 = StreamId::new(4).unwrap();
-  st.make_room(id4, 10, 4).unwrap();
+  let mut needed = Needed::default();
+  st.make_room(&mut needed, id4, 10, 4).unwrap();
   let sf = StreamFrame::new(4, 10, b"tail", true).unwrap();
   st.receive(&sf, |p| p.octets.len()).unwrap();
   st.check().unwrap();

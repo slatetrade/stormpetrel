@@ -734,7 +734,6 @@ impl<B, A: Allocator> Streams<B, A> {
     }
     self.ranks.clear();
     self.datagrams.clear();
-    self.recv_pool.clear_staged();
     let peer_open = ByDir::new(
       u64::from(self.limits.max_peer_bidi_streams()),
       u64::from(self.limits.max_peer_uni_streams()),

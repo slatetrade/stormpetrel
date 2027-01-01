@@ -10,7 +10,7 @@ use crate::{
   limits::Limits,
   recovery::Fate,
   stream::{
-    Streams,
+    Needed, Streams,
     types::{Item, Level, StreamId},
   },
 };
@@ -91,11 +91,14 @@ fn deliver_with_make_room(
     .expect("valid payload")
     .map(|r| r.expect("valid frame"))
     .collect();
+  let mut needed = Needed::default();
   for f in &frames {
     match f {
       Frame::Stream(sf) => {
         let sid = StreamId::new(sf.stream_id()).unwrap();
-        dst.make_room(sid, sf.offset(), sf.data().len()).unwrap();
+        dst
+          .make_room(&mut needed, sid, sf.offset(), sf.data().len())
+          .unwrap();
       }
       Frame::ResetStream(rf) => {
         dst

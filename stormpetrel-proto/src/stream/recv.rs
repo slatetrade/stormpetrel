@@ -14,7 +14,16 @@ pub(crate) const BLOCK_SIZE: usize = 4_096;
 pub(crate) const BLOCK_SHIFT: u32 = 12;
 pub(crate) const BLOCK_MASK: u64 = (BLOCK_SIZE as u64) - 1;
 const BLOCK_WORDS: usize = 64;
-const FIRST: usize = 4;
+pub(crate) const FIRST: usize = 4;
+
+/// What the frames of one packet need, counted up while the connection asks for each of them. Each
+/// packet begins with a new one: most frames are taken at once and leave unused what was counted
+/// for them.
+#[derive(Debug, Default, Copy, Clone)]
+pub(crate) struct Needed {
+  blocks: usize,
+  rows: usize,
+}
 
 /// One 4 KiB receive reassembly block with a 64-word presence bitmap.
 #[derive(Copy, Clone)]
@@ -212,8 +221,6 @@ pub(crate) struct RecvPool<A: Allocator = Global> {
   crypto_rows: Block<u32, A>,
   crypto_rows_ready: bool,
   all_reserved: bool,
-  staged_blocks: usize,
-  staged_rows: usize,
 }
 
 impl<A: Allocator + Clone> RecvPool<A> {
@@ -238,8 +245,6 @@ impl<A: Allocator + Clone> RecvPool<A> {
       crypto_rows: Block::new_in(b.crypto_row_len.saturating_mul(3), alloc),
       crypto_rows_ready: false,
       all_reserved: false,
-      staged_blocks: 0,
-      staged_rows: 0,
     }
   }
 }
@@ -274,10 +279,16 @@ impl<A: Allocator> RecvPool<A> {
     self.live_rows
   }
 
+  #[cfg(test)]
   #[inline]
-  pub(crate) fn clear_staged(&mut self) {
-    self.staged_blocks = 0;
-    self.staged_rows = 0;
+  pub(crate) fn blocks_capacity(&self) -> usize {
+    self.blocks.len()
+  }
+
+  #[cfg(test)]
+  #[inline]
+  pub(crate) fn rows_capacity(&self) -> usize {
+    self.row_next.len()
   }
 
   #[inline]
@@ -342,6 +353,7 @@ impl<A: Allocator> RecvPool<A> {
   /// Ensures blocks and rows exist for `[start..end)` before any frame acts.
   pub(crate) fn make_room(
     &mut self,
+    needed: &mut Needed,
     state: Option<&RecvState>,
     crypto: Option<Level>,
     start: u64,
@@ -368,11 +380,11 @@ impl<A: Allocator> RecvPool<A> {
         self.crypto_rows_ready = true;
       }
     } else if state.is_none_or(|st| st.row == NONE) && self.bounds.max_recv_streams > 0 {
-      let next_staged = self
-        .staged_rows
+      let next_rows = needed
+        .rows
         .saturating_add(1)
         .min(self.bounds.max_recv_streams.saturating_sub(self.live_rows));
-      let extra = next_staged.saturating_sub(self.fresh_rows.saturating_sub(self.live_rows));
+      let extra = next_rows.saturating_sub(self.fresh_rows.saturating_sub(self.live_rows));
       let need_fresh = self
         .fresh_rows
         .saturating_add(extra)
@@ -392,16 +404,16 @@ impl<A: Allocator> RecvPool<A> {
           .rows
           .grow(need_entries, ample.saturating_mul(row_len))?;
       }
-      self.staged_rows = next_staged;
+      needed.rows = next_rows;
     }
 
     if needed_blocks > 0 {
       let live = self.total_live_blocks();
-      let next_staged = self
-        .staged_blocks
+      let next_blocks = needed
+        .blocks
         .saturating_add(needed_blocks)
         .min(self.bounds.total_blocks_cap.saturating_sub(live));
-      let extra = next_staged.saturating_sub(self.fresh_blocks.saturating_sub(live));
+      let extra = next_blocks.saturating_sub(self.fresh_blocks.saturating_sub(live));
       let need_fresh = self
         .fresh_blocks
         .saturating_add(extra)
@@ -417,7 +429,7 @@ impl<A: Allocator> RecvPool<A> {
         self.block_next.grow(need_fresh, ample)?;
         self.blocks.grow(need_fresh, ample)?;
       }
-      self.staged_blocks = next_staged;
+      needed.blocks = next_blocks;
     }
     Ok(())
   }
@@ -449,7 +461,6 @@ impl<A: Allocator> RecvPool<A> {
     } else {
       self.live_stream_blocks = self.live_stream_blocks.saturating_add(1);
     }
-    self.staged_blocks = self.staged_blocks.saturating_sub(1);
     Some(idx_u32)
   }
 
@@ -490,7 +501,6 @@ impl<A: Allocator> RecvPool<A> {
       .get_mut(base..base.saturating_add(row_len))?
       .fill(NONE);
     self.live_rows = self.live_rows.saturating_add(1);
-    self.staged_rows = self.staged_rows.saturating_sub(1);
     Some(idx_u32)
   }
 

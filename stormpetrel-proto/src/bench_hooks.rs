@@ -10,7 +10,7 @@ use crate::{
   received::{EcnCodepoint, Received, Space},
   recovery::{Fate, Recovery, Room, Sent},
   stream::{
-    Streams,
+    Needed, Streams,
     types::{Item, Level, PeerLimits, StreamId},
   },
   time::Time,
@@ -233,7 +233,8 @@ impl BenchStreamRecv {
       .with_connection_update_threshold(32_768);
     let mut st = Streams::with_reserved(true, limits, Global).ok()?;
     let stream_id = StreamId::from_parts(0, false, StreamDir::Uni)?;
-    st.make_room(stream_id, 0, 131_072).ok()?;
+    let mut needed = Needed::default();
+    st.make_room(&mut needed, stream_id, 0, 131_072).ok()?;
     Some(Self {
       st,
       stream_id,

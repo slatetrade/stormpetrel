@@ -19,6 +19,8 @@ pub(crate) mod types;
 pub use types::{Held, Rank, SendRoom, StreamId};
 
 #[cfg(any(feature = "alloc", feature = "std"))]
+pub(crate) use recv::Needed;
+#[cfg(any(feature = "alloc", feature = "std"))]
 mod state;
 #[cfg(any(feature = "alloc", feature = "std"))]
 pub(crate) use state::*;

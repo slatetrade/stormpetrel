@@ -10,7 +10,10 @@ use crate::{
     MaxStreamsFrame, ResetStreamFrame, StopSendingFrame, StreamDataBlockedFrame, StreamFrame,
     StreamsBlockedFrame,
   },
-  stream::types::{CryptoPiece, Level, Piece, StreamId, StreamKind, make_place},
+  stream::{
+    recv::Needed,
+    types::{CryptoPiece, Level, Piece, StreamId, StreamKind, make_place},
+  },
   varint,
 };
 
@@ -53,6 +56,7 @@ impl<B, A: Allocator> Streams<B, A> {
 
   pub(crate) fn make_room(
     &mut self,
+    needed: &mut Needed,
     stream: StreamId,
     offset: u64,
     len: usize,
@@ -85,7 +89,7 @@ impl<B, A: Allocator> Streams<B, A> {
       }
       return self
         .recv_pool
-        .make_room(Some(&s.recv), None, offset.max(s.recv.read), end);
+        .make_room(needed, Some(&s.recv), None, offset.max(s.recv.read), end);
     }
     let (dir, seq) = (kind.dir(), stream.index());
     if kind.is_local()
@@ -96,11 +100,12 @@ impl<B, A: Allocator> Streams<B, A> {
     {
       return Ok(());
     }
-    self.recv_pool.make_room(None, None, offset, end)
+    self.recv_pool.make_room(needed, None, None, offset, end)
   }
 
   pub(crate) fn make_room_crypto(
     &mut self,
+    needed: &mut Needed,
     level: Level,
     offset: u64,
     len: usize,
@@ -115,9 +120,13 @@ impl<B, A: Allocator> Streams<B, A> {
     if end > varint::MAX || end.saturating_sub(c.recv.read) > self.limits.max_crypto_octets() {
       return Ok(());
     }
-    self
-      .recv_pool
-      .make_room(Some(&c.recv), Some(level), offset.max(c.recv.read), end)
+    self.recv_pool.make_room(
+      needed,
+      Some(&c.recv),
+      Some(level),
+      offset.max(c.recv.read),
+      end,
+    )
   }
 
   fn resolve_stream(
@@ -833,5 +842,13 @@ impl<B, A: Allocator> Streams<B, A> {
 
   pub(crate) fn peer_advertised_streams(&self, dir: StreamDir) -> u64 {
     *self.peer_advertised_streams.get(dir)
+  }
+
+  pub(crate) fn recv_blocks_capacity(&self) -> usize {
+    self.recv_pool.blocks_capacity()
+  }
+
+  pub(crate) fn recv_rows_capacity(&self) -> usize {
+    self.recv_pool.rows_capacity()
   }
 }

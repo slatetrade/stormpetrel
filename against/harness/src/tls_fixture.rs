@@ -175,7 +175,22 @@ impl TlsFixture {
   /// `AlertDescription::UnknownCa` (48).
   #[cfg(test)]
   pub fn untrusted_client_tls() -> Arc<rustls::ClientConfig> {
-    let (other_cert, _) = build_cert(&FIXED_OTHER_ED25519_PKCS8, 0);
+    let key_pair =
+      rcgen::KeyPair::try_from(FIXED_OTHER_ED25519_PKCS8.as_slice()).expect("other ed25519 pkcs8");
+    let mut params = rcgen::CertificateParams::new(vec!["untrusted.invalid".to_owned()])
+      .expect("unrelated ca params");
+    let mut dn = rcgen::DistinguishedName::new();
+    dn.push(rcgen::DnType::CommonName, "untrusted-other-ca");
+    params.distinguished_name = dn;
+    params.serial_number = Some(rcgen::SerialNumber::from(2u64));
+    params.not_before = rcgen::date_time_ymd(2025, 1, 1);
+    params.not_after = rcgen::date_time_ymd(2035, 1, 1);
+    let other_cert: CertificateDer<'static> = params
+      .self_signed(&key_pair)
+      .expect("unrelated self-signed ca")
+      .der()
+      .clone()
+      .into_owned();
     #[allow(deprecated)]
     let mut provider = rustls::crypto::ring::default_provider();
     provider.secure_random = &SEEDED_RNG;

@@ -549,110 +549,111 @@ mod tests {
     for (idx, suite) in suites.into_iter().enumerate() {
       let seed = 0x5017_0000 + (idx as u64);
 
-      // Run twice with the exact same seed so we get identical rustls key pairs:
-      // one wrapped by OurHeaderKeys/OurPacketKeys and one kept raw as rustls.
-      let ((c_hs_our, s_hs_our), (c_1rtt_our, s_1rtt_our), (mut c_next_our, mut s_next_our)) =
-        handshake_rustls_keys(suite, seed);
-      let ((c_hs_raw, s_hs_raw), (c_1rtt_raw, s_1rtt_raw), (mut c_next_raw, mut s_next_raw)) =
-        handshake_rustls_keys(suite, seed);
+      // ── Role 1: Our client keys <-> raw rustls server keys (same handshake) ──
+      {
+        let ((c_hs, s_hs), (c_1rtt, s_1rtt), (mut c_next, mut s_next)) =
+          handshake_rustls_keys(suite, seed);
 
-      // ── Handshake level: both roles ──
-      let (c_hs_h, c_hs_p) = from_keys(c_hs_our);
-      let (s_hs_h, s_hs_p) = from_keys(s_hs_our);
-
-      assert_eq!(
-        c_hs_p.limits(),
-        KeyLimits::new(
-          c_hs_raw.local.packet.confidentiality_limit(),
-          c_hs_raw.remote.packet.integrity_limit(),
-        )
-      );
-      assert_packet_interop(
-        &c_hs_p,
-        s_hs_raw.local.packet.as_ref(),
-        s_hs_raw.remote.packet.as_ref(),
-      );
-      assert_header_interop(
-        &c_hs_h,
-        c_hs_raw.local.header.as_ref(),
-        c_hs_raw.remote.header.as_ref(),
-      );
-
-      assert_eq!(
-        s_hs_p.limits(),
-        KeyLimits::new(
-          s_hs_raw.local.packet.confidentiality_limit(),
-          s_hs_raw.remote.packet.integrity_limit(),
-        )
-      );
-      assert_packet_interop(
-        &s_hs_p,
-        c_hs_raw.local.packet.as_ref(),
-        c_hs_raw.remote.packet.as_ref(),
-      );
-      assert_header_interop(
-        &s_hs_h,
-        s_hs_raw.local.header.as_ref(),
-        s_hs_raw.remote.header.as_ref(),
-      );
-
-      // ── 1-RTT generation 0: both roles ──
-      let (c_1_h, c_1_p) = from_keys(c_1rtt_our);
-      let (s_1_h, s_1_p) = from_keys(s_1rtt_our);
-
-      assert_eq!(
-        c_1_p.limits(),
-        KeyLimits::new(
-          c_1rtt_raw.local.packet.confidentiality_limit(),
-          c_1rtt_raw.remote.packet.integrity_limit(),
-        )
-      );
-      assert_packet_interop(
-        &c_1_p,
-        s_1rtt_raw.local.packet.as_ref(),
-        s_1rtt_raw.remote.packet.as_ref(),
-      );
-      assert_header_interop(
-        &c_1_h,
-        c_1rtt_raw.local.header.as_ref(),
-        c_1rtt_raw.remote.header.as_ref(),
-      );
-
-      assert_eq!(
-        s_1_p.limits(),
-        KeyLimits::new(
-          s_1rtt_raw.local.packet.confidentiality_limit(),
-          s_1rtt_raw.remote.packet.integrity_limit(),
-        )
-      );
-      assert_packet_interop(
-        &s_1_p,
-        c_1rtt_raw.local.packet.as_ref(),
-        c_1rtt_raw.remote.packet.as_ref(),
-      );
-      assert_header_interop(
-        &s_1_h,
-        s_1rtt_raw.local.header.as_ref(),
-        s_1rtt_raw.remote.header.as_ref(),
-      );
-
-      // ── 1-RTT key updates (generations 1 and 2): both roles ──
-      for _gen in 1..=2 {
-        let c_upd_our = from_packet_key_set(c_next_our.next_packet_keys());
-        let s_upd_our = from_packet_key_set(s_next_our.next_packet_keys());
-        let c_upd_raw = c_next_raw.next_packet_keys();
-        let s_upd_raw = s_next_raw.next_packet_keys();
-
-        assert_packet_interop(
-          &c_upd_our,
-          s_upd_raw.local.as_ref(),
-          s_upd_raw.remote.as_ref(),
+        // Handshake level
+        let c_hs_limits = KeyLimits::new(
+          c_hs.local.packet.confidentiality_limit(),
+          c_hs.remote.packet.integrity_limit(),
         );
+        let (c_hs_h, c_hs_p) = from_keys(c_hs);
+        assert_eq!(c_hs_p.limits(), c_hs_limits);
         assert_packet_interop(
-          &s_upd_our,
-          c_upd_raw.local.as_ref(),
-          c_upd_raw.remote.as_ref(),
+          &c_hs_p,
+          s_hs.local.packet.as_ref(),
+          s_hs.remote.packet.as_ref(),
         );
+        // Client local header key matches server remote header key, and vice versa.
+        assert_header_interop(
+          &c_hs_h,
+          s_hs.remote.header.as_ref(),
+          s_hs.local.header.as_ref(),
+        );
+
+        // 1-RTT generation 0
+        let c_1_limits = KeyLimits::new(
+          c_1rtt.local.packet.confidentiality_limit(),
+          c_1rtt.remote.packet.integrity_limit(),
+        );
+        let (c_1_h, c_1_p) = from_keys(c_1rtt);
+        assert_eq!(c_1_p.limits(), c_1_limits);
+        assert_packet_interop(
+          &c_1_p,
+          s_1rtt.local.packet.as_ref(),
+          s_1rtt.remote.packet.as_ref(),
+        );
+        assert_header_interop(
+          &c_1_h,
+          s_1rtt.remote.header.as_ref(),
+          s_1rtt.local.header.as_ref(),
+        );
+
+        // 1-RTT key updates (generations 1 and 2)
+        for _gen in 1..=2 {
+          let c_upd_our = from_packet_key_set(c_next.next_packet_keys());
+          let s_upd_raw = s_next.next_packet_keys();
+          assert_packet_interop(
+            &c_upd_our,
+            s_upd_raw.local.as_ref(),
+            s_upd_raw.remote.as_ref(),
+          );
+        }
+      }
+
+      // ── Role 2: Our server keys <-> raw rustls client keys (same handshake) ──
+      {
+        let ((c_hs, s_hs), (c_1rtt, s_1rtt), (mut c_next, mut s_next)) =
+          handshake_rustls_keys(suite, seed + 100);
+
+        // Handshake level
+        let s_hs_limits = KeyLimits::new(
+          s_hs.local.packet.confidentiality_limit(),
+          s_hs.remote.packet.integrity_limit(),
+        );
+        let (s_hs_h, s_hs_p) = from_keys(s_hs);
+        assert_eq!(s_hs_p.limits(), s_hs_limits);
+        assert_packet_interop(
+          &s_hs_p,
+          c_hs.local.packet.as_ref(),
+          c_hs.remote.packet.as_ref(),
+        );
+        assert_header_interop(
+          &s_hs_h,
+          c_hs.remote.header.as_ref(),
+          c_hs.local.header.as_ref(),
+        );
+
+        // 1-RTT generation 0
+        let s_1_limits = KeyLimits::new(
+          s_1rtt.local.packet.confidentiality_limit(),
+          s_1rtt.remote.packet.integrity_limit(),
+        );
+        let (s_1_h, s_1_p) = from_keys(s_1rtt);
+        assert_eq!(s_1_p.limits(), s_1_limits);
+        assert_packet_interop(
+          &s_1_p,
+          c_1rtt.local.packet.as_ref(),
+          c_1rtt.remote.packet.as_ref(),
+        );
+        assert_header_interop(
+          &s_1_h,
+          c_1rtt.remote.header.as_ref(),
+          c_1rtt.local.header.as_ref(),
+        );
+
+        // 1-RTT key updates (generations 1 and 2)
+        for _gen in 1..=2 {
+          let s_upd_our = from_packet_key_set(s_next.next_packet_keys());
+          let c_upd_raw = c_next.next_packet_keys();
+          assert_packet_interop(
+            &s_upd_our,
+            c_upd_raw.local.as_ref(),
+            c_upd_raw.remote.as_ref(),
+          );
+        }
       }
     }
   }

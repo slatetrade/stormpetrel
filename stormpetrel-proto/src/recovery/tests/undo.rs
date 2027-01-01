@@ -328,9 +328,28 @@ fn undo_dropped_by_ecn_ce_persistent_congestion_expiry_span_and_path_reset() {
   let _p2 = rec.sent(Time::from_nanos(t * MS), Space::Data, ecn_pkt);
   t += 1;
   let p3 = rec.sent(Time::from_nanos(t * MS), Space::Data, ecn_pkt);
+  t += 1;
+  let p4 = rec.sent(Time::from_nanos(t * MS), Space::Data, ecn_pkt);
   t += 20;
-  // ACK p3 with 1 CE mark -> p0 lost AND ECN CE cut drops kept!
-  let ack_ce = encode_ack_buf(&[(p3, p3)], Some(EcnCounts::new(ect0, 0, 1).unwrap()));
+  // First ACK p3 without CE -> p0 declared lost, saving the pre-cut snapshot.
+  let ack_p3 = encode_ack_buf(&[(p3, p3)], Some(EcnCounts::new(ect0 + 1, 0, 0).unwrap()));
+  rec
+    .handle_ack(
+      Time::from_nanos(t * MS),
+      Space::Data,
+      &decode_ack_buf(&ack_p3),
+      Duration::ZERO,
+      true,
+      |_, _| {},
+    )
+    .unwrap();
+  let cut_w = rec.window();
+  assert!(cut_w < pre_window);
+  assert!(rec.undo.has_kept());
+
+  // Next ACK p4 with 1 CE mark -> ECN congestion event drops the kept snapshot.
+  t += 1;
+  let ack_ce = encode_ack_buf(&[(p3, p4)], Some(EcnCounts::new(ect0 + 1, 0, 1).unwrap()));
   rec
     .handle_ack(
       Time::from_nanos(t * MS),
@@ -341,12 +360,12 @@ fn undo_dropped_by_ecn_ce_persistent_congestion_expiry_span_and_path_reset() {
       |_, _| {},
     )
     .unwrap();
-  let cut_w = rec.window();
-  assert!(cut_w < pre_window);
+  assert!(!rec.undo.has_kept());
+
   t += 2;
   let ack_p0 = encode_ack_buf(
-    &[(p3, p3), (p0, p0)],
-    Some(EcnCounts::new(ect0 + 1, 0, 1).unwrap()),
+    &[(p3, p4), (p0, p0)],
+    Some(EcnCounts::new(ect0 + 2, 0, 1).unwrap()),
   );
   rec
     .handle_ack(

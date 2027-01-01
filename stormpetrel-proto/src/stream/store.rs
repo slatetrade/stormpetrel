@@ -163,13 +163,19 @@ impl<S: Copy, A: Allocator> StreamStore<S, A> {
     }
     let need_back = self.cursor.back.saturating_add(more);
     if need_back > self.list.len() {
-      if self.cursor.live.saturating_add(more) <= self.list.len() {
+      let len = self.list.len();
+      let is_half_empty = self.cursor.live.saturating_mul(2) <= len;
+      if is_half_empty && need_live <= len {
         self.squeeze();
-      }
-      let need_after = self.cursor.back.saturating_add(more);
-      if need_after > self.list.len() {
-        let ample = self.list.len().saturating_mul(2).max(FIRST);
-        self.list.grow(need_after, ample)?;
+      } else {
+        let ample = len.saturating_mul(2).max(FIRST);
+        if self.list.grow(need_back, ample).is_err() {
+          self.squeeze();
+          let need_after = self.cursor.back.saturating_add(more);
+          if need_after > self.list.len() {
+            self.list.grow(need_after, ample)?;
+          }
+        }
       }
     }
     Ok(())
@@ -367,5 +373,15 @@ impl<S: Copy, A: Allocator> StreamStore<S, A> {
       }
     }
     self.cursor = Cursor::new();
+  }
+
+  #[cfg(test)]
+  pub(crate) fn list_len(&self) -> usize {
+    self.list.len()
+  }
+
+  #[cfg(test)]
+  pub(crate) const fn list_back(&self) -> usize {
+    self.cursor.back
   }
 }

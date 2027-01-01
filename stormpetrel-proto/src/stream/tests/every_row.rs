@@ -2362,3 +2362,61 @@ fn stop_sending_after_fin_acked_while_earlier_octets_unacked_resets_stream() {
   #[cfg(feature = "simulation")]
   s.check().unwrap();
 }
+
+#[test]
+fn ensure_places_grows_when_more_than_half_live_and_squeezes_when_half_empty() {
+  use crate::stream::store::StreamStore;
+
+  // Case A: list length 8 with 7 live streams and 1 interior tombstone
+  // (live * 2 = 14 > 8): ensure_places(1) must grow rather than squeeze.
+  let mut store: StreamStore<u32, Global> = StreamStore::new_in(32, Global);
+  for i in 0u64..8 {
+    let id = StreamId::from_parts(i, true, StreamDir::Bidi).unwrap();
+    assert!(store.has_place());
+    assert!(store.insert(id, i as u32).is_some());
+  }
+  assert_eq!(store.list_len(), 8);
+  assert_eq!(store.list_back(), 8);
+  assert!(
+    store
+      .remove(StreamId::from_parts(4, true, StreamDir::Bidi).unwrap())
+      .is_some()
+  );
+  assert_eq!(store.live(), 7);
+  store.ensure_places(1).unwrap();
+  assert!(
+    store.list_len() > 8,
+    "ensure_places must grow when list is more than half live"
+  );
+  assert_eq!(
+    store.list_back(),
+    8,
+    "ensure_places must not squeeze when list is more than half live"
+  );
+
+  // Case B: list length 8 with 4 live streams and 4 interior tombstones
+  // (live * 2 = 8 <= 8, live + 1 <= 8): ensure_places(1) must squeeze in place.
+  let mut half: StreamStore<u32, Global> = StreamStore::new_in(32, Global);
+  for i in 0u64..8 {
+    let id = StreamId::from_parts(i, true, StreamDir::Bidi).unwrap();
+    assert!(half.has_place());
+    assert!(half.insert(id, i as u32).is_some());
+  }
+  for i in [1u64, 3, 5, 6] {
+    assert!(
+      half
+        .remove(StreamId::from_parts(i, true, StreamDir::Bidi).unwrap())
+        .is_some()
+    );
+  }
+  assert_eq!(half.live(), 4);
+  assert_eq!(half.list_len(), 8);
+  assert_eq!(half.list_back(), 8);
+  half.ensure_places(1).unwrap();
+  assert_eq!(
+    half.list_len(),
+    8,
+    "ensure_places must squeeze in place when half-empty"
+  );
+  assert_eq!(half.list_back(), 4);
+}

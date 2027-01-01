@@ -204,3 +204,31 @@ fn plan_between_and_gso_split() {
   assert_eq!(line.report().lost(), 3);
   assert_eq!(line.report().delivered(), 3);
 }
+
+#[test]
+fn reorder_fallback_across_directions_is_deterministic() {
+  let a = addr("192.0.2.1:1000");
+  let b = addr("192.0.2.2:2000");
+
+  let run_once = || {
+    let mut line = Line::new(99);
+    line.set_plan(Plan::new().with_reorder(Some(Reorder::new(1, 2))));
+    line.send(a, b, 0, None, b"a-to-b");
+    line.send(b, a, 0, None, b"b-to-a");
+    let due = line.next().expect("both held packets have fallback");
+    let arrivals = line.advance(due);
+    let order: Vec<(SocketAddr, SocketAddr, Vec<u8>)> = arrivals
+      .into_iter()
+      .map(|arr| (arr.from(), arr.to(), arr.into_data()))
+      .collect();
+    (order, line.report().fingerprint())
+  };
+
+  let (expected_order, expected_fp) = run_once();
+  assert_eq!(expected_order.len(), 2);
+  for _ in 1..64 {
+    let (order, fp) = run_once();
+    assert_eq!(order, expected_order);
+    assert_eq!(fp, expected_fp);
+  }
+}

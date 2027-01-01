@@ -247,12 +247,14 @@ impl<B, A: Allocator> Streams<B, A> {
       .get(usize::try_from(start.saturating_sub(offset)).unwrap_or(data.len())..)
       .unwrap_or(&[]);
     if start != s.recv.ready || s.recv.read != s.recv.ready {
-      if !slice.is_empty() {
-        self.recv_pool.store_slice(&mut s.recv, None, start, slice);
-      }
+      let stored = slice.is_empty() || self.recv_pool.store_slice(&mut s.recv, None, start, slice);
       self.maybe_update_conn_window();
       self.maybe_update_stream_window(place, false);
-      return Ok(());
+      return if stored {
+        Ok(())
+      } else {
+        Err(TransportError::InternalError)
+      };
     }
     let number = s.attached;
     if slice.is_empty() {
@@ -280,8 +282,9 @@ impl<B, A: Allocator> Streams<B, A> {
     s.recv.ready = s.recv.ready.saturating_add(taken_u64);
     self.recv_pool.free_before_read(&mut s.recv, None);
     let store_rem = taken < slice.len();
+    let mut stored = true;
     if store_rem {
-      self.recv_pool.store_slice(
+      stored = self.recv_pool.store_slice(
         &mut s.recv,
         None,
         start.saturating_add(taken_u64),
@@ -293,7 +296,11 @@ impl<B, A: Allocator> Streams<B, A> {
     self.credit_connection(taken_u64);
     self.maybe_update_stream_window(place, false);
     if store_rem {
-      return Ok(());
+      return if stored {
+        Ok(())
+      } else {
+        Err(TransportError::InternalError)
+      };
     }
     if piece_end {
       self.finish_stream_recv(place);
@@ -378,10 +385,14 @@ impl<B, A: Allocator> Streams<B, A> {
       return Ok(());
     }
     if start != c.recv.ready || c.recv.read != c.recv.ready {
-      self
+      return if self
         .recv_pool
-        .store_slice(&mut c.recv, Some(level), start, slice);
-      return Ok(());
+        .store_slice(&mut c.recv, Some(level), start, slice)
+      {
+        Ok(())
+      } else {
+        Err(TransportError::InternalError)
+      };
     }
     let taken = on(CryptoPiece {
       level,
@@ -393,13 +404,16 @@ impl<B, A: Allocator> Streams<B, A> {
     c.recv.ready = c.recv.ready.saturating_add(t_u64);
     self.recv_pool.free_before_read(&mut c.recv, Some(level));
     if taken < slice.len() {
-      self.recv_pool.store_slice(
+      return if self.recv_pool.store_slice(
         &mut c.recv,
         Some(level),
         start.saturating_add(t_u64),
         slice.get(taken..).unwrap_or(&[]),
-      );
-      return Ok(());
+      ) {
+        Ok(())
+      } else {
+        Err(TransportError::InternalError)
+      };
     }
     self.recv_pool.advance_ready(&mut c.recv, Some(level));
     while c.recv.read < c.recv.ready {

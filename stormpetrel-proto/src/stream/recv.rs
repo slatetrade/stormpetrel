@@ -515,20 +515,22 @@ impl<A: Allocator> RecvPool<A> {
   }
 
   /// Stores `data` starting at `offset` (skipping `< state.ready`) and advances `state.ready`.
+  ///
+  /// Returns `false` if a required row or block slot was missing.
   pub(crate) fn store_slice(
     &mut self,
     state: &mut RecvState,
     crypto: Option<Level>,
     offset: u64,
     data: &[u8],
-  ) {
+  ) -> bool {
     let start = offset.max(state.ready);
     let frame_end = offset.saturating_add(data.len() as u64);
     if start >= frame_end {
-      return;
+      return true;
     }
     let Some(mut rem) = data.get(u64_to_usize(start.saturating_sub(offset))..) else {
-      return;
+      return true;
     };
     if state.stored_blocks == 0 {
       state.row_base_blk = state.read >> BLOCK_SHIFT;
@@ -545,7 +547,8 @@ impl<A: Allocator> RecvPool<A> {
       };
       if !is_crypto && state.row == NONE {
         let Some(r) = self.alloc_row_no_grow() else {
-          break;
+          self.advance_ready(state, crypto);
+          return false;
         };
         state.row = r;
         state.row_base_blk = state.read >> BLOCK_SHIFT;
@@ -554,11 +557,13 @@ impl<A: Allocator> RecvPool<A> {
       let mut blk_idx = self.row_get(state, crypto, blk_num);
       if blk_idx == NONE {
         let Some(new_blk) = self.alloc_block_no_grow(is_crypto) else {
-          break;
+          self.advance_ready(state, crypto);
+          return false;
         };
         if !self.row_set(state, crypto, blk_num, new_blk) {
           self.free_block(new_blk, is_crypto);
-          break;
+          self.advance_ready(state, crypto);
+          return false;
         }
         state.stored_blocks = state.stored_blocks.saturating_add(1);
         blk_idx = new_blk;
@@ -567,11 +572,15 @@ impl<A: Allocator> RecvPool<A> {
         && let Some(stored) = self.blocks.as_mut().get_mut(i)
       {
         stored.write_slice(off_in_blk, chunk);
+      } else {
+        self.advance_ready(state, crypto);
+        return false;
       }
       cursor = cursor.saturating_add(take as u64);
       rem = rest;
     }
     self.advance_ready(state, crypto);
+    true
   }
 
   /// Advances `state.ready` across contiguous present octets word-by-word.

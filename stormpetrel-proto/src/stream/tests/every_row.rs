@@ -2138,3 +2138,41 @@ fn frame_fills_packet_and_equal_rank_turns_share_fairly() {
     }
   }
 }
+
+#[test]
+fn receive_without_room_for_octets_returns_internal_error() {
+  let limits = Limits::new();
+  let mut s: Streams<Vec<u8>, Global> = Streams::new_in(false, limits, Global);
+  s.peer_limits(peer_limits_for(1 << 30, 1 << 30, 100, 8, None))
+    .unwrap();
+  let sid = StreamId::from_parts(0, true, StreamDir::Bidi).unwrap();
+
+  // Room made for the stream slot alone, not for buffered octets.
+  s.make_room_peer_stream(sid).unwrap();
+  let err = s
+    .receive(
+      &StreamFrame::new(sid.get(), 0, &[0xaa; 1_000], false).unwrap(),
+      |_| 0,
+    )
+    .unwrap_err();
+  assert_eq!(err, TransportError::InternalError);
+
+  // Out-of-order stream frame without make_room also returns InternalError.
+  let err_ooo = s
+    .receive(
+      &StreamFrame::new(sid.get(), 2_000, &[0xbb; 100], false).unwrap(),
+      |_| 0,
+    )
+    .unwrap_err();
+  assert_eq!(err_ooo, TransportError::InternalError);
+
+  // CRYPTO frame left untaken without make_room_crypto also returns InternalError.
+  let err_crypto = s
+    .receive_crypto(
+      Level::Initial,
+      &CryptoFrame::new(0, &[0xcc; 200]).unwrap(),
+      |_| 0,
+    )
+    .unwrap_err();
+  assert_eq!(err_crypto, TransportError::InternalError);
+}

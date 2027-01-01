@@ -6,6 +6,7 @@ use std::alloc::Global;
 
 use crate::{
   cid::ConnectionId,
+  connection::mtu::{Change, Mtu},
   frame::{Frame, StreamDir, decode_frame},
   keys::{
     MAX_TOKEN_LEN, Token, TokenAges, TokenFor,
@@ -600,3 +601,55 @@ pub fn reset_write_and_find(
 
 /// How many random octets [`reset_write_and_find`] takes.
 pub const RESET_CHANCE: usize = RESET_CHANCE_LEN;
+
+/// Opaque `Mtu` wrapper constructed outside `#[no_panic]` shims and passed by
+/// mutable reference through `black_box`.
+pub struct NoPanicMtu(Mtu);
+
+impl NoPanicMtu {
+  /// Constructs an `Mtu` instance for link-time panic-freedom verification.
+  pub const fn new(first: u64, most: u16) -> Self {
+    Self(Mtu::new(first, most))
+  }
+}
+
+/// Forwards to every per-packet and per-event `Mtu` method.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn mtu_packet_ops(
+  mtu: &mut NoPanicMtu,
+  now_ns: u64,
+  at_ns: u64,
+  number: u64,
+  size: u16,
+  rtt_ms: u64,
+  is_probe: bool,
+  op: u8,
+) -> u64 {
+  let now = Time::from_nanos(now_ns);
+  let at = Time::from_nanos(at_ns);
+  let rtt = Duration::from_millis(rtt_ms);
+  let mut acc = u64::from(mtu.0.size());
+  match op & 0x07 {
+    0 => mtu.0.peer_most(u64::from(size)),
+    1 => mtu.0.back(number),
+    2 => mtu.0.begin(is_probe),
+    3 => {
+      if let Some(s) = mtu.0.owed(now) {
+        acc = acc.wrapping_add(u64::from(s));
+        mtu.0.asked(now, number, s);
+      }
+    }
+    4 => mtu.0.sent_full(),
+    5 => mtu.0.acked(number, size, is_probe),
+    6 => mtu.0.lost(number, at, size, is_probe, rtt),
+    _ => {
+      acc = acc.wrapping_add(match mtu.0.look(now) {
+        Change::None => 0,
+        Change::Grown => 1,
+        Change::Fallen => 2,
+      });
+    }
+  }
+  acc.wrapping_add(u64::from(mtu.0.owed(now).unwrap_or(0)))
+}

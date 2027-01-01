@@ -116,11 +116,11 @@ pub const MARKS: &[&str] = &[
   "",
   "",
   // 64..69: mtu
-  "",
-  "",
-  "",
-  "",
-  "",
+  "mtu.grown",
+  "mtu.fallen",
+  "mtu.probe_retried",
+  "mtu.reprobe_after_again",
+  "mtu.probe_orphaned_cleared",
   // 69..74: table
   "",
   "",
@@ -248,6 +248,16 @@ pub(crate) const MARK_KEYS_NEXT_MISSING: u128 = 1 << 31;
 pub(crate) const MARK_KEYS_USED_UP: u128 = 1 << 32;
 #[allow(dead_code)]
 pub(crate) const MARK_KEYS_TOO_MANY_FAILED: u128 = 1 << 33;
+#[allow(dead_code)]
+pub(crate) const MARK_MTU_GROWN: u128 = 1 << 64;
+#[allow(dead_code)]
+pub(crate) const MARK_MTU_FALLEN: u128 = 1 << 65;
+#[allow(dead_code)]
+pub(crate) const MARK_MTU_PROBE_RETRIED: u128 = 1 << 66;
+#[allow(dead_code)]
+pub(crate) const MARK_MTU_REPROBE_AFTER_AGAIN: u128 = 1 << 67;
+#[allow(dead_code)]
+pub(crate) const MARK_MTU_PROBE_ORPHANED_CLEARED: u128 = 1 << 68;
 
 /// Architecture-independent 64-bit FNV-1a state digester.
 ///

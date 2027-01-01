@@ -42,11 +42,11 @@ use stormpetrel_proto::{
   TransportParameters, TruncatedDetail, VERSION_1, VersionNegotiationHeader,
   frame::{ack_encoded_len, decode_frame, decode_payload, encode_ack},
   no_panic_internals::{
-    NoPanicKeys, NoPanicRecovery, NoPanicStreams, RESET_CHANCE, keys_move_on, keys_open, keys_seal,
-    received_insert_and_write, recovery_handle_ack, recovery_handle_deadline,
-    recovery_lifecycle_ops, recovery_sent, reset_write_and_find, retry_write_and_check,
-    streams_receive, streams_settle, streams_write_control, streams_write_octets, token_read,
-    token_write,
+    NoPanicKeys, NoPanicMtu, NoPanicRecovery, NoPanicStreams, RESET_CHANCE, keys_move_on,
+    keys_open, keys_seal, mtu_packet_ops, received_insert_and_write, recovery_handle_ack,
+    recovery_handle_deadline, recovery_lifecycle_ops, recovery_sent, reset_write_and_find,
+    retry_write_and_check, streams_receive, streams_settle, streams_write_control,
+    streams_write_octets, token_read, token_write,
   },
   packet::{decode_datagram, decode_packet, decode_unprotected_long, decode_unprotected_short},
   packet_number, transport_params, varint,
@@ -1174,6 +1174,41 @@ fn tokens_retries_and_resets_are_panic_free() {
     ),
     1
   );
+}
+
+// ── MTU discovery & black-hole detector ──────────────────────────────────────
+
+no_panic_shim! {
+  #[allow(clippy::too_many_arguments)]
+  fn shim_mtu_packet_ops(
+    mtu: &mut NoPanicMtu,
+    now_ns: u64,
+    at_ns: u64,
+    number: u64,
+    size: u16,
+    rtt_ms: u64,
+    is_probe: bool,
+    op: u8,
+  ) -> u64 {
+    mtu_packet_ops(mtu, now_ns, at_ns, number, size, rtt_ms, is_probe, op)
+  }
+}
+
+#[test]
+fn mtu_is_panic_free() {
+  let mut mtu = NoPanicMtu::new(0, 1_452);
+  for op in 0u8..32 {
+    black_box(shim_mtu_packet_ops(
+      black_box(&mut mtu),
+      black_box(u64::from(op).saturating_mul(1_000_000_000)),
+      black_box(u64::from(op).saturating_mul(500_000_000)),
+      black_box(u64::from(op)),
+      black_box(1_452),
+      black_box(50),
+      black_box((op & 1) != 0),
+      black_box(op),
+    ));
+  }
 }
 
 // ── the lie-check: this file's own guard against going vacuous ────────────────

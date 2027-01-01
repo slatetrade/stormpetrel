@@ -30,6 +30,8 @@ pub enum Family {
   Streams,
   /// Packet protection, less the cryptography.
   Keys,
+  /// Connection state machines.
+  Connection,
 }
 
 impl Family {
@@ -40,6 +42,7 @@ impl Family {
       Self::Recovery => "recovery",
       Self::Streams => "streams",
       Self::Keys => "keys",
+      Self::Connection => "connection",
     }
   }
 }
@@ -194,6 +197,13 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 32,
     hi: 64,
     run: quic::open_1200,
+  },
+  Workload {
+    name: "quic_mtu_acked_1000",
+    family: Family::Connection,
+    lo: 500,
+    hi: 1_000,
+    run: quic::mtu_acked_1000,
   },
 ];
 

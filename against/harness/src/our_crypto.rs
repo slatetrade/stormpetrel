@@ -355,6 +355,7 @@ mod tests {
     }
   }
 
+  #[allow(deprecated)]
   fn handshake_rustls_keys(
     suite: SupportedCipherSuite,
     seed: u64,

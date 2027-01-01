@@ -39,7 +39,7 @@ fn round_trips_1_20_135_ms_100_seeds() {
       assert_eq!(s_uni, cfg.uni_streams);
 
       let c_dgram_max = s.client_conn.datagrams().max_size();
-      let (_, sc) = s.server_slot.as_ref().unwrap();
+      let (_, sc) = s.server_slot.as_mut().unwrap();
       let s_dgram_max = sc.datagrams().max_size();
       assert!(
         c_dgram_max.is_some_and(|m| m > 0),
@@ -137,7 +137,7 @@ fn reordered_client_finished_behind_3000_octet_stream() {
   let rtt = Duration::from_millis(20);
   let seed = 0x2000_0002;
 
-  let mut base_cfg = MeetConfig::new(seed, rtt);
+  let base_cfg = MeetConfig::new(seed, rtt);
   let mut base = MeetSession::new(base_cfg.clone());
   base.drive_until(base_cfg.max_sim, |s| s.is_confirmed());
   let base_confirm = base.confirmed_at.unwrap();

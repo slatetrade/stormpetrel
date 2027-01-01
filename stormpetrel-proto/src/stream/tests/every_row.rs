@@ -11,7 +11,7 @@ use crate::{
   received::Space,
   recovery::{Fate, Recovery, Sent},
   stream::{
-    Streams,
+    Needed, Streams,
     types::{
       Consumed, CryptoError, DatagramError, Item, Level, OpenError, SendError, StreamEvent,
       StreamId,

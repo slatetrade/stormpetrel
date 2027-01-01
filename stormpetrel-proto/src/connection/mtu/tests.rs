@@ -684,6 +684,72 @@ fn a_probe_that_arrives_ends_the_bursts_below_it() {
   check_ok(&m2);
 }
 
+#[test]
+fn a_gap_of_17_octets_is_tried_again_after_ten_minutes() {
+  let rtt = ms(50);
+
+  // Lose 1,452 three times, then ACK 1,325, 1,388, 1,419, and 1,435 so the
+  // search finishes at 1,435 (17 octets below top = 1,452).
+  let mut m = Mtu::new(0, MTU_MOST);
+  m.begin(true);
+  let mut pn = 1u64;
+  let mut t = t_s(1);
+  for _ in 0..MTU_TRIES {
+    assert_eq!(m.owed(t), Some(1_452));
+    m.asked(t, pn, 1_452);
+    m.lost(pn, t, 1_452, true, rtt);
+    assert_eq!(m.look(t), Change::None);
+    pn += 1;
+    t = t.saturating_add(Duration::from_secs(1));
+  }
+  let mut done_at = t;
+  for expected in [1_325u16, 1_388, 1_419, 1_435] {
+    assert_eq!(m.owed(t), Some(expected));
+    m.asked(t, pn, expected);
+    m.acked(pn, expected, true);
+    assert_eq!(m.look(t), Change::Grown);
+    done_at = t;
+    pn += 1;
+    t = t.saturating_add(Duration::from_secs(1));
+  }
+  assert_eq!(m.size(), 1_435);
+  assert_eq!(m.owed(t), None);
+
+  // After MTU_AGAIN (600 s), top = 1,452 MUST be tried despite the 17-octet gap,
+  // even when look() runs before owed() and across probe retries.
+  let again = done_at.saturating_add(MTU_AGAIN);
+  assert_eq!(m.owed(again), Some(1_452));
+  assert_eq!(m.look(again), Change::None);
+  assert_eq!(m.owed(again), Some(1_452));
+  // One lost try still retries 1,452; a subsequent ACK grows size to 1,452.
+  m.asked(again, pn, 1_452);
+  m.lost(pn, again, 1_452, true, rtt);
+  let retry_at = again.saturating_add(Duration::from_secs(1));
+  assert_eq!(m.look(retry_at), Change::None);
+  assert_eq!(m.owed(retry_at), Some(1_452));
+  pn += 1;
+  m.asked(retry_at, pn, 1_452);
+  m.acked(pn, 1_452, true);
+  assert_eq!(m.look(retry_at), Change::Grown);
+  assert_eq!(m.size(), 1_452);
+  check_ok(&m);
+
+  // If the 17-octet-gap top probe fails all 3 tries, the search finishes cleanly
+  // into Done for another MTU_AGAIN.
+  let mut m2 = Mtu::new(0, 1_217);
+  m2.begin(true);
+  for k in 0..MTU_TRIES {
+    let ts = t_s(1 + u64::from(k));
+    assert_eq!(m2.owed(ts), Some(1_217));
+    m2.asked(ts, 10 + u64::from(k), 1_217);
+    m2.lost(10 + u64::from(k), ts, 1_217, true, rtt);
+    assert_eq!(m2.look(ts), Change::None);
+  }
+  assert_eq!(m2.owed(t_s(4)), None);
+  assert_eq!(m2.owed(t_s(3).saturating_add(MTU_AGAIN)), Some(1_217));
+  check_ok(&m2);
+}
+
 // ── Simulation marks & canonical digest ──────────────────────────────────────
 
 #[cfg(feature = "simulation")]
@@ -878,18 +944,20 @@ impl ReferenceMtu {
 
   fn next_size(&self, high: u16, tried_top: bool, tries: u8, top: u16) -> Option<u16> {
     let bh = high.min(top);
-    if bh.saturating_sub(self.size) < MTU_STEP {
+    if self.size >= bh {
       return None;
+    }
+    if !tried_top {
+      return Some(top);
     }
     if tries > 0 && self.probe_size > self.size && self.probe_size <= bh {
       return Some(self.probe_size);
     }
-    if !tried_top {
-      Some(top)
-    } else {
-      let mid = self.size + (bh - self.size) / 2;
-      (mid > self.size && mid <= bh).then_some(mid)
+    if bh.saturating_sub(self.size) < MTU_STEP {
+      return None;
     }
+    let mid = self.size + (bh - self.size) / 2;
+    (mid > self.size && mid <= bh).then_some(mid)
   }
 
   fn owed(&self, now: Time) -> Option<u16> {
@@ -1079,7 +1147,11 @@ impl ReferenceMtu {
     }
     let t = self.top();
     match self.phase {
-      ModelPhase::Ready if self.high.min(t).saturating_sub(self.size) < MTU_STEP => {
+      ModelPhase::Ready
+        if self
+          .next_size(self.high, self.tried_top, self.tries, t)
+          .is_none() =>
+      {
         self.phase = ModelPhase::Done;
         self.wait_until = now.saturating_add(MTU_AGAIN);
       }

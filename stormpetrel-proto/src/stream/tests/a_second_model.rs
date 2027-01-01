@@ -642,36 +642,68 @@ fn matches_second_model_across_random_operations() {
           model.maybe_reclaim(id, real.inspect_stream(id).is_some());
         }
         3 => {
-          let id = peer_candidates[rng.usize(peer_candidates.len())];
-          let want = 1 + rng.usize(400);
-          let mut r_bytes = Vec::new();
-          let mut r_end = false;
-          let mut left = want;
-          while left > 0 {
-            let Some(p) = real.read(id) else {
-              break;
-            };
-            if p.octets.is_empty() && p.end {
-              r_end = true;
-              let _ = real.consume(id, 0);
-              check_real(&real, seed, "consume_empty");
-              break;
+          let id = if !local_ids.is_empty() && rng.pct(30) {
+            local_ids[rng.usize(local_ids.len())]
+          } else {
+            peer_candidates[rng.usize(peer_candidates.len())]
+          };
+          let want = if rng.pct(20) { 0 } else { 1 + rng.usize(400) };
+          if rng.pct(50) {
+            // Direct consume without calling `read()` first: verifies `Consumed`
+            // reports both octet count and receive-half end directly.
+            let c = real.consume(id, want);
+            check_real(&real, seed, "consume_direct");
+            let (m_bytes, m_end) = model.consume(id, want);
+            assert_eq!(
+              c.octets(),
+              m_bytes.len(),
+              "seed {seed}: direct consume({id}, {want}) octets mismatch"
+            );
+            assert_eq!(
+              c.ended(),
+              m_end,
+              "seed {seed}: direct consume({id}, {want}) end mismatch"
+            );
+          } else {
+            let mut r_bytes = Vec::new();
+            let mut r_end = false;
+            let mut left = want;
+            loop {
+              let Some(p) = real.read(id) else {
+                break;
+              };
+              if p.octets.is_empty() && p.end {
+                let c = real.consume(id, 0);
+                assert_eq!(c.octets(), 0);
+                assert!(c.ended());
+                r_end = true;
+                check_real(&real, seed, "consume_empty");
+                break;
+              }
+              if left == 0 {
+                break;
+              }
+              let take = p.octets.len().min(left);
+              r_bytes.extend_from_slice(&p.octets[..take]);
+              let c = real.consume(id, take);
+              assert_eq!(c.octets(), take);
+              assert_eq!(c.ended(), take == p.octets.len() && p.end);
+              if c.ended() {
+                r_end = true;
+              }
+              check_real(&real, seed, "consume");
+              left -= take;
+              if r_end {
+                break;
+              }
             }
-            let take = p.octets.len().min(left);
-            r_bytes.extend_from_slice(&p.octets[..take]);
-            if take == p.octets.len() && p.end {
-              r_end = true;
-            }
-            let _ = real.consume(id, take);
-            check_real(&real, seed, "consume");
-            left -= take;
+            let (m_bytes, m_end) = model.consume(id, want);
+            assert_eq!(
+              r_bytes, m_bytes,
+              "seed {seed}: consume({id}) bytes mismatch"
+            );
+            assert_eq!(r_end, m_end, "seed {seed}: consume({id}) end mismatch");
           }
-          let (m_bytes, m_end) = model.consume(id, want);
-          assert_eq!(
-            r_bytes, m_bytes,
-            "seed {seed}: consume({id}) bytes mismatch"
-          );
-          assert_eq!(r_end, m_end, "seed {seed}: consume({id}) end mismatch");
           model.maybe_reclaim(id, real.inspect_stream(id).is_some());
         }
         4 => {

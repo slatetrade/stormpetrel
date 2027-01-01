@@ -12,7 +12,7 @@ use crate::{
   },
   stream::{
     Needed,
-    types::{CryptoPiece, Level, Piece, StreamId, StreamKind, make_place},
+    types::{Consumed, CryptoPiece, Level, Piece, StreamId, StreamKind, make_place},
   },
   varint,
 };
@@ -181,6 +181,12 @@ impl<B, A: Allocator> Streams<B, A> {
 
   // ── Inbound Frames (Non-Allocating) ────────────────────────────────────────
 
+  /// Delivers an inbound `STREAM` frame, invoking `on` for contiguous octets
+  /// starting at the read cursor.
+  ///
+  /// Whoever leaves octets untaken in `on` hears nothing of what follows,
+  /// neither through `on` nor through an event, and must come back by itself
+  /// via `read` and `consume`.
   pub(crate) fn receive(
     &mut self,
     frame: &StreamFrame<'_>,
@@ -539,6 +545,11 @@ impl<B, A: Allocator> Streams<B, A> {
 
   // ── Reading Buffered Octets ────────────────────────────────────────────────
 
+  /// Returns the next contiguous buffered slice on `stream`, if any.
+  ///
+  /// Whoever leaves octets untaken hears nothing of what follows, neither
+  /// through `on` nor through an event, and must come back by itself via
+  /// `read` and `consume`.
   pub(crate) fn read(&self, stream: StreamId) -> Option<Piece<'_>> {
     let place = self.stores.find(stream, self.is_client)?;
     let (id, s) = self.stores.get(place)?;
@@ -562,15 +573,21 @@ impl<B, A: Allocator> Streams<B, A> {
     })
   }
 
-  pub(crate) fn consume(&mut self, stream: StreamId, n: usize) -> usize {
+  /// Advances `stream`'s read cursor by up to `n` ready octets, returning how
+  /// many octets were consumed and whether the receive half ended by it.
+  ///
+  /// [`Consumed::ended`] counts as the end of the receive half and is reported
+  /// once; calling `consume(stream, 0)` takes an end that carries no unread
+  /// octets.
+  pub(crate) fn consume(&mut self, stream: StreamId, n: usize) -> Consumed {
     let Some(place) = self.stores.find(stream, self.is_client) else {
-      return 0;
+      return Consumed::ZERO;
     };
     let Some((_, s)) = self.stores.get_mut(place) else {
-      return 0;
+      return Consumed::ZERO;
     };
     if s.recv_ended || s.stopped_locally || s.peer_reset {
-      return 0;
+      return Consumed::ZERO;
     }
     let avail = usize::try_from(s.recv.ready.saturating_sub(s.recv.read)).unwrap_or(usize::MAX);
     let take = n.min(avail);
@@ -582,7 +599,7 @@ impl<B, A: Allocator> Streams<B, A> {
     if at_end {
       self.finish_stream_recv(place);
     }
-    take
+    Consumed::new(take, at_end)
   }
 
   pub(crate) fn read_crypto(&self, level: Level) -> Option<CryptoPiece<'_>> {

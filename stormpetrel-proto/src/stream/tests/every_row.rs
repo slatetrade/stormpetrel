@@ -12,7 +12,10 @@ use crate::{
   recovery::{Fate, Recovery, Sent},
   stream::{
     Streams,
-    types::{CryptoError, DatagramError, Item, Level, OpenError, SendError, StreamEvent, StreamId},
+    types::{
+      Consumed, CryptoError, DatagramError, Item, Level, OpenError, SendError, StreamEvent,
+      StreamId,
+    },
   },
   time::Time,
 };
@@ -665,7 +668,9 @@ fn mistake_06_no_credit_for_untaken_octets() {
   assert_eq!(s.conn_recv_max_data(), 4_096);
   assert!(!s.has_control());
   // Once caller consumes 500, credit advances by exactly 500.
-  assert_eq!(s.consume(sid, 500), 500);
+  let c = s.consume(sid, 500);
+  assert_eq!(c.octets(), 500);
+  assert!(!c.ended());
   assert_eq!(s.conn_recv_consumed(), 500);
   assert_eq!(s.conn_recv_max_data(), 4_596);
   assert!(s.has_control());
@@ -1690,4 +1695,111 @@ fn reset_stream_after_stopped_recv_ended_validates_final_size_and_emits_no_event
   assert!(s.poll_event().is_none());
   #[cfg(feature = "simulation")]
   s.check().unwrap();
+}
+
+#[test]
+fn consume_reports_receive_end_without_re_reading_and_takes_empty_end() {
+  // Case A: 100 octets shown and left -> FIN alone arrives -> consume(100) ends
+  // the receive half and reports ended() once.
+  let limits = Limits::new().with_max_peer_bidi_streams(4);
+  let mut s: Streams<Vec<u8>, Global> = Streams::with_reserved(false, limits, Global).unwrap();
+  let sid = StreamId::from_parts(0, true, StreamDir::Bidi).unwrap();
+  s.receive(
+    &StreamFrame::new(sid.get(), 0, &[0x11; 100], false).unwrap(),
+    |p| {
+      assert_eq!(p.octets.len(), 100);
+      assert!(!p.end);
+      0
+    },
+  )
+  .unwrap();
+  let p = s.read(sid).unwrap();
+  assert_eq!(p.octets.len(), 100);
+  assert!(!p.end);
+
+  let mut calls = 0usize;
+  s.receive(
+    &StreamFrame::new(sid.get(), 100, &[], true).unwrap(),
+    |_| {
+      calls += 1;
+      0
+    },
+  )
+  .unwrap();
+  assert_eq!(calls, 0);
+
+  let c = s.consume(sid, 100);
+  assert_eq!(c.octets(), 100);
+  assert!(c.ended());
+  assert!(s.read(sid).is_none());
+  assert_eq!(s.consume(sid, 0), Consumed::ZERO);
+
+  // Case B: 5,000 octets + FIN buffered across two 4 KiB blocks -> read() only
+  // shows the first 4,096 with end == false -> consume(5_000) takes all 5,000
+  // and reports ended() == true once.
+  let sid2 = StreamId::from_parts(1, true, StreamDir::Bidi).unwrap();
+  s.receive(
+    &StreamFrame::new(sid2.get(), 0, &[0x22; 5_000], true).unwrap(),
+    |_| 0,
+  )
+  .unwrap();
+  let p2 = s.read(sid2).unwrap();
+  assert_eq!(p2.octets.len(), 4_096);
+  assert!(!p2.end);
+  let c2 = s.consume(sid2, 5_000);
+  assert_eq!(c2.octets(), 5_000);
+  assert!(c2.ended());
+  assert!(s.read(sid2).is_none());
+  assert_eq!(s.consume(sid2, 0), Consumed::ZERO);
+
+  // Case C: out-of-order FIN behind a gap, then gap closed leaving octets
+  // unread; consuming the octets ends the receive half once.
+  let sid3 = StreamId::from_parts(2, true, StreamDir::Bidi).unwrap();
+  s.receive(
+    &StreamFrame::new(sid3.get(), 0, &[0x33; 10], false).unwrap(),
+    |_| 0,
+  )
+  .unwrap();
+  assert_eq!(s.consume(sid3, 10), Consumed::new(10, false));
+  let sid4 = StreamId::from_parts(3, true, StreamDir::Bidi).unwrap();
+  s.receive(&StreamFrame::new(sid4.get(), 10, &[], true).unwrap(), |_| 0)
+    .unwrap();
+  s.receive(
+    &StreamFrame::new(sid4.get(), 0, &[0x44; 10], false).unwrap(),
+    |p| {
+      assert_eq!(p.octets.len(), 10);
+      assert!(p.end);
+      0
+    },
+  )
+  .unwrap();
+  assert_eq!(s.consume(sid4, 10), Consumed::new(10, true));
+  assert_eq!(s.consume(sid4, 0), Consumed::ZERO);
+
+  // Empty FIN arriving while unread octets are buffered at offset 10..14.
+  s.receive(
+    &StreamFrame::new(sid3.get(), 10, &[0x55; 4], false).unwrap(),
+    |_| 0,
+  )
+  .unwrap();
+  s.receive(&StreamFrame::new(sid3.get(), 14, &[], true).unwrap(), |_| 0)
+    .unwrap();
+  assert_eq!(s.consume(sid3, 4), Consumed::new(4, true));
+  assert_eq!(s.consume(sid3, 0), Consumed::ZERO);
+
+  // Case D: partial consume reports ended() == false, final consume reports
+  // ended() == true once, and consume(0) before end returns Consumed::ZERO.
+  let mut s2: Streams<Vec<u8>, Global> = Streams::with_reserved(false, limits, Global).unwrap();
+  let sid5 = StreamId::from_parts(0, true, StreamDir::Uni).unwrap();
+  s2.receive(
+    &StreamFrame::new(sid5.get(), 0, &[0x66; 8], false).unwrap(),
+    |_| 0,
+  )
+  .unwrap();
+  assert_eq!(s2.consume(sid5, 0), Consumed::ZERO);
+  s2.receive(&StreamFrame::new(sid5.get(), 8, &[], true).unwrap(), |_| 0)
+    .unwrap();
+  assert_eq!(s2.consume(sid5, 4), Consumed::new(4, false));
+  assert_eq!(s2.consume(sid5, 4), Consumed::new(4, true));
+  assert_eq!(s2.consume(sid5, 0), Consumed::ZERO);
 }

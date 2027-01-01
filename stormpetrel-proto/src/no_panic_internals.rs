@@ -300,7 +300,10 @@ pub fn streams_receive(
         if let Some(piece) = s.0.read(id) {
           acc = acc.wrapping_add(piece.octets.len() as u64);
         }
-        acc = acc.wrapping_add(s.0.consume(id, take_cap) as u64);
+        let consumed = s.0.consume(id, take_cap);
+        acc = acc
+          .wrapping_add(consumed.octets() as u64)
+          .wrapping_add(u64::from(consumed.ended()));
       }
     }
     Frame::Crypto(cf) => {

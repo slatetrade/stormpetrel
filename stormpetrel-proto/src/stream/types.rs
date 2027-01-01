@@ -444,6 +444,44 @@ impl PeerLimits {
   }
 }
 
+/// Outcome of `Streams::consume`.
+///
+/// [`ended`](Self::ended) counts as the end of the receive half and is
+/// reported at most once; `consume(stream, 0)` takes an end that carries no
+/// unread octets.
+#[cfg(any(feature = "alloc", feature = "std"))]
+#[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Default)]
+pub(crate) struct Consumed {
+  octets: usize,
+  ended: bool,
+}
+
+#[cfg(any(feature = "alloc", feature = "std"))]
+impl Consumed {
+  pub(crate) const ZERO: Self = Self {
+    octets: 0,
+    ended: false,
+  };
+
+  #[inline]
+  pub(crate) const fn new(octets: usize, ended: bool) -> Self {
+    Self { octets, ended }
+  }
+
+  /// Number of octets actually consumed from the receive buffer.
+  #[inline]
+  pub(crate) const fn octets(self) -> usize {
+    self.octets
+  }
+
+  /// Returns `true` if consuming these octets ended the receive half
+  /// (reported once; subsequent calls return `false`).
+  #[inline]
+  pub(crate) const fn ended(self) -> bool {
+    self.ended
+  }
+}
+
 /// Contiguous inbound slice handed to the caller by `receive` or `read`.
 #[cfg(any(feature = "alloc", feature = "std"))]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]

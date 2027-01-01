@@ -13,8 +13,8 @@
 # A limit is raised only with the reason written beside it.
 
 [ratios]
-quic_long_header = 0.4350
-quic_short_header = 0.3206
-quic_coalesced_3 = 0.3764
-quic_params_read = 0.9757
-quic_params_write = 1.1540
+quic_long_header = 0.3299
+quic_short_header = 0.1467
+quic_coalesced_3 = 0.1405
+quic_params_read = 0.7178
+quic_params_write = 0.7440

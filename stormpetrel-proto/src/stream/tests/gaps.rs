@@ -132,7 +132,7 @@ fn peer_limits_from_transport_params_and_all_seven_monotonicity_checks() {
     .unwrap()
     .with_initial_max_streams_uni(7)
     .unwrap()
-    .with_max_datagram_frame_size(1_200)
+    .with_max_datagram_frame_size(Some(1_200))
     .unwrap();
   let pl = PeerLimits::from_transport_params(&tp);
   assert_eq!(pl.initial_max_data, 10_000);

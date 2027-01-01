@@ -14,7 +14,7 @@ use crate::{
 
 use super::{
   super::{
-    Fate, INITIAL_DATAGRAM, INITIAL_RTT, Owed, Recovery, Room, Sent, View,
+    Fate, INITIAL_DATAGRAM, INITIAL_RTT, Owed, Recovery, Sent, View,
     congestion::{initial_window, min_window},
     pace::Pacer,
   },

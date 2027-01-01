@@ -92,6 +92,77 @@ pub fn exercise_q2_in<A: Allocator + Clone>(alloc: A) -> Result<usize, &'static 
   Ok(bound)
 }
 
+/// Exercises full 16-octet-item recovery rings across all three spaces over
+/// `alloc`, returning `(recovery_bound_16, recovery_bound_12, max_memory)`.
+pub fn exercise_16b_full_rings_in<A: Allocator + Clone>(
+  alloc: A,
+) -> Result<(usize, usize, usize), &'static str> {
+  let limits = Limits::new()
+    .with_max_packets_in_flight(64)
+    .with_max_items(256);
+  let bound_16 = limits.recovery_memory::<[u8; 16]>().octets();
+  let bound_12 = limits.recovery_memory::<Item>().octets();
+  let max_mem = limits.max_memory().octets();
+
+  let mut rec = Recovery::<[u8; 16], A>::with_reserved(true, limits, alloc)
+    .map_err(|_| "with_reserved failed for 16-octet item rings")?;
+
+  for space in Space::ALL {
+    let pkt_cap = if space == Space::Data {
+      limits.max_packets_in_flight()
+    } else {
+      limits.handshake_packet_cap()
+    };
+    let item_cap = if space == Space::Data {
+      limits.data_item_cap()
+    } else {
+      limits.handshake_item_cap()
+    };
+    let per_pkt = (item_cap.checked_div(pkt_cap).unwrap_or(1)).min(255);
+    for idx in 0..pkt_cap {
+      for k in 0..per_pkt {
+        let payload = [
+          (idx & 0xff) as u8,
+          (k & 0xff) as u8,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+        ];
+        if !rec.item(space, payload) {
+          return Err("full-ring item reservation failed unexpectedly");
+        }
+      }
+      let _ = rec.sent(
+        Time::from_nanos((idx as u64).saturating_mul(MS)),
+        space,
+        Sent {
+          size: 1_200,
+          eliciting: true,
+          padded: false,
+          ecn: false,
+          path_probe: false,
+        },
+      );
+    }
+  }
+  #[cfg(feature = "simulation")]
+  if rec.check().is_err() {
+    return Err("Recovery::check failed on full 16-octet item rings");
+  }
+  Ok((bound_16, bound_12, max_mem))
+}
+
 /// Runs a full Q3 stream, CRYPTO, flow-control, retransmission, and datagram
 /// lifecycle over `alloc` (both pre-reserved via `with_reserved` and lazily
 /// growing via `new_in`), without touching the global allocator.

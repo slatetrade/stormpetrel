@@ -97,11 +97,19 @@ fn defaults_and_builders() {
 #[test]
 fn max_memory_counts_recovery_and_streams() {
   let limits = Limits::new();
-  let rec = limits.recovery_memory::<crate::stream::types::Item>();
+  let rec = limits.recovery_memory::<[u8; crate::limits::MAX_ITEM_BYTES]>();
   assert_eq!(rec.pieces(), 6);
   let total = limits.max_memory();
   let expected = crate::stream::streams_memory::<[usize; 4]>(&limits, rec);
   assert_eq!(total, expected);
   assert!(total.octets() > rec.octets());
   assert!(total.pieces() > rec.pieces());
+
+  // 16-octet recovery item rings strictly exceed a 12-octet estimate.
+  let small_rec = limits.recovery_memory::<crate::stream::types::Item>();
+  let small_total = crate::stream::streams_memory::<[usize; 4]>(&limits, small_rec);
+  assert!(
+    total.octets() > small_total.octets() + 100_000,
+    "max_memory must count 16-octet recovery items, not 12-octet items"
+  );
 }

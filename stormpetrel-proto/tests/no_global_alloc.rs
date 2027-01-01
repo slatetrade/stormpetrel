@@ -188,6 +188,42 @@ mod gate {
       "arena allocator was never invoked for Q3 (test would be vacuous)"
     );
     assert!(bound_q3 > 0 && cursor.get() <= ARENA_BYTES);
+
+    // Reset arena cursor and verify full 16-octet-item recovery rings fit within
+    // `max_memory()` and strictly exceed a 12-octet item estimate.
+    cursor.set(0);
+    allocs.set(0);
+    GLOBAL_ALLOC_CALLS.store(0, Ordering::SeqCst);
+    COUNTING_THIS_THREAD.with(|flag| flag.set(true));
+    COUNTING_ENABLED.store(true, Ordering::SeqCst);
+
+    let res_16 = stormpetrel_proto::__alloc_gate::exercise_16b_full_rings_in(arena);
+
+    COUNTING_ENABLED.store(false, Ordering::SeqCst);
+    COUNTING_THIS_THREAD.with(|flag| flag.set(false));
+    let global_calls_16 = GLOBAL_ALLOC_CALLS.load(Ordering::SeqCst);
+
+    let (bound_16, bound_12, max_mem) = res_16.expect("16-octet full-ring exercise succeeded");
+    assert_eq!(global_calls_16, 0);
+    assert_eq!(allocs.get(), 6);
+    assert!(
+      cursor.get() <= bound_16,
+      "actual {} exceeded 16-octet recovery_memory {}",
+      cursor.get(),
+      bound_16
+    );
+    assert!(
+      cursor.get() <= max_mem,
+      "actual {} exceeded max_memory {}",
+      cursor.get(),
+      max_mem
+    );
+    assert!(
+      cursor.get() > bound_12,
+      "actual {} must exceed 12-octet estimate {}",
+      cursor.get(),
+      bound_12
+    );
   }
 
   #[test]

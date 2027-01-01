@@ -210,7 +210,7 @@ fn simulate(alg: CongestionAlgorithm, line: LineSpec, seed: u64) -> f64 {
           }
           if rx.should_ack(now) {
             let mut buf = [0u8; 256];
-            if let Some((len, _)) = rx.write(now, 256, &mut buf) {
+            if let Some((len, _)) = rx.write(now, 256, 0, &mut buf) {
               late_gen += 1;
               push(
                 now_ns + one_way_ns,
@@ -228,7 +228,7 @@ fn simulate(alg: CongestionAlgorithm, line: LineSpec, seed: u64) -> f64 {
       Ev::LateAck(tag) => {
         if tag == late_gen && rx.should_ack(now) {
           let mut buf = [0u8; 256];
-          if let Some((len, _)) = rx.write(now, 256, &mut buf) {
+          if let Some((len, _)) = rx.write(now, 256, 0, &mut buf) {
             push(
               now_ns + one_way_ns,
               Ev::Ack(buf[..len].to_vec()),
@@ -737,7 +737,7 @@ fn run_cubic_line(
           delivered += 1;
           if rx.should_ack(now) || phase == 1 {
             let mut buf = [0u8; 256];
-            if let Some((len, _)) = rx.write(now, 256, &mut buf) {
+            if let Some((len, _)) = rx.write(now, 256, 0, &mut buf) {
               let mut at = t + owd_ns;
               if bunch_ns > 0 {
                 at = at.div_ceil(bunch_ns) * bunch_ns;

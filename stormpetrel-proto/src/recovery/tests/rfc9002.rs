@@ -24,7 +24,7 @@ use crate::{
 };
 
 use super::{
-  super::{Fate, INITIAL_DATAGRAM, Recovery, Sent, View},
+  super::{Fate, INITIAL_DATAGRAM, Recovery, Room, Sent, View},
   MS, Rng, US, decode_ack_buf, encode_ack_buf, ranges_from_numbers,
 };
 
@@ -131,6 +131,10 @@ struct Rfc9002Model {
   prev_most_in_flight: u64,
   window_limited: bool,
   prev_window_limited: bool,
+  paced: bool,
+  prev_paced: bool,
+  dry: bool,
+  prev_dry: bool,
   cap_pkts: [usize; 3],
 }
 
@@ -165,6 +169,10 @@ impl Rfc9002Model {
       prev_most_in_flight: 0,
       window_limited: false,
       prev_window_limited: false,
+      paced: false,
+      prev_paced: false,
+      dry: false,
+      prev_dry: false,
       cap_pkts: [
         limits.handshake_packet_cap(),
         limits.handshake_packet_cap(),
@@ -211,6 +219,10 @@ impl Rfc9002Model {
         self.most_in_flight = 0;
         self.prev_window_limited = self.window_limited;
         self.window_limited = false;
+        self.prev_paced = self.paced;
+        self.paced = false;
+        self.prev_dry = self.dry;
+        self.dry = false;
       }
       self.most_in_flight = self.most_in_flight.max(self.in_flight);
       if self.in_flight.saturating_add(INITIAL_DATAGRAM) > self.cwnd_bc {
@@ -423,11 +435,13 @@ impl Rfc9002Model {
       if p.in_flight {
         self.in_flight -= p.size;
         let used = self.most_in_flight.max(self.prev_most_in_flight);
-        let underused = if self.cwnd_bc < self.ssthresh_bc {
-          self.cwnd_bc >= used.saturating_mul(2)
-        } else {
-          !(self.window_limited || self.prev_window_limited)
-        };
+        let paced_used = (self.paced || self.prev_paced) && !(self.dry || self.prev_dry);
+        let underused = !paced_used
+          && if self.cwnd_bc < self.ssthresh_bc {
+            self.cwnd_bc >= used.saturating_mul(2)
+          } else {
+            !(self.window_limited || self.prev_window_limited)
+          };
         if !underused && !self.recovery_start.is_some_and(|s| p.sent_ns <= s) {
           if self.cwnd < self.ssthresh {
             self.cwnd += p.size as f64;
@@ -628,6 +642,13 @@ fn recovery_matches_rfc9002_model_over_10_000_histories() {
 
       let roll = rng.range(100);
       if roll < 48 {
+        if rng.chance(0.35) {
+          match rec.room(Time::from_nanos(now_ns), space, confirmed) {
+            Room::Full => model.dry = true,
+            Room::Pace(_) => model.paced = true,
+            Room::Window | Room::Octets(_) => {}
+          }
+        }
         let eliciting = rng.chance(0.85);
         let info = Sent {
           size: if eliciting { 1200 } else { 40 },
@@ -655,6 +676,9 @@ fn recovery_matches_rfc9002_model_over_10_000_histories() {
         let mod_pn = model.sent(now_ns as f64, space, info, eliciting);
         assert_eq!(got_pn, mod_pn);
         sent_nums[space.index()].push(got_pn);
+      } else if roll < 52 {
+        rec.idle();
+        model.dry = true;
       } else if roll < 86 {
         let pool = &sent_nums[space.index()];
         if pool.is_empty() {

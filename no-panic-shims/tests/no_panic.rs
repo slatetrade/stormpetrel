@@ -761,7 +761,7 @@ fn recovery_and_received_are_panic_free() {
       black_box(10_000_000),
       black_box(0),
       black_box(1),
-      black_box(0b011),
+      black_box(0b01_101_011),
       black_box(64),
       black_box(out.as_mut_slice()),
     ) > 0
@@ -827,15 +827,17 @@ fn recovery_and_received_are_panic_free() {
       black_box(true),
     ) > 0
   );
-  assert!(
-    shim_recovery_lifecycle(
-      black_box(&mut rec),
-      black_box(2),
-      black_box(1_452),
-      black_box(25),
-      black_box(0),
-    ) > 0
-  );
+  for mode in [0u8, 3, 4, 5, 6] {
+    assert!(
+      shim_recovery_lifecycle(
+        black_box(&mut rec),
+        black_box(2),
+        black_box(1_452),
+        black_box(25),
+        black_box(mode),
+      ) > 0
+    );
+  }
 }
 
 // ── streams, flow control & datagrams ────────────────────────────────────────

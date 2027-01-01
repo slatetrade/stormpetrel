@@ -476,3 +476,41 @@ fn simulation_check_detects_corrupted_received_state() {
     "settled past unsent must fail check()"
   );
 }
+
+#[test]
+fn evicted_33rd_range_keeps_settled_and_unsent_at_or_above_floor() {
+  let t0 = Time::from_nanos(10_000_000);
+  let mut rx = Received::new(Space::Data);
+  for k in 1..=32u64 {
+    assert!(rx.insert(t0, 2 * k, true, EcnCodepoint::NotEct));
+  }
+  let mut buf = [0u8; 256];
+  let (_, largest) = rx.write(t0, 256, &mut buf).unwrap();
+  assert_eq!(largest, 64);
+  rx.ack_acked(64);
+  assert_eq!(rx.settled(), 65);
+  assert!(rx.write(t0, 256, &mut buf).is_none());
+
+  // Late packet 0 is dropped as the 33rd lowest singleton: floor advances to 1,
+  // settled stays 65, and already-settled ranges are not re-acknowledged.
+  assert!(rx.insert(t0, 0, false, EcnCodepoint::NotEct));
+  assert_eq!(rx.floor(), 1);
+  assert_eq!(rx.settled(), 65);
+  assert!(rx.write(t0, 256, &mut buf).is_none());
+  #[cfg(feature = "simulation")]
+  rx.check().unwrap();
+
+  // Evicting the lowest stored range raises settled and unsent to floor.
+  let mut rx2 = Received::new(Space::Data);
+  for k in 0..32u64 {
+    assert!(rx2.insert(t0, 2 * k, false, EcnCodepoint::NotEct));
+  }
+  assert_eq!(rx2.floor(), 0);
+  assert_eq!(rx2.settled(), 0);
+  assert!(rx2.insert(t0, 64, false, EcnCodepoint::NotEct));
+  assert_eq!(rx2.floor(), 1);
+  assert!(rx2.settled() >= rx2.floor());
+  assert!(rx2.unsent >= rx2.floor());
+  #[cfg(feature = "simulation")]
+  rx2.check().unwrap();
+}

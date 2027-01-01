@@ -18,3 +18,4 @@ Initial release of the `stormpetrel-proto` QUIC wire codec (`no_std`, no-alloc c
 - Frame decoding, validation, classification, and encoding for all RFC 9000 §19 frames and RFC 9221 `DATAGRAM` frames, with `PADDING` run merging and an infallible descending `ACK` range iterator.
 - Transport parameter decoding and encoding for all RFC 9000 §18.2 parameters and RFC 9221 `max_datagram_frame_size`, with allocation-free duplicate rejection, role validation, seeded ordering, and reserved parameter emission (RFC 9000 §7.4, §18).
 - Transport error codes including `CRYPTO_ERROR` (`0x0100..=0x01ff`) (RFC 9000 §20.1).
+- Early connection vocabulary types (`Limits`, `CongestionAlgorithm`, `Time`, `NoMemory`, and `Reserved` via `Limits::max_memory` when `alloc` or `std` is enabled) and the optional `simulation` feature (`simulation::{Broken, MARKS}`, exempt from semver); nothing public accepts them yet in 0.0.1.

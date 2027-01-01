@@ -602,10 +602,12 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.congestion.reset(self.datagram);
     self.pace.reset(self.datagram);
     self.undo.clear();
-    self.by_time = false;
-    self.k = 0;
-    self.k_from = 0;
-    self.calm = 0;
+    if self.by_time {
+      self.by_time = false;
+      self.k = 0;
+      self.k_from = 0;
+      self.calm = 0;
+    }
   }
 
   /// Returns the number of Application Data packets declared lost and later
@@ -1157,9 +1159,10 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       let mut cur_range = ranges.next();
 
       for idx in (0..end).rev() {
-        let Some(&pkt) = sp.packets.get(idx) else {
+        let Some(slot) = sp.packets.get_mut(idx) else {
           break;
         };
+        let pkt = *slot;
         if pkt.has(FLAG_SETTLED) {
           continue;
         }
@@ -1179,9 +1182,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
           }
         }
         if cur_range.is_some_and(|r| pkt.number <= r.largest()) {
-          if let Some(slot) = sp.packets.get_mut(idx) {
-            slot.flags |= FLAG_JUST_ACKED;
-          }
+          slot.flags |= FLAG_JUST_ACKED;
           any_record_acked = true;
           if pkt.has(FLAG_ELICITING) {
             any_eliciting_acked = true;
@@ -1199,13 +1200,11 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
           }
         } else if !by_time {
           if new_largest >= pkt.number.saturating_add(PACKET_THRESHOLD) {
-            if let Some(slot) = sp.packets.get_mut(idx) {
-              slot.flags |= FLAG_JUST_LOST;
-            }
+            slot.flags |= FLAG_JUST_LOST;
             any_lost = true;
             pkt_threshold_lost = true;
-          } else if let Some(slot) = waiting.get_mut(waiting_len) {
-            *slot = idx;
+          } else if let Some(w_slot) = waiting.get_mut(waiting_len) {
+            *w_slot = idx;
             waiting_len = waiting_len.saturating_add(1);
           }
         }

@@ -344,6 +344,14 @@ impl Undo {
   /// Clears all tracked lost bits and any saved controller snapshot.
   #[inline]
   pub(super) fn clear(&mut self) {
+    if self.active != 0 || self.kept.is_some() {
+      self.clear_active();
+    }
+  }
+
+  #[cold]
+  #[inline(never)]
+  fn clear_active(&mut self) {
     self.words = [Word::EMPTY; UNDO_WORDS];
     self.first = 0;
     self.active = 0;

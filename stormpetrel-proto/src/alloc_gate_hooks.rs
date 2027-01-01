@@ -179,7 +179,7 @@ fn drive_streams<A: Allocator>(
 
   let peer_uni =
     StreamId::from_parts(0, !is_client, StreamDir::Uni).ok_or("peer uni stream id invalid")?;
-  st.make_room_peer_stream(peer_uni)
+  st.make_room_peer_stream(&mut needed, peer_uni)
     .map_err(|_| "make_room_peer_stream failed")?;
   let rst = ResetStreamFrame::new(peer_uni.get(), 1, 64).map_err(|_| "reset frame")?;
   st.handle_reset_stream(&rst)

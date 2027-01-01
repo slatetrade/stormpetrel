@@ -127,22 +127,22 @@ fn deliver_with_make_room(
       }
       Frame::ResetStream(rf) => {
         dst
-          .make_room_peer_stream(StreamId::new(rf.stream_id()).unwrap())
+          .make_room_peer_stream(&mut needed, StreamId::new(rf.stream_id()).unwrap())
           .unwrap();
       }
       Frame::StopSending(ss) => {
         dst
-          .make_room_peer_stream(StreamId::new(ss.stream_id()).unwrap())
+          .make_room_peer_stream(&mut needed, StreamId::new(ss.stream_id()).unwrap())
           .unwrap();
       }
       Frame::MaxStreamData(msd) => {
         dst
-          .make_room_peer_stream(StreamId::new(msd.stream_id()).unwrap())
+          .make_room_peer_stream(&mut needed, StreamId::new(msd.stream_id()).unwrap())
           .unwrap();
       }
       Frame::StreamDataBlocked(sdb) => {
         dst
-          .make_room_peer_stream(StreamId::new(sdb.stream_id()).unwrap())
+          .make_room_peer_stream(&mut needed, StreamId::new(sdb.stream_id()).unwrap())
           .unwrap();
       }
       _ => {}

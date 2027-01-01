@@ -2148,7 +2148,8 @@ fn receive_without_room_for_octets_returns_internal_error() {
   let sid = StreamId::from_parts(0, true, StreamDir::Bidi).unwrap();
 
   // Room made for the stream slot alone, not for buffered octets.
-  s.make_room_peer_stream(sid).unwrap();
+  let mut needed = Needed::default();
+  s.make_room_peer_stream(&mut needed, sid).unwrap();
   let err = s
     .receive(
       &StreamFrame::new(sid.get(), 0, &[0xaa; 1_000], false).unwrap(),

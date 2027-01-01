@@ -429,6 +429,41 @@ fn ci_028_zero_length_peer_cid_reusable_and_never_retires() {
 }
 
 #[test]
+fn the_token_beside_an_empty_id_is_kept() {
+  // Server peer CID starts empty; set_first_token keeps the token and check allows it.
+  let mut ids = Ids::new(cid(1), ConnectionId::EMPTY);
+  assert_eq!(ids.token(0), None);
+  ids.set_first_token(tok(100));
+  assert_eq!(ids.token(0), Some(tok(100)));
+  assert_eq!(ids.take(), Some(0));
+  assert_eq!(ids.token(0), Some(tok(100)));
+  check_ok(&ids);
+
+  // Client switches peer seq 0 to empty via set_first, then learns the reset token.
+  let mut client = Ids::new(cid(2), cid(99));
+  client.set_first(ConnectionId::EMPTY);
+  assert_eq!(client.token(0), None);
+  client.set_first_token(tok(200));
+  assert_eq!(client.token(0), Some(tok(200)));
+  check_ok(&client);
+
+  // set_first still clears any token that was stored before it (both to empty and non-empty).
+  let mut cleared_empty = Ids::new(cid(3), cid(88));
+  cleared_empty.set_first_token(tok(300));
+  assert_eq!(cleared_empty.token(0), Some(tok(300)));
+  cleared_empty.set_first(ConnectionId::EMPTY);
+  assert_eq!(cleared_empty.token(0), None);
+  check_ok(&cleared_empty);
+
+  let mut cleared_non_empty = Ids::new(cid(4), cid(88));
+  cleared_non_empty.set_first_token(tok(301));
+  assert_eq!(cleared_non_empty.token(0), Some(tok(301)));
+  cleared_non_empty.set_first(cid(77));
+  assert_eq!(cleared_non_empty.token(0), None);
+  check_ok(&cleared_non_empty);
+}
+
+#[test]
 fn preferred_address_registers_seq_1_and_detects_conflicts() {
   let mut ids = Ids::new(cid(1), cid(100));
   ids.set_first_token(tok(100));
@@ -811,9 +846,6 @@ impl SecondModel {
   }
 
   fn set_first_token(&mut self, token: ResetToken) {
-    if self.peer_empty {
-      return;
-    }
     if let Some(entry) = self.theirs.get_mut(&0) {
       entry.1 = Some(token);
     }
@@ -906,8 +938,8 @@ impl SecondModel {
   }
 
   fn token(&self, number: u64) -> Option<ResetToken> {
-    self.theirs.get(&number).and_then(|&(c, t, st)| {
-      if st != ModelPeerState::Unused && !c.is_empty() {
+    self.theirs.get(&number).and_then(|&(_, t, st)| {
+      if st != ModelPeerState::Unused {
         t
       } else {
         None

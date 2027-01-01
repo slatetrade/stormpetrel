@@ -376,17 +376,15 @@ impl Ids {
   }
 
   /// Updates the peer's sequence number `0` connection ID (from a Retry or the
-  /// first Initial packet that opened).
+  /// first Initial packet that opened), clearing any prior reset token.
   pub(crate) fn set_first(&mut self, id: ConnectionId) {
     debug_assert!(self.only_first_peer_in_use());
     self.peer_empty = id.is_empty();
     for slot in &mut self.theirs {
       if slot.state != PeerState::Empty && slot.number == 0 {
         slot.id = id;
-        if self.peer_empty {
-          slot.has_token = false;
-          slot.token = ResetToken::new([0u8; 16]);
-        }
+        slot.has_token = false;
+        slot.token = ResetToken::new([0u8; 16]);
         return;
       }
     }
@@ -396,9 +394,6 @@ impl Ids {
   /// parameters for the peer's sequence number `0` connection ID.
   pub(crate) fn set_first_token(&mut self, token: ResetToken) {
     debug_assert!(self.only_first_peer_in_use());
-    if self.peer_empty {
-      return;
-    }
     for slot in &mut self.theirs {
       if slot.state != PeerState::Empty && slot.number == 0 {
         slot.token = token;
@@ -561,14 +556,13 @@ impl Ids {
   }
 
   /// Returns the stateless reset token for `number` if that peer connection ID
-  /// is currently in use (`InUse` or `AskedBack`), non-empty, and has a token
+  /// is currently in use (`InUse` or `AskedBack`) and has a token
   /// (RFC 9000 §10.3.1).
   pub(crate) fn token(&self, number: u64) -> Option<ResetToken> {
     for slot in &self.theirs {
       if matches!(slot.state, PeerState::InUse | PeerState::AskedBack)
         && slot.number == number
         && slot.has_token
-        && !slot.id.is_empty()
       {
         return Some(slot.token);
       }
@@ -925,7 +919,7 @@ impl Ids {
         return Err(Broken::new("ids: live peer number not marked seen"));
       }
       if self.peer_empty {
-        if a.number != 0 || !a.id.is_empty() || a.state != PeerState::InUse || a.has_token {
+        if a.number != 0 || !a.id.is_empty() || a.state != PeerState::InUse {
           return Err(Broken::new("ids: inconsistent empty peer CID state"));
         }
       } else {

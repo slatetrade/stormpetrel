@@ -326,11 +326,11 @@ impl Sim {
     if probe {
       let waits = !side.wait[sp.index()].is_empty() || (sp == Space::Data && side.bulk > 0);
       let mut stolen = Vec::new();
-      side.rec.probe(sp, waits, |frag, fate| {
+      assert!(side.rec.probe(sp, waits, |frag, fate| {
         if fate == Fate::Lost {
           stolen.push(frag);
         }
-      });
+      }));
       for f in stolen {
         side.enqueue(now, sp, f);
       }

@@ -52,6 +52,29 @@ fn a_full_wrapped_ring_does_not_rotate_when_asked() {
   for i in 0..8u32 {
     assert_eq!(ring.get(i as usize), Some(&(i + 3)));
   }
+
+  // pop_back unwinds wrapped tail items cleanly and resets head when empty.
+  for expected in (3..11u32).rev() {
+    assert_eq!(ring.pop_back(), Some(expected));
+  }
+  assert_eq!(ring.pop_back(), None);
+  assert!(ring.is_empty());
+  assert_eq!(ring.head, 0);
+
+  // Pre-reserved ring keeps backing storage across release(); lazy ring frees it.
+  ring.release();
+  assert_eq!(ring.capacity(), 8);
+
+  let mut lazy = Ring::new_in(8, Global);
+  assert!(lazy.has_places(4));
+  assert!(lazy.push_back(42u32));
+  assert!(lazy.capacity() >= 4);
+  lazy.release();
+  assert_eq!(lazy.len(), 0);
+  assert_eq!(lazy.capacity(), 0);
+  assert!(lazy.has_places(1));
+  assert!(lazy.push_back(7));
+  assert_eq!(lazy.pop_front(), Some(7));
 }
 
 #[derive(Debug, Clone)]

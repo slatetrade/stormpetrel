@@ -144,16 +144,16 @@ pub mod no_panic_internals;
 #[path = "fuzz_hooks.rs"]
 pub mod __fuzz;
 
-/// Internal benchmark hooks for workspace Callgrind measurements. Doc-hidden
-/// and exempt from semver.
-#[cfg(any(feature = "alloc", feature = "std"))]
+/// Internal benchmark hooks for workspace Callgrind measurements. Gated behind
+/// `__bench`, doc-hidden, and exempt from semver.
+#[cfg(all(feature = "__bench", any(feature = "alloc", feature = "std")))]
 #[doc(hidden)]
 #[path = "bench_hooks.rs"]
 pub mod __bench;
 
 /// Internal zero-global-allocation arena gate hooks for integration tests.
-/// Doc-hidden and exempt from semver.
-#[cfg(any(feature = "alloc", feature = "std"))]
+/// Gated behind `__alloc_gate`, doc-hidden, and exempt from semver.
+#[cfg(all(feature = "__alloc_gate", any(feature = "alloc", feature = "std")))]
 #[doc(hidden)]
 #[path = "alloc_gate_hooks.rs"]
 pub mod __alloc_gate;

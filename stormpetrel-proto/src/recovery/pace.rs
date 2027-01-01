@@ -51,6 +51,12 @@ impl Pacer {
     self.prev = None;
   }
 
+  #[cfg(test)]
+  #[inline]
+  pub(crate) const fn tokens(&self) -> u64 {
+    self.tokens
+  }
+
   /// Computes the bucket capacity in octets for `window`, `smoothed`, and `datagram`.
   #[inline]
   pub(crate) fn cap(window: u64, smoothed: Duration, datagram: u64) -> u64 {
@@ -70,8 +76,8 @@ impl Pacer {
   }
 
   /// Refills tokens up to the current capacity based on elapsed time since
-  /// `prev`. Leaves `prev` unchanged when elapsed time yields zero whole octets
-  /// so sub-octet credit accumulates across rapid calls.
+  /// `prev`. Advances `prev` only by the time taken by the whole octets added
+  /// (rounded up) so sub-octet credit accumulates across rapid calls.
   fn refill(&mut self, now: Time, window: u64, smoothed: Duration, datagram: u64) -> u64 {
     let cap = Self::cap(window, smoothed, datagram);
     let Some(prev) = self.prev else {
@@ -89,31 +95,43 @@ impl Pacer {
       return cap;
     }
     let smoothed_ns = smoothed.as_nanos();
-    let added = if smoothed_ns == 0 {
-      cap
-    } else {
-      let denom = smoothed_ns.saturating_mul(4);
-      match dt_ns
-        .checked_mul(u128::from(window))
-        .and_then(|v| v.checked_mul(5))
-      {
-        Some(num) => {
-          let q = num.checked_div(denom).unwrap_or(u128::from(cap));
-          u64::try_from(q).unwrap_or(cap)
-        }
-        None => cap,
+    if smoothed_ns == 0 {
+      self.tokens = cap;
+      self.prev = Some(now);
+      return cap;
+    }
+    let denom = smoothed_ns.saturating_mul(4);
+    let rate_num = u128::from(window).saturating_mul(5);
+    let added = match dt_ns.checked_mul(rate_num) {
+      Some(num) => {
+        let q = num.checked_div(denom).unwrap_or(u128::from(cap));
+        u64::try_from(q).unwrap_or(cap)
       }
+      None => cap,
     };
     if added > 0 {
-      self.tokens = self.tokens.saturating_add(added).min(cap);
-      self.prev = Some(now);
+      let next_tokens = self.tokens.saturating_add(added);
+      if next_tokens >= cap {
+        self.tokens = cap;
+        self.prev = Some(now);
+      } else {
+        self.tokens = next_tokens;
+        let used_ns = u128::from(added)
+          .checked_mul(denom)
+          .and_then(|num| num.checked_add(rate_num.saturating_sub(1)))
+          .and_then(|num| num.checked_div(rate_num))
+          .unwrap_or(dt_ns)
+          .min(dt_ns);
+        self.prev = Some(prev.saturating_add(duration_from_ns(used_ns)).min(now));
+      }
     }
     cap
   }
 
   /// Checks whether at least one datagram can be sent at `now`.
   ///
-  /// Returns `None` when tokens suffice, or `Some(until)` giving the next send
+  /// Returns `Ok(tokens)` giving the current bucket balance (at least
+  /// `datagram`) when sending is allowed, or `Err(until)` giving the next send
   /// time when the bucket is below one datagram.
   pub(crate) fn check(
     &mut self,
@@ -121,13 +139,13 @@ impl Pacer {
     window: u64,
     smoothed: Duration,
     datagram: u64,
-  ) -> Option<Time> {
+  ) -> Result<u64, Time> {
     let cap = self.refill(now, window, smoothed, datagram);
     if self.tokens >= datagram {
-      return None;
+      return Ok(self.tokens);
     }
     if smoothed < MIN_PACE_RTT {
-      return Some(now.saturating_add(COARSE_WAKE));
+      return Err(now.saturating_add(COARSE_WAKE));
     }
     let need = cap.saturating_sub(self.tokens);
     let denom = u128::from(window).saturating_mul(5);
@@ -145,7 +163,7 @@ impl Pacer {
         .max(1)
     };
     let wait = duration_from_ns(wait_ns);
-    Some(now.saturating_add(wait))
+    Err(now.saturating_add(wait))
   }
 
   /// Debits `size` octets for a packet counted toward the congestion window

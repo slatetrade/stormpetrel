@@ -10,7 +10,7 @@ publish = false
 autobenches = false
 
 [dependencies]
-stormpetrel-proto = { workspace = true, features = ["std"] }
+stormpetrel-proto = { workspace = true, features = ["std", "__bench"] }
 
 [[bench]]
 name = "peak_alloc"

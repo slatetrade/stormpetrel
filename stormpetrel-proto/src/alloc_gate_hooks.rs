@@ -264,9 +264,11 @@ fn drive_recovery<A: Allocator>(rec: &mut Recovery<u32, A>) -> Result<(), &'stat
       settled = settled.saturating_add(1);
     });
   }
-  rec.probe(Space::Data, false, |_, _| {
+  if !rec.probe(Space::Data, false, |_, _| {
     settled = settled.saturating_add(1);
-  });
+  }) {
+    return Err("probe reported no room on non-empty ring");
+  }
   rec.discard(Space::Data, |_, _| {
     settled = settled.saturating_add(1);
   });
@@ -280,4 +282,15 @@ fn drive_recovery<A: Allocator>(rec: &mut Recovery<u32, A>) -> Result<(), &'stat
     let _ = rec.marks();
   }
   Ok(())
+}
+
+/// Returns `true` when `Recovery::probe` reports `false` on an empty ring
+/// whose allocator refuses allocation.
+pub fn probe_refuses_when_empty_ring_oom<A: Allocator + Clone>(alloc: A) -> bool {
+  let mut rec = Recovery::<u32, A>::new_in(true, Limits::new(), alloc);
+  let mut settled = 0usize;
+  let ok = rec.probe(Space::Data, false, |_, _| {
+    settled = settled.saturating_add(1);
+  });
+  !ok && settled == 0 && rec.in_flight() == 0
 }

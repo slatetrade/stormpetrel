@@ -277,7 +277,7 @@ fn verify_sequence(client: bool, alg: CongestionAlgorithm, reserved: bool, ops: 
       Op::Idle => rec.idle(),
       Op::Probe { space, waits } => {
         let sp = space_of(space);
-        rec.probe(sp, waits, |id, _fate| {
+        let _ = rec.probe(sp, waits, |id, _fate| {
           on_settle(id, &mut live_items, &mut settled_items);
         });
       }

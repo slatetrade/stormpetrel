@@ -145,12 +145,23 @@ impl Congestion {
   }
 
   /// Returns the current slow-start threshold in octets.
-  #[cfg(test)]
   #[inline]
   pub(crate) const fn ssthresh(&self) -> u64 {
     match self {
       Self::Cubic(c) => c.ssthresh,
       Self::NewReno(r) => r.ssthresh,
+    }
+  }
+
+  /// Marks an acknowledged packet as unused for congestion-window growth
+  /// because recent bytes in flight stayed below the utilization gate
+  /// (RFC 9438 §4.6, §5.8).
+  #[inline]
+  pub(crate) fn on_unused_ack(&mut self, now: Time) {
+    if let Self::Cubic(c) = self
+      && c.idle_since.is_none()
+    {
+      c.idle_since = Some(now);
     }
   }
 

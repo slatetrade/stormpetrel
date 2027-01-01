@@ -445,8 +445,8 @@ impl Limits {
   }
 
   /// Returns the upper bound on heap memory required under these limits
-  /// (recovery rings plus stream stores, chunks, queues, receive blocks, and
-  /// datagram ring).
+  /// (recovery packet and item rings across all three packet number spaces plus
+  /// stream stores, chunks, queues, receive blocks, and datagram ring).
   #[cfg(any(feature = "alloc", feature = "std"))]
   #[cfg_attr(docsrs, doc(cfg(any(feature = "alloc", feature = "std"))))]
   #[inline]

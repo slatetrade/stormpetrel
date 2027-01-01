@@ -510,7 +510,8 @@ fn sec3_point2_ack_of_quiet_packet_alone_resets_pto_and_clears_quiet() {
   let _ = rec.sent(ms(10), Space::Data, pkt(40, false)); // pn 1 (quiet)
   let _ = rec.sent(ms(20), Space::Data, pkt(1200, true)); // pn 2
 
-  // First ACK covers pn 2 only: largest_acked rises to 2 while quiet (pn 1) stays open.
+  // First ACK covers pn 2 only: largest_acked rises to 2, pn 0 is declared lost
+  // immediately by time threshold, and quiet (pn 1) stays open.
   let b2 = encode_ack_buf(&[(2, 2)], None);
   rec
     .handle_ack(
@@ -522,12 +523,11 @@ fn sec3_point2_ack_of_quiet_packet_alone_resets_pto_and_clears_quiet() {
       |_, _| {},
     )
     .unwrap();
-  // Fire loss timer for pn 0 and then send pn 3 so PTO fires once (pto_count == 1).
+  assert_eq!(rec.in_flight(), 0);
+  // Send pn 3 and fire PTO once so pto_count == 1.
   let mut view = base_view(false, true);
   view.keys = [false, false, true];
   let _ = rec.sent(ms(50), Space::Data, pkt(1200, true)); // pn 3
-  let loss_due = rec.deadline(&view).unwrap();
-  let _ = rec.handle_deadline(loss_due, &view, |_, _| {});
   let pto_due = rec.deadline(&view).unwrap();
   let _ = rec.handle_deadline(pto_due, &view, |_, _| {});
   assert_eq!(rec.pto_count(), 1);

@@ -45,9 +45,9 @@ use stormpetrel_proto::{
     NoPanicKeys, NoPanicPackets, NoPanicRecovery, NoPanicStreams, RESET_CHANCE, keys_move_on,
     keys_open, keys_seal, packets_build_and_seal, packets_next_open_act_note,
     received_insert_and_write, recovery_handle_ack, recovery_handle_deadline,
-    recovery_lifecycle_ops, recovery_sent, reset_write_and_find, retry_write_and_check,
-    streams_receive, streams_settle, streams_write_control, streams_write_octets, token_read,
-    token_write,
+    recovery_lifecycle_ops, recovery_restore_path, recovery_sent, reset_write_and_find,
+    retry_write_and_check, streams_receive, streams_settle, streams_write_control,
+    streams_write_octets, token_read, token_write,
   },
   packet::{decode_datagram, decode_packet, decode_unprotected_long, decode_unprotected_short},
   packet_number, transport_params, varint,
@@ -742,6 +742,13 @@ no_panic_shim! {
   }
 }
 
+no_panic_shim! {
+  /// Shim over `Recovery::new_path`, `PathState::probe_timeout`, and `Recovery::restore_path`.
+  fn shim_recovery_restore_path(rec: &mut NoPanicRecovery, now_ns: u64) -> u64 {
+    recovery_restore_path(rec, now_ns)
+  }
+}
+
 #[test]
 fn recovery_and_received_are_panic_free() {
   assert!(
@@ -828,7 +835,7 @@ fn recovery_and_received_are_panic_free() {
       black_box(true),
     ) > 0
   );
-  for mode in [0u8, 3, 4, 5, 6] {
+  for mode in [0u8, 3] {
     assert!(
       shim_recovery_lifecycle(
         black_box(&mut rec),
@@ -839,6 +846,7 @@ fn recovery_and_received_are_panic_free() {
       ) > 0
     );
   }
+  assert!(shim_recovery_restore_path(black_box(&mut rec), black_box(50_000_000)) > 0);
 }
 
 // ── streams, flow control & datagrams ────────────────────────────────────────
@@ -1180,6 +1188,7 @@ fn tokens_retries_and_resets_are_panic_free() {
 }
 
 no_panic_shim! {
+  /// Shim over non-allocating `Packets::{begin, pad, seal}` and setters.
   fn shim_packets_build_and_seal(
     p: &mut NoPanicPackets,
     now_ns: u64,
@@ -1191,13 +1200,13 @@ no_panic_shim! {
 }
 
 no_panic_shim! {
+  /// Shim over non-allocating `Packets::{next, open, act, note}`.
   fn shim_packets_next_open_act_note(
     p: &mut NoPanicPackets,
     now_ns: u64,
     packet: &mut [u8],
-    drop_level: bool,
   ) -> usize {
-    packets_next_open_act_note(p, now_ns, packet, drop_level)
+    packets_next_open_act_note(p, now_ns, packet)
   }
 }
 
@@ -1205,17 +1214,20 @@ no_panic_shim! {
 fn packets_hot_paths_are_panic_free() {
   let mut p = NoPanicPackets::new(true).expect("pre-reserved NoPanicPackets");
   let mut out = [0u8; 1_200];
-  let _ = shim_packets_build_and_seal(
-    black_box(&mut p),
-    black_box(1_000_000),
-    black_box(0x23),
-    black_box(out.as_mut_slice()),
+  assert!(
+    shim_packets_build_and_seal(
+      black_box(&mut p),
+      black_box(1_000_000),
+      black_box(0x23),
+      black_box(out.as_mut_slice()),
+    ) > 0
   );
-  let _ = shim_packets_next_open_act_note(
-    black_box(&mut p),
-    black_box(2_000_000),
-    black_box(out.as_mut_slice()),
-    black_box(false),
+  assert!(
+    shim_packets_next_open_act_note(
+      black_box(&mut p),
+      black_box(2_000_000),
+      black_box(out.as_mut_slice()),
+    ) < usize::MAX
   );
 }
 

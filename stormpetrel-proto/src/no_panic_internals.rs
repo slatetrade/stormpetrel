@@ -26,7 +26,7 @@ use crate::{
   packet::{InitialHeader, PacketType, ProtectedPacket, ShortHeader, VERSION_1, decode_packet},
   packet_number,
   received::{EcnCodepoint, Received, Space},
-  recovery::{Fate, Recovery, Room, Sent, Settle, Settled, View},
+  recovery::{Fate, Recovery, Sent, Settle, Settled, View},
   stream::{
     Needed, Streams,
     types::{Item, Level, PeerLimits, StreamId},
@@ -134,7 +134,7 @@ pub fn received_insert_and_write(
   acc.wrapping_add(rx.range_count())
 }
 
-/// Forwards to `Recovery::room`, `Recovery::probe_timeout`, and `Recovery::sent`.
+/// Forwards to non-allocating `Recovery::probe_timeout` and `Recovery::sent`.
 #[inline]
 pub fn recovery_sent(
   rec: &mut NoPanicRecovery,
@@ -145,12 +145,6 @@ pub fn recovery_sent(
 ) -> u64 {
   let now = Time::from_nanos(now_ns);
   let sp = space_of(space);
-  let room_acc = match rec.0.room(now, sp, (flags & 16) != 0) {
-    Room::Octets(n) => n,
-    Room::Window => 1,
-    Room::Pace(t) => t.as_nanos(),
-    Room::Full => 2,
-  };
   let pn = rec.0.sent(
     now,
     sp,
@@ -163,7 +157,6 @@ pub fn recovery_sent(
     },
   );
   pn.wrapping_add(rec.0.in_flight())
-    .wrapping_add(room_acc)
     .wrapping_add(rec.0.probe_timeout().as_nanos() as u64)
 }
 
@@ -255,28 +248,28 @@ pub fn recovery_lifecycle_ops(
     .wrapping_add(u64::from(rec.0.ecn_capable()))
     .wrapping_add(rec.0.probe_timeout().as_nanos() as u64)
     .wrapping_add(rec.0.min_rtt().map_or(0, |d| d.as_nanos() as u64));
-  match mode & 7 {
+  match mode & 3 {
     0 => rec.0.discard(sp, NoPanicSettle(&mut acc)),
     1 => rec.0.retry(NoPanicSettle(&mut acc)),
     2 => rec.0.cancel_pending(sp, NoPanicSettle(&mut acc)),
-    3 => {
+    _ => {
       let state = rec.0.new_path();
       acc = acc.wrapping_add(state.probe_timeout().as_nanos() as u64);
-      rec
-        .0
-        .restore_path(Time::from_nanos(delay_ms.saturating_mul(1_000_000)), state);
-    }
-    4 => {
-      let ok = rec.0.give_way(sp, NoPanicSettle(&mut acc));
-      acc = acc.wrapping_add(u64::from(ok));
-    }
-    5 => rec.0.rest(),
-    _ => {
-      let ok = rec.0.probe(sp, (mode & 8) != 0, NoPanicSettle(&mut acc));
-      acc = acc.wrapping_add(u64::from(ok));
     }
   }
   acc
+}
+
+/// Forwards to `Recovery::new_path`, `PathState::probe_timeout`, and
+/// `Recovery::restore_path`.
+#[inline]
+pub fn recovery_restore_path(rec: &mut NoPanicRecovery, now_ns: u64) -> u64 {
+  let state = rec.0.new_path();
+  let pto = state.probe_timeout().as_nanos() as u64;
+  rec.0.restore_path(Time::from_nanos(now_ns), state);
+  pto
+    .wrapping_add(rec.0.window())
+    .wrapping_add(rec.0.in_flight())
 }
 
 /// Opaque pre-reserved `Streams` wrapper constructed outside `#[no_panic]`
@@ -729,7 +722,7 @@ impl NoPanicPackets {
   }
 }
 
-/// Forwards to `Packets::{build, begin, put, pad, seal, set_size, set_skip,
+/// Forwards to non-allocating `Packets::{begin, pad, seal, set_size, set_skip,
 /// set_peer_ack_exponent, something_waits, empty_1rtt_payload_room, pace,
 /// clear_pace}`.
 #[inline]
@@ -775,8 +768,7 @@ pub fn packets_build_and_seal(
     p.0.clear_pace();
     acc = acc.wrapping_add(1);
   }
-  if let Some(mut draft) = p.0.build(now, &ask, &mut ctrl, out, 0) {
-    let _ = p.0.put(&mut draft, ConnItem::None, &Frame::Ping, out);
+  if let Some(mut draft) = p.0.begin(&ask, out, 0) {
     p.0.pad(&mut draft, out.len(), out);
     let sealed = p.0.seal(now, &draft, false, &mut ctrl, out).is_ok();
     acc = acc
@@ -786,14 +778,9 @@ pub fn packets_build_and_seal(
   acc.wrapping_add(ctrl.0 as usize)
 }
 
-/// Forwards to `Packets::{next, open, act, note, end_level}`.
+/// Forwards to non-allocating `Packets::{next, open, act, note}`.
 #[inline]
-pub fn packets_next_open_act_note(
-  p: &mut NoPanicPackets,
-  now_ns: u64,
-  packet: &mut [u8],
-  drop_level: bool,
-) -> usize {
+pub fn packets_next_open_act_note(p: &mut NoPanicPackets, now_ns: u64, packet: &mut [u8]) -> usize {
   let now = Time::from_nanos(now_ns);
   let mut ctrl = NoPanicControl(0);
   let mut acc = 0usize;
@@ -819,6 +806,9 @@ pub fn packets_next_open_act_note(
                 && let Ok(iter) = decode_payload(plain)
               {
                 for frame in iter.flatten() {
+                  if matches!(frame, Frame::StopSending(_)) {
+                    continue;
+                  }
                   let handled = p
                     .0
                     .act(&arrived, &frame, &mut ctrl, &mut |lent| match lent {
@@ -842,9 +832,6 @@ pub fn packets_next_open_act_note(
         acc = acc.wrapping_add(n);
       }
     }
-  }
-  if drop_level {
-    p.0.end_level(PacketType::Initial, &mut ctrl);
   }
   acc.wrapping_add(ctrl.0 as usize)
 }

@@ -54,7 +54,6 @@ const FLAG_ELICITING: u8 = 1 << 0;
 const FLAG_IN_FLIGHT: u8 = 1 << 1;
 const FLAG_ECN: u8 = 1 << 2;
 const FLAG_PATH_PROBE: u8 = 1 << 3;
-const FLAG_CURRENT_PATH: u8 = 1 << 4;
 const FLAG_SETTLED: u8 = 1 << 5;
 const FLAG_JUST_ACKED: u8 = 1 << 6;
 const FLAG_JUST_LOST: u8 = 1 << 7;
@@ -235,6 +234,7 @@ struct InSpace<T, A: Allocator> {
   pending_first: u32,
   pending_items: u8,
   next: u64,
+  path_from: u64,
   largest_acked: Option<u64>,
   last_eliciting: Option<Time>,
   loss_at: Option<Time>,
@@ -256,6 +256,7 @@ impl<T: Copy + Default, A: Allocator> InSpace<T, A> {
       pending_first: 0,
       pending_items: 0,
       next: 0,
+      path_from: 0,
       largest_acked: None,
       last_eliciting: None,
       loss_at: None,
@@ -315,7 +316,7 @@ impl<T: Copy + Default, A: Allocator> InSpace<T, A> {
         && !pkt.has(FLAG_SETTLED)
       {
         self.settle_packet_items(pkt, fate, settle);
-        if pkt.has(FLAG_IN_FLIGHT) && pkt.has(FLAG_CURRENT_PATH) {
+        if pkt.has(FLAG_IN_FLIGHT) && pkt.number >= self.path_from {
           removed_in_flight = removed_in_flight.saturating_add(u64::from(pkt.size));
         }
       }
@@ -565,6 +566,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.prev_paced = false;
     self.dry = false;
     self.prev_dry = false;
+    self.has_sent = false;
     self.has_rtt_sample = false;
     self.first_rtt_sample = None;
     self.latest_rtt = Duration::ZERO;
@@ -696,7 +698,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
         if let Some(&pkt) = sp.packets.get(idx)
           && !pkt.has(FLAG_SETTLED)
           && pkt.has(FLAG_IN_FLIGHT)
-          && pkt.has(FLAG_CURRENT_PATH)
+          && pkt.number >= sp.path_from
         {
           sum = sum.saturating_add(u64::from(pkt.size));
         }
@@ -805,8 +807,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     } else {
       sp.items_tail
     };
-    let flags = FLAG_CURRENT_PATH
-      | if info.eliciting { FLAG_ELICITING } else { 0 }
+    let flags = if info.eliciting { FLAG_ELICITING } else { 0 }
       | if in_flight { FLAG_IN_FLIGHT } else { 0 }
       | if info.ecn { FLAG_ECN } else { 0 }
       | if info.path_probe { FLAG_PATH_PROBE } else { 0 };
@@ -916,7 +917,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       let Some(&front) = sp.packets.get(0) else {
         return false;
       };
-      if front.has(FLAG_CURRENT_PATH) {
+      if front.number >= sp.path_from {
         return false;
       }
       if !front.has(FLAG_SETTLED) {
@@ -963,6 +964,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       let Some(&front) = sp.packets.get(0) else {
         break;
       };
+      let path_from = sp.path_from;
       if !front.has(FLAG_SETTLED) {
         sp.settle_packet_items(front, Fate::Lost, &mut settle);
         if front.has(FLAG_PATH_PROBE) {
@@ -986,7 +988,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
         {
           self.marks |= MARK_RECOVERY_PROBE_EVICTED_OLDEST;
         }
-        if front.has(FLAG_IN_FLIGHT) && front.has(FLAG_CURRENT_PATH) {
+        if front.has(FLAG_IN_FLIGHT) && front.number >= path_from {
           self.in_flight = self.in_flight.saturating_sub(u64::from(front.size));
         }
       }
@@ -1106,6 +1108,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
 
     let end_idx = {
       let sp = self.space_mut(space);
+      let path_from = sp.path_from;
       let end = sp.upper_bound(new_largest);
       let quiet = sp.quiet;
       let mut ranges = ack.ranges();
@@ -1141,18 +1144,16 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
           if pkt.has(FLAG_ELICITING) {
             any_eliciting_acked = true;
           }
-          if pkt.has(FLAG_ECN) && pkt.has(FLAG_CURRENT_PATH) {
+          let on_current = pkt.number >= path_from;
+          if pkt.has(FLAG_ECN) && on_current {
             newly_acked_marked = newly_acked_marked.saturating_add(1);
           }
-          if pkt.has(FLAG_CURRENT_PATH) {
+          if on_current {
             newest_acked_current_path =
               Some(newest_acked_current_path.map_or(pkt.at, |prev| prev.max(pkt.at)));
           }
           if pkt.number == ack_largest {
-            largest_newly_acked_at = Some((
-              pkt.at,
-              pkt.has(FLAG_CURRENT_PATH) && !pkt.has(FLAG_PATH_PROBE),
-            ));
+            largest_newly_acked_at = Some((pkt.at, on_current && !pkt.has(FLAG_PATH_PROBE)));
           }
         } else if new_largest >= pkt.number.saturating_add(PACKET_THRESHOLD) {
           if let Some(slot) = sp.packets.get_mut(idx) {
@@ -1242,10 +1243,11 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     let loss_delay = self.loss_delay();
     {
       let sp = self.space_mut(space);
+      let path_from = sp.path_from;
       sp.loss_at = None;
       for &pkt_idx in waiting.get(..waiting_len).unwrap_or(&[]) {
         if let Some(&pkt) = sp.packets.get(pkt_idx) {
-          if is_late(pkt, eff_now, loss_delay) {
+          if is_late(pkt, path_from, eff_now, loss_delay) {
             if let Some(slot) = sp.packets.get_mut(pkt_idx) {
               slot.flags |= FLAG_JUST_LOST;
             }
@@ -1276,6 +1278,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
 
     // 6. Settle newly acknowledged records and grow the congestion window.
     if any_record_acked {
+      let path_from = self.space(space).path_from;
       for idx in 0..end_idx {
         let Some(&pkt) = self.space(space).packets.get(idx) else {
           break;
@@ -1300,7 +1303,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
               sp.eliciting = sp.eliciting.saturating_sub(1);
             }
           }
-          if pkt.has(FLAG_IN_FLIGHT) && pkt.has(FLAG_CURRENT_PATH) {
+          if pkt.has(FLAG_IN_FLIGHT) && pkt.number >= path_from {
             let size = u64::from(pkt.size);
             self.in_flight = self.in_flight.saturating_sub(size);
             let used = self.most_in_flight.max(self.prev_most_in_flight);
@@ -1479,6 +1482,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     persistent_ack: Option<(&AckFrame<'_>, Option<u64>)>,
     settle: &mut impl Settle<T>,
   ) {
+    let path_from = self.space(space).path_from;
     let mut persistent = false;
     if let (Some((ack, prev_largest)), Some(first_sample)) = (persistent_ack, self.first_rtt_sample)
     {
@@ -1508,7 +1512,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
         }
         if pkt.has(FLAG_JUST_LOST) {
           if pkt.has(FLAG_ELICITING)
-            && pkt.has(FLAG_CURRENT_PATH)
+            && pkt.number >= path_from
             && !pkt.has(FLAG_PATH_PROBE)
             && pkt.at > first_sample
           {
@@ -1559,7 +1563,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
             sp.eliciting = sp.eliciting.saturating_sub(1);
           }
         }
-        if pkt.has(FLAG_IN_FLIGHT) && pkt.has(FLAG_CURRENT_PATH) {
+        if pkt.has(FLAG_IN_FLIGHT) && pkt.number >= path_from {
           self.in_flight = self.in_flight.saturating_sub(u64::from(pkt.size));
           if !pkt.has(FLAG_PATH_PROBE) {
             newest_lost_for_cc = Some(newest_lost_for_cc.map_or(pkt.at, |prev| prev.max(pkt.at)));
@@ -1728,6 +1732,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     let mut time_threshold_lost = false;
     let end_idx = {
       let sp = self.space_mut(space);
+      let path_from = sp.path_from;
       sp.loss_at = None;
       let end = sp.upper_bound(largest);
       for idx in 0..end {
@@ -1736,7 +1741,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
         };
         if !pkt.has(FLAG_SETTLED) {
           let by_pkt = largest >= pkt.number.saturating_add(PACKET_THRESHOLD);
-          let by_time = is_late(pkt, now, loss_delay);
+          let by_time = is_late(pkt, path_from, now, loss_delay);
           if by_pkt || by_time {
             if let Some(slot) = sp.packets.get_mut(idx) {
               slot.flags |= FLAG_JUST_LOST;
@@ -1801,6 +1806,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     for space in Space::ALL {
       let sp = self.space_mut(space);
       let _ = sp.clear_with_fate(Fate::Lost, &mut settle);
+      sp.path_from = sp.next;
       sp.largest_acked = None;
       sp.discarded = false;
     }
@@ -1822,11 +1828,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       .saturating_add(old_pto.saturating_mul(3));
     self.old_path_until = Some(self.old_path_until.map_or(until, |prev| prev.max(until)));
     for sp in &mut self.spaces {
-      for idx in 0..sp.packets.len() {
-        if let Some(slot) = sp.packets.get_mut(idx) {
-          slot.flags &= !FLAG_CURRENT_PATH;
-        }
-      }
+      sp.path_from = sp.next;
       sp.quiet = None;
       if sp.loss_at.is_some() {
         sp.loss_at = self.last_now;
@@ -1878,6 +1880,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.prev_paced = false;
     self.dry = false;
     self.prev_dry = false;
+    self.has_sent = true;
     self.pto_count = 0;
     let data_next = self.space(Space::Data).next;
     self.quiet_marks.clear_from(data_next);
@@ -1944,6 +1947,11 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
           "recovery: pending_items exceeds item ring length",
         ));
       }
+      if sp.path_from > sp.next {
+        return Err(Broken::new(
+          "recovery: path_from exceeds next packet number",
+        ));
+      }
       if sp.largest_acked.is_some_and(|la| la >= sp.next) {
         return Err(Broken::new("recovery: largest_acked >= next packet number"));
       }
@@ -1971,7 +1979,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
           if pkt.has(FLAG_ELICITING) {
             computed_eliciting = computed_eliciting.saturating_add(1);
           }
-          if pkt.has(FLAG_IN_FLIGHT) && pkt.has(FLAG_CURRENT_PATH) {
+          if pkt.has(FLAG_IN_FLIGHT) && pkt.number >= sp.path_from {
             computed_in_flight = computed_in_flight.saturating_add(u64::from(pkt.size));
           }
           if pkt.items > 0 {
@@ -2073,6 +2081,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       h.write_u32(sp.pending_first);
       h.write_u8(sp.pending_items);
       h.write_u64(sp.next);
+      h.write_u64(sp.path_from);
       h.write_opt_u64(sp.largest_acked);
       h.write_opt_time(sp.last_eliciting);
       h.write_opt_time(sp.loss_at);
@@ -2116,6 +2125,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       sp.pending_first = 0;
       sp.pending_items = 0;
       sp.next = 0;
+      sp.path_from = 0;
       sp.largest_acked = None;
       sp.last_eliciting = None;
       sp.loss_at = None;
@@ -2156,8 +2166,8 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
 /// A packet of a path that was left is not waited for: the round trip of this path says nothing
 /// about it.
 #[inline]
-fn is_late(pkt: Packet, now: Time, loss_delay: Duration) -> bool {
-  !pkt.has(FLAG_CURRENT_PATH) || now.since(pkt.at) >= loss_delay
+fn is_late(pkt: Packet, path_from: u64, now: Time, loss_delay: Duration) -> bool {
+  pkt.number < path_from || now.since(pkt.at) >= loss_delay
 }
 
 #[inline]

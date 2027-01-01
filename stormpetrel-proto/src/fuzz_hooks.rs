@@ -13,6 +13,7 @@ use std::{
 
 use crate::{
   cid::ConnectionId,
+  connection::ids::{IdFrame, Ids},
   error::TransportError,
   frame::{AckRange, EcnCounts, Frame, StreamDir, decode_frame, decode_payload, encode_ack},
   keys::{
@@ -1266,7 +1267,166 @@ pub fn fuzz_token(data: &[u8]) -> Result<(), &'static str> {
 }
 
 /// Fuzzes the connection ID state machine.
-pub fn fuzz_ids(_data: &[u8]) -> Result<(), &'static str> {
+pub fn fuzz_ids(data: &[u8]) -> Result<(), &'static str> {
+  let mut cur = Cursor::new(data);
+  let Some(cfg) = cur.u8() else {
+    return Ok(());
+  };
+  let our_len = usize::from(cfg & 7).clamp(4, 8);
+  let their_len = if (cfg & 8) != 0 {
+    0
+  } else {
+    usize::from((cfg >> 4) & 7).clamp(1, 8)
+  };
+  let our0 = ConnectionId::from_slice([0xa0u8; 8].get(..our_len).unwrap_or(&[0xa0; 4]))
+    .unwrap_or(ConnectionId::EMPTY);
+  let their0 = ConnectionId::from_slice([0xb0u8; 8].get(..their_len).unwrap_or(&[]))
+    .unwrap_or(ConnectionId::EMPTY);
+  let mut ids = Ids::new(our0, their0);
+  if (cfg & 0x80) != 0 {
+    ids.set_first_token(crate::keys::ResetToken::new([0xfe; 16]));
+  }
+  let mut peer_seq_hint = 1u64;
+  let mut next_cid_seed = 1u64;
+  let mut peer_allows_called = false;
+
+  #[cfg(feature = "simulation")]
+  ids.check().map_err(|_| "Ids::check failed after new")?;
+
+  while let Some(op) = cur.u8() {
+    match op & 0x0f {
+      0 => {
+        let Some(lim) = cur.u8() else { break };
+        if !peer_allows_called {
+          ids.peer_allows(u64::from((lim & 0x0f).max(2)));
+          peer_allows_called = true;
+        }
+      }
+      1 => {
+        let Some(b) = cur.u8() else { break };
+        next_cid_seed = next_cid_seed.saturating_add(1);
+        let mut raw = next_cid_seed.to_le_bytes();
+        if let Some(first) = raw.first_mut() {
+          *first ^= b;
+        }
+        let cid = ConnectionId::from_slice(&raw).unwrap_or(ConnectionId::EMPTY);
+        let tok = crate::keys::ResetToken::new([b; 16]);
+        let wanted_before = ids.wanted();
+        let ok = ids.bring(cid, tok);
+        if wanted_before == 0 && ok {
+          return Err("bring succeeded when wanted() == 0");
+        }
+      }
+      2 => {
+        let _ = ids.take_retired();
+      }
+      3 => {
+        let Some(num) = cur.u8() else { break };
+        let Some(to_sel) = cur.u8() else { break };
+        let to = if (to_sel & 1) == 0 {
+          our0
+        } else {
+          ConnectionId::from_slice(&[to_sel; 8]).unwrap_or(our0)
+        };
+        let _ = ids.retired_by_peer(u64::from(num & 0x1f), &to);
+      }
+      4 => {
+        let Some(b) = cur.u8() else { break };
+        let mut raw = [b; 8];
+        if let Some(first) = raw.first_mut() {
+          *first |= 1;
+        }
+        let cid = if (b & 0x80) != 0 {
+          ConnectionId::EMPTY
+        } else {
+          ConnectionId::from_slice(&raw).unwrap_or(ConnectionId::EMPTY)
+        };
+        let _ = ids.number_of_ours(&cid);
+      }
+      5 => {
+        let _ = ids.wanted();
+      }
+      6 => {
+        let Some(b) = cur.u8() else { break };
+        next_cid_seed = next_cid_seed.saturating_add(1);
+        let cid =
+          ConnectionId::from_slice(&next_cid_seed.to_le_bytes()).unwrap_or(ConnectionId::EMPTY);
+        let mut tok = [0u8; 16];
+        for (i, slot) in tok.iter_mut().enumerate() {
+          *slot = b.wrapping_add(i as u8);
+        }
+        let _ = ids.add_preferred(cid, crate::keys::ResetToken::new(tok));
+      }
+      7 | 8 => {
+        let Some(seq_off) = cur.u8() else { break };
+        let Some(rpt_off) = cur.u8() else { break };
+        let Some(tag) = cur.u8() else { break };
+        let seq = if (op & 1) == 0 {
+          peer_seq_hint.saturating_add(u64::from(seq_off & 0x07))
+        } else {
+          u64::from(seq_off)
+        };
+        let rpt = seq.saturating_sub(u64::from(rpt_off & 0x07));
+        peer_seq_hint = peer_seq_hint.max(seq);
+        let mut cid_bytes = seq.to_le_bytes();
+        if let Some(first) = cid_bytes.first_mut() {
+          *first ^= tag;
+        }
+        let mut tok = [tag; 16];
+        if let Some(dst) = tok.get_mut(..8) {
+          dst.copy_from_slice(&seq.to_le_bytes());
+        }
+        if let Ok(cid) = ConnectionId::from_slice(&cid_bytes)
+          && let Ok(frame) = crate::frame::NewConnectionIdFrame::new(seq, rpt, cid, tok)
+        {
+          let _ = ids.from_peer(&frame);
+        }
+      }
+      9 => {
+        let _ = ids.take();
+      }
+      10 => {
+        let Some(n) = cur.u8() else { break };
+        let num = u64::from(n & 0x3f);
+        let _ = ids.theirs(num);
+        let _ = ids.token(num);
+        let _ = ids.asked_back(num);
+      }
+      11 => {
+        let Some(n) = cur.u8() else { break };
+        let _ = ids.release(u64::from(n & 0x3f));
+      }
+      12..=15 => {
+        if let Some((what, _frame)) = ids.owed() {
+          ids.sent(what);
+          if (op & 1) != 0 {
+            let fate = if (op & 2) == 0 {
+              Fate::Acked
+            } else {
+              Fate::Lost
+            };
+            ids.settled(what, fate);
+          }
+        } else if let Some(n) = cur.u8() {
+          let what = if (op & 1) == 0 {
+            IdFrame::New(u64::from(n & 0x1f))
+          } else {
+            IdFrame::Retire(u64::from(n & 0x1f))
+          };
+          let fate = if (op & 2) == 0 {
+            Fate::Acked
+          } else {
+            Fate::Lost
+          };
+          ids.settled(what, fate);
+        }
+      }
+      _ => {}
+    }
+
+    #[cfg(feature = "simulation")]
+    ids.check().map_err(|_| "Ids::check failed")?;
+  }
   Ok(())
 }
 

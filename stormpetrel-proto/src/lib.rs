@@ -71,6 +71,9 @@ pub(crate) mod stream;
 pub use stream::{Held, Rank, SendRoom, StreamId};
 
 #[allow(dead_code)]
+pub(crate) mod fate;
+
+#[allow(dead_code)]
 pub(crate) mod received;
 
 #[cfg(any(feature = "alloc", feature = "std"))]

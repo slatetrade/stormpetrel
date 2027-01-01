@@ -206,6 +206,9 @@ pub fn recovery_lifecycle_ops(
     1 => rec.0.retry(|id, _| {
       acc = acc.wrapping_add(u64::from(id));
     }),
+    2 => rec.0.cancel_pending(space_of(space), |id, _| {
+      acc = acc.wrapping_add(u64::from(id));
+    }),
     _ => rec.0.new_path(),
   }
   acc

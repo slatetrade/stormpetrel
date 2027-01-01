@@ -52,6 +52,14 @@ fn a_full_wrapped_ring_does_not_rotate_when_asked() {
   for i in 0..8u32 {
     assert_eq!(ring.get(i as usize), Some(&(i + 3)));
   }
+
+  // pop_back unwinds wrapped tail items cleanly and resets head when empty.
+  for expected in (3..11u32).rev() {
+    assert_eq!(ring.pop_back(), Some(expected));
+  }
+  assert_eq!(ring.pop_back(), None);
+  assert!(ring.is_empty());
+  assert_eq!(ring.head, 0);
 }
 
 #[derive(Debug, Clone)]

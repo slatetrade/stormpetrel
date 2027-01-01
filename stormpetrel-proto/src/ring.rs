@@ -158,6 +158,21 @@ impl<T: Copy + Default, A: Allocator> Ring<T, A> {
     self.head = if self.len == 0 { 0 } else { self.place(1) };
     Some(first)
   }
+
+  /// Takes the last item out.
+  #[inline]
+  pub(crate) fn pop_back(&mut self) -> Option<T> {
+    if self.len == 0 {
+      return None;
+    }
+    let last_at = self.len.saturating_sub(1);
+    let last = *self.get(last_at)?;
+    self.len = last_at;
+    if self.len == 0 {
+      self.head = 0;
+    }
+    Some(last)
+  }
 }
 
 #[cfg(test)]

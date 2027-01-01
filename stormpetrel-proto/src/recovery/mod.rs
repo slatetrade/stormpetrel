@@ -609,7 +609,9 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
   }
 
   /// Reserves room for one more item in the packet being assembled for `space`
-  /// (at most 255). Must be called before writing the corresponding frame.
+  /// (at most 255). Must be called before writing the corresponding frame. If
+  /// the packet is not sent, call [`cancel_pending`](Self::cancel_pending) to
+  /// return every pending item as [`Fate::Lost`].
   pub(crate) fn item(&mut self, space: Space, item: T) -> bool {
     let sp = self.space_mut(space);
     if sp.pending_items == u8::MAX || !sp.packets.has_places(1) || !sp.items.has_places(1) {
@@ -624,6 +626,28 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     sp.items_tail = sp.items_tail.wrapping_add(1);
     sp.pending_items = sp.pending_items.saturating_add(1);
     true
+  }
+
+  /// Returns every item reserved by [`item`](Self::item) for an unsent packet
+  /// in `space` as [`Fate::Lost`], restoring the item ring to its state before
+  /// those reservations.
+  pub(crate) fn cancel_pending(&mut self, space: Space, mut settle: impl FnMut(T, Fate)) {
+    let sp = self.space_mut(space);
+    let count = usize::from(sp.pending_items);
+    if count == 0 {
+      return;
+    }
+    let base = sp.pending_first.wrapping_sub(sp.items_head) as usize;
+    for k in 0..count {
+      if let Some(&item) = sp.items.get(base.saturating_add(k)) {
+        settle(item, Fate::Lost);
+      }
+    }
+    for _ in 0..count {
+      let _ = sp.items.pop_back();
+    }
+    sp.items_tail = sp.pending_first;
+    sp.pending_items = 0;
   }
 
   /// Records a transmitted packet in `space` and returns its packet number.

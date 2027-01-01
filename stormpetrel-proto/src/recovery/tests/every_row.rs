@@ -92,6 +92,83 @@ fn sec2_item_refuses_when_ring_or_packet_cap_reached() {
 }
 
 #[test]
+fn sec2_cancel_pending_returns_unsent_items_as_lost_and_restores_ring() {
+  // 1. Empty ring: item asked for, no packet sent, then another packet sent and
+  //    acknowledged -> first item is Lost, second item is Acked.
+  let mut rec = new_rec(true, Limits::new());
+  assert!(rec.item(Space::Data, 1));
+  let mut log = Vec::new();
+  rec.cancel_pending(Space::Data, collect_fates(&mut log));
+  assert_eq!(log, [(1, Fate::Lost)]);
+  #[cfg(feature = "simulation")]
+  rec.check().unwrap();
+
+  // Calling again with no pending items is a no-op.
+  log.clear();
+  rec.cancel_pending(Space::Data, collect_fates(&mut log));
+  assert!(log.is_empty());
+
+  assert!(rec.item(Space::Data, 2));
+  let pn = rec.sent(ms(10), Space::Data, pkt(1200, true));
+  let b = encode_ack_buf(&[(pn, pn)], None);
+  log.clear();
+  rec
+    .handle_ack(
+      ms(30),
+      Space::Data,
+      &decode_ack_buf(&b),
+      Duration::ZERO,
+      true,
+      collect_fates(&mut log),
+    )
+    .unwrap();
+  assert_eq!(log, [(2, Fate::Acked)]);
+
+  // 2. Non-empty ring with committed packets ahead of pending reservations,
+  //    filling the minimum item ring (128 items) and restoring every slot.
+  let limits = Limits::new()
+    .with_max_packets_in_flight(32)
+    .with_max_items(64);
+  let mut r2 = new_rec(true, limits);
+  assert!(r2.item(Space::Data, 100));
+  let p0 = r2.sent(ms(0), Space::Data, pkt(1200, true));
+  for k in 0..127u32 {
+    assert!(r2.item(Space::Data, 200 + k));
+  }
+  assert!(!r2.item(Space::Data, 999));
+
+  let mut cancelled = Vec::new();
+  r2.cancel_pending(Space::Data, collect_fates(&mut cancelled));
+  assert_eq!(cancelled.len(), 127);
+  assert!(cancelled.iter().all(|&(_, fate)| fate == Fate::Lost));
+  assert_eq!(cancelled[0].0, 200);
+  assert_eq!(cancelled[126].0, 326);
+  #[cfg(feature = "simulation")]
+  r2.check().unwrap();
+
+  // All 127 slots are available again and p0's committed item 100 is intact.
+  for k in 0..127u32 {
+    assert!(r2.item(Space::Data, 400 + k));
+  }
+  let p1 = r2.sent(ms(10), Space::Data, pkt(1200, true));
+  let mut acked = Vec::new();
+  let b01 = encode_ack_buf(&[(p0, p1)], None);
+  r2.handle_ack(
+    ms(30),
+    Space::Data,
+    &decode_ack_buf(&b01),
+    Duration::ZERO,
+    true,
+    collect_fates(&mut acked),
+  )
+  .unwrap();
+  assert_eq!(acked.len(), 128);
+  assert_eq!(acked[0], (100, Fate::Acked));
+  assert_eq!(acked[1], (400, Fate::Acked));
+  assert_eq!(acked[127], (526, Fate::Acked));
+}
+
+#[test]
 fn sec2_probe_evicts_full_ring_without_cutting_window_and_steals_items() {
   let limits = Limits::new()
     .with_max_packets_in_flight(32)

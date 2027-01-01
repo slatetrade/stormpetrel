@@ -1331,6 +1331,9 @@ pub fn fuzz_paths(data: &[u8]) -> Result<(), &'static str> {
   let mut paths = Paths::new(is_client, may_move, make_path(0x00, 0x01), is_validated);
   let mut now_ns = 1_000_000u64;
   let mut next_id = 1u64;
+  let mut asked_ring = [[0u8; 8]; 8];
+  let mut asked_len = 0usize;
+  let mut asked_cursor = 0usize;
 
   while let Some((&op, tail)) = rest.split_first() {
     let a = tail.first().copied().unwrap_or(0);
@@ -1360,7 +1363,15 @@ pub fn fuzz_paths(data: &[u8]) -> Result<(), &'static str> {
         let _ = paths.question(&path, octets, payload);
       }
       7 => {
-        let _ = paths.answer(now, &payload);
+        let data = if (op & 0x10) != 0 && asked_len > 0 {
+          asked_ring
+            .get(usize::from(a) % asked_len)
+            .copied()
+            .unwrap_or(payload)
+        } else {
+          payload
+        };
+        let _ = paths.answer(now, &data);
       }
       8 => {
         let span = Duration::from_millis(u64::from(b).saturating_add(1).saturating_mul(10));
@@ -1402,11 +1413,25 @@ pub fn fuzz_paths(data: &[u8]) -> Result<(), &'static str> {
           }
           if paths.owes_question(now, s) {
             paths.asked(now, s, payload, (op & 0x20) != 0);
+            if let Some(slot) = asked_ring.get_mut(asked_cursor & 7) {
+              *slot = payload;
+            }
+            asked_cursor = asked_cursor.wrapping_add(1);
+            if asked_len < 8 {
+              asked_len = asked_len.saturating_add(1);
+            }
           }
         }
       }
       12 => {
         paths.asked(now, spot, payload, (op & 0x20) != 0);
+        if let Some(slot) = asked_ring.get_mut(asked_cursor & 7) {
+          *slot = payload;
+        }
+        asked_cursor = asked_cursor.wrapping_add(1);
+        if asked_len < 8 {
+          asked_len = asked_len.saturating_add(1);
+        }
       }
       13 => {
         paths.answered(spot);

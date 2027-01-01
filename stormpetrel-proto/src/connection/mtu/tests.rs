@@ -752,6 +752,331 @@ fn a_gap_of_17_octets_is_tried_again_after_ten_minutes() {
   check_ok(&m2);
 }
 
+#[test]
+fn a_small_loss_that_joins_the_newest_burst_hides_no_other() {
+  let rtt = ms(10);
+  let mut m = Mtu::new(0, MTU_MOST);
+  m.begin(true);
+  m.asked(t_ms(0), 1, 1_452);
+  m.acked(1, 1_452, true);
+  assert_eq!(m.look(t_ms(1)), Change::Grown);
+  assert_eq!(m.size(), 1_452);
+
+  // Three isolated suspicious 1,452-octet bursts.
+  let mut pn = 10u64;
+  let mut t = 100u64;
+  for _ in 0..3 {
+    m.lost(pn, t_ms(t), 1_452, false, rtt);
+    assert_eq!(m.look(t_ms(t + 1)), Change::None);
+    pn += 10;
+    t += 100;
+  }
+
+  // In each event: one new 1,452 burst followed 20 ms later by another 1,452
+  // loss that a 1,000-octet loss joins 1 ms later, plus a small ACK. The small
+  // loss in the newest burst must never displace the fourth suspicious burst.
+  let mut fell_at = None;
+  for i in 0..1_000usize {
+    pn += 10;
+    t += 40;
+    m.lost(pn, t_ms(t), 1_452, false, rtt);
+    m.lost(pn + 1, t_ms(t + 20), 1_452, false, rtt);
+    m.lost(pn + 2, t_ms(t + 21), 1_000, false, rtt);
+    m.acked(pn + 3, 300, false);
+    if m.look(t_ms(t + 22)) == Change::Fallen {
+      fell_at = Some(i + 1);
+      break;
+    }
+  }
+  assert_eq!(fell_at, Some(1));
+  assert_eq!(m.size(), 1_200);
+  check_ok(&m);
+}
+
+#[test]
+fn one_burst_of_two_sizes_in_two_events() {
+  let rtt = ms(10);
+
+  // Three earlier suspicious bursts, then one mixed-size burst (1,000 + 1,452
+  // within 100 us) split across two events with look() in between: no false fall.
+  let mut m = Mtu::new(0, MTU_MOST);
+  m.begin(true);
+  m.asked(t_ms(0), 1, 1_452);
+  m.acked(1, 1_452, true);
+  assert_eq!(m.look(t_ms(1)), Change::Grown);
+  for k in 0u64..3 {
+    let ts = 100_000 + k * 100_000; // microseconds
+    m.lost(10 + k * 10, Time::from_nanos(ts * 1_000), 1_452, false, rtt);
+    assert_eq!(m.look(Time::from_nanos((ts + 500) * 1_000)), Change::None);
+  }
+  let base_us = 400_000u64;
+  m.lost(50, Time::from_nanos(base_us * 1_000), 1_000, false, rtt);
+  assert_eq!(
+    m.look(Time::from_nanos((base_us + 50) * 1_000)),
+    Change::None
+  );
+  m.lost(
+    51,
+    Time::from_nanos((base_us + 100) * 1_000),
+    1_452,
+    false,
+    rtt,
+  );
+  assert_eq!(
+    m.look(Time::from_nanos((base_us + 200) * 1_000)),
+    Change::None
+  );
+  assert_eq!(m.size(), 1_452);
+  check_ok(&m);
+
+  // Both orders of the mixed-size burst's two halves across two events behind
+  // two earlier suspicious bursts, followed by one later 1,452 burst: only
+  // three suspicious bursts in total, never four.
+  for (first_sz, second_sz) in [(1_000u16, 1_452u16), (1_452u16, 1_000u16)] {
+    let mut m2 = Mtu::new(0, MTU_MOST);
+    m2.begin(true);
+    m2.asked(t_ms(0), 1, 1_452);
+    m2.acked(1, 1_452, true);
+    assert_eq!(m2.look(t_ms(1)), Change::Grown);
+    for k in 0u64..2 {
+      let ts = 100_000 + k * 100_000;
+      m2.lost(10 + k * 10, Time::from_nanos(ts * 1_000), 1_452, false, rtt);
+      assert_eq!(m2.look(Time::from_nanos((ts + 500) * 1_000)), Change::None);
+    }
+    let b_us = 300_000u64;
+    m2.lost(40, Time::from_nanos(b_us * 1_000), first_sz, false, rtt);
+    assert_eq!(
+      m2.look(Time::from_nanos((b_us + 50) * 1_000)),
+      Change::None,
+      "order=({first_sz},{second_sz}) after first half"
+    );
+    m2.lost(
+      41,
+      Time::from_nanos((b_us + 100) * 1_000),
+      second_sz,
+      false,
+      rtt,
+    );
+    assert_eq!(
+      m2.look(Time::from_nanos((b_us + 200) * 1_000)),
+      Change::None,
+      "order=({first_sz},{second_sz}) after second half"
+    );
+    m2.lost(
+      50,
+      Time::from_nanos((b_us + 100_000) * 1_000),
+      1_452,
+      false,
+      rtt,
+    );
+    assert_eq!(
+      m2.look(Time::from_nanos((b_us + 100_500) * 1_000)),
+      Change::None,
+      "order=({first_sz},{second_sz}) after third suspicious burst"
+    );
+    assert_eq!(m2.size(), 1_452);
+    check_ok(&m2);
+  }
+
+  // An open burst disproved by acked() keeps its least at 1,200 and stays open
+  // across look(), so another 1,452 loss in the same RTT does not create a 4th burst.
+  let mut m3 = Mtu::new(0, MTU_MOST);
+  m3.begin(true);
+  m3.asked(t_ms(0), 1, 1_452);
+  m3.acked(1, 1_452, true);
+  assert_eq!(m3.look(t_ms(1)), Change::Grown);
+  for k in 0u64..3 {
+    let ts = 100_000 + k * 100_000;
+    m3.lost(10 + k * 10, Time::from_nanos(ts * 1_000), 1_452, false, rtt);
+    assert_eq!(m3.look(Time::from_nanos((ts + 500) * 1_000)), Change::None);
+  }
+  let c_us = 400_000u64;
+  m3.lost(50, Time::from_nanos(c_us * 1_000), 1_452, false, rtt);
+  m3.acked(51, 1_452, false);
+  assert_eq!(m3.look(Time::from_nanos((c_us + 50) * 1_000)), Change::None);
+  m3.lost(
+    52,
+    Time::from_nanos((c_us + 100) * 1_000),
+    1_452,
+    false,
+    rtt,
+  );
+  assert_eq!(
+    m3.look(Time::from_nanos((c_us + 200) * 1_000)),
+    Change::None
+  );
+  assert_eq!(m3.size(), 1_452);
+  check_ok(&m3);
+}
+
+#[test]
+fn looking_more_often_changes_nothing() {
+  const DT_MS: [u64; 5] = [0, 1, 5, 12, 40];
+  const LOSS_SIZES: [u16; 6] = [300, 1_000, 1_200, 1_201, 1_300, 1_452];
+  const ACK_SIZES: [u16; 4] = [300, 1_201, 1_300, 1_452];
+  const PROBE_ACKS: [u16; 4] = [0, 1_201, 1_300, 1_452];
+  let rtt = ms(10);
+  let seeds: u64 = if cfg!(miri) { 64 } else { 60_000 };
+
+  #[derive(Copy, Clone)]
+  enum Ev {
+    Lost(u64, u64, u16),
+    Acked(u64, u16),
+  }
+
+  let mut events = Vec::with_capacity(80);
+  let mut cuts = Vec::with_capacity(80);
+
+  for seed in 0..seeds {
+    let mut rng = Rng((seed + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0xbf58_476d_1ce4_e5b9);
+    events.clear();
+    cuts.clear();
+
+    let count = 5 + rng.range(56) as usize;
+    let mut n = 10u64;
+    let mut t_ms_val = 100u64;
+    for _ in 0..count {
+      n += 1 + rng.range(3);
+      t_ms_val += DT_MS[rng.range(5) as usize];
+      let lz = LOSS_SIZES[rng.range(6) as usize];
+      events.push(Ev::Lost(n, t_ms_val, lz));
+      cuts.push(rng.range(10) < 3);
+      if rng.range(4) == 0 {
+        let ack_pn = n.saturating_add(rng.range(7)).saturating_sub(4);
+        let az = ACK_SIZES[rng.range(4) as usize];
+        events.push(Ev::Acked(ack_pn, az));
+        cuts.push(rng.range(10) < 3);
+      }
+    }
+
+    let make_mtu = || {
+      let mut m = Mtu::new(0, MTU_MOST);
+      m.begin(true);
+      m.asked(t_ms(0), 1, 1_452);
+      m.acked(1, 1_452, true);
+      assert_eq!(m.look(t_ms(1)), Change::Grown);
+      m
+    };
+
+    let mut m_whole = make_mtu();
+    let mut m_split = make_mtu();
+
+    for &ev in &events {
+      match ev {
+        Ev::Lost(pn, ts, sz) => m_whole.lost(pn, t_ms(ts), sz, false, rtt),
+        Ev::Acked(pn, sz) => m_whole.acked(pn, sz, false),
+      }
+    }
+    let whole_fell = m_whole.look(t_ms(t_ms_val + 1)) == Change::Fallen;
+
+    let mut split_fell = false;
+    let mut cur_t = 100u64;
+    for (idx, &ev) in events.iter().enumerate() {
+      match ev {
+        Ev::Lost(pn, ts, sz) => {
+          cur_t = ts;
+          m_split.lost(pn, t_ms(ts), sz, false, rtt);
+        }
+        Ev::Acked(pn, sz) => m_split.acked(pn, sz, false),
+      }
+      if cuts[idx] && m_split.look(t_ms(cur_t)) == Change::Fallen {
+        split_fell = true;
+        break;
+      }
+    }
+    if !split_fell {
+      split_fell = m_split.look(t_ms(t_ms_val + 1)) == Change::Fallen;
+    }
+
+    assert!(
+      !(whole_fell && !split_fell),
+      "seed={seed}: looking more often lost a black-hole fall"
+    );
+
+    if !whole_fell && !split_fell {
+      let probe_sz = PROBE_ACKS[(seed % 4) as usize];
+      if probe_sz > 0 {
+        m_whole.acked(n + 5, probe_sz, false);
+        m_split.acked(n + 5, probe_sz, false);
+      }
+      let mut extra_whole = 0u32;
+      let mut extra_split = 0u32;
+      let mut tail_pn = n + 20;
+      let mut tail_t = t_ms_val + 100;
+      for k in 1..=5u32 {
+        if extra_whole == 0 {
+          m_whole.lost(tail_pn, t_ms(tail_t), 1_452, false, rtt);
+          if m_whole.look(t_ms(tail_t + 1)) == Change::Fallen {
+            extra_whole = k;
+          }
+        }
+        if extra_split == 0 {
+          m_split.lost(tail_pn, t_ms(tail_t), 1_452, false, rtt);
+          if m_split.look(t_ms(tail_t + 1)) == Change::Fallen {
+            extra_split = k;
+          }
+        }
+        tail_pn += 10;
+        tail_t += 100;
+      }
+      assert_eq!(
+        extra_whole, extra_split,
+        "seed={seed} probe_sz={probe_sz}: remaining suspicious bursts diverged"
+      );
+    }
+  }
+}
+
+#[test]
+fn a_question_that_nobody_settles_is_asked_again_behind_a_minute() {
+  let rtt = ms(20);
+
+  // Without any look(), owed() sees that MTU_REST has elapsed since asked().
+  let mut m = Mtu::new(0, MTU_MOST);
+  m.begin(true);
+  assert_eq!(m.owed(t_s(10)), Some(1_452));
+  m.asked(t_s(10), 1, 1_452);
+  assert_eq!(m.owed(t_ms(69_999)), None);
+  assert_eq!(m.owed(t_s(70)), Some(1_326));
+  check_ok(&m);
+
+  // Re-asking after MTU_REST without calling look() resets tries to 0:
+  // after 2 losses of 1,326 (tries = 2), a third 1,326 probe that expires
+  // silently allows a fresh 1,326 probe whose first loss does NOT lower high.
+  let mut m2 = Mtu::new(0, MTU_MOST);
+  m2.begin(true);
+  for k in 0..MTU_TRIES {
+    let ts = t_s(1 + u64::from(k));
+    m2.asked(ts, 1 + u64::from(k), 1_452);
+    m2.lost(1 + u64::from(k), ts, 1_452, true, rtt);
+  }
+  assert_eq!(m2.owed(t_s(5)), Some(1_325));
+  m2.asked(t_s(5), 10, 1_325);
+  m2.lost(10, t_s(5), 1_325, true, rtt);
+  m2.asked(t_s(6), 11, 1_325);
+  m2.lost(11, t_s(6), 1_325, true, rtt);
+  // Third attempt is sent at t = 10 s and never settled.
+  assert_eq!(m2.owed(t_s(10)), Some(1_325));
+  m2.asked(t_s(10), 12, 1_325);
+  assert_eq!(m2.owed(t_ms(69_999)), None);
+  assert_eq!(m2.owed(t_s(70)), Some(1_325));
+  // Calling asked() directly after the minute clears tries to 0.
+  m2.asked(t_s(70), 13, 1_325);
+  m2.lost(13, t_s(71), 1_325, true, rtt);
+  assert_eq!(m2.owed(t_s(71)), Some(1_325));
+  check_ok(&m2);
+
+  // A late ACK arriving after the minute (before any new asked/look) still confirms size.
+  let mut m3 = Mtu::new(0, MTU_MOST);
+  m3.begin(true);
+  m3.asked(t_s(10), 1, 1_452);
+  assert_eq!(m3.owed(t_s(71)), Some(1_326));
+  m3.acked(1, 1_452, true);
+  assert_eq!(m3.size(), 1_452);
+  assert_eq!(m3.look(t_s(71)), Change::Grown);
+  check_ok(&m3);
+}
+
 // ── Simulation marks & canonical digest ──────────────────────────────────────
 
 #[cfg(feature = "simulation")]
@@ -864,6 +1189,7 @@ struct ReferenceMtu {
   probe_asked_at: Time,
   wait_until: Time,
   grown: bool,
+  open: Option<ModelBurst>,
   bursts: Vec<ModelBurst>,
   proofs: Vec<(u64, u16)>,
 }
@@ -886,9 +1212,14 @@ impl ReferenceMtu {
       probe_asked_at: Time::from_nanos(0),
       wait_until: Time::from_nanos(0),
       grown: false,
+      open: None,
       bursts: Vec::new(),
       proofs: Vec::new(),
     }
+  }
+
+  fn probe_expired(&self, now: Time) -> bool {
+    self.phase == ModelPhase::Asked && now >= self.probe_asked_at.saturating_add(MTU_REST)
   }
 
   fn top(&self) -> u16 {
@@ -911,6 +1242,7 @@ impl ReferenceMtu {
 
   fn back(&mut self, first: u64) {
     self.first = first;
+    self.open = None;
     self.bursts.clear();
     self.proofs.clear();
     if self.phase == ModelPhase::Asked {
@@ -965,7 +1297,14 @@ impl ReferenceMtu {
   fn owed(&self, now: Time) -> Option<u16> {
     let t = self.top();
     match self.phase {
-      ModelPhase::NotBegun | ModelPhase::Begun | ModelPhase::Asked => None,
+      ModelPhase::NotBegun | ModelPhase::Begun => None,
+      ModelPhase::Asked => {
+        if self.probe_expired(now) {
+          self.next_size(self.high, self.tried_top, 0, t)
+        } else {
+          None
+        }
+      }
       ModelPhase::Ready => self.next_size(self.high, self.tried_top, self.tries, t),
       ModelPhase::Done | ModelPhase::Resting => {
         if self.size < t && now >= self.wait_until {
@@ -980,7 +1319,9 @@ impl ReferenceMtu {
   fn asked(&mut self, now: Time, number: u64, size: u16) {
     let t = self.top();
     let bounded = size.clamp(1_200, t);
-    if matches!(self.phase, ModelPhase::Done | ModelPhase::Resting) {
+    if self.probe_expired(now) {
+      self.tries = 0;
+    } else if matches!(self.phase, ModelPhase::Done | ModelPhase::Resting) {
       self.high = t;
       self.tries = 0;
       self.tried_top = false;
@@ -1006,15 +1347,13 @@ impl ReferenceMtu {
     }
   }
 
-  fn is_suspicious(&self, b: ModelBurst) -> bool {
-    b.least > 1_200
-      && !self
-        .proofs
-        .iter()
-        .any(|&(pn, ps)| pn > b.last && ps >= b.least)
-  }
-
   fn apply_proof(&mut self, number: u64, size: u16) {
+    if let Some(ref mut ob) = self.open
+      && number > ob.last
+      && size >= ob.least
+    {
+      ob.least = 1_200;
+    }
     self
       .bursts
       .retain(|b| !(number > b.last && size >= b.least));
@@ -1085,54 +1424,54 @@ impl ReferenceMtu {
     if is_probe || number < self.first {
       return;
     }
-    if let Some(newest) = self.bursts.last_mut()
-      && at <= newest.begun.saturating_add(rtt)
-    {
-      newest.last = newest.last.max(number);
-      newest.least = newest.least.min(size);
-      return;
+    if let Some(ref mut ob) = self.open {
+      if at <= ob.begun.saturating_add(rtt) {
+        ob.last = ob.last.max(number);
+        ob.least = ob.least.min(size);
+        return;
+      }
+      let closed = *ob;
+      self.open = None;
+      let proofs = self.proofs.clone();
+      let sus = |b: ModelBurst| {
+        b.least > 1_200 && !proofs.iter().any(|&(pn, ps)| pn > b.last && ps >= b.least)
+      };
+      self.bursts.retain(|&b| sus(b));
+      if sus(closed) {
+        self.bursts.push(closed);
+        if self.bursts.len() > 4 {
+          let mut drop_idx = 0usize;
+          for (idx, b) in self.bursts.iter().enumerate().skip(1) {
+            let cur = self.bursts[drop_idx];
+            if b.least < cur.least || (b.least == cur.least && b.last < cur.last) {
+              drop_idx = idx;
+            }
+          }
+          self.bursts.remove(drop_idx);
+        }
+      }
     }
-    let nb = ModelBurst {
+    self.open = Some(ModelBurst {
       begun: at,
       last: number,
       least: size,
-    };
-    if self.bursts.len() < 4 {
-      self.bursts.push(nb);
-      return;
-    }
-    let kept: Vec<ModelBurst> = self
-      .bursts
-      .iter()
-      .copied()
-      .filter(|&b| self.is_suspicious(b))
-      .collect();
-    self.bursts = kept;
-    self.bursts.push(nb);
-    if self.bursts.len() > 4 {
-      let mut drop_idx = 0usize;
-      for (idx, b) in self.bursts.iter().enumerate().skip(1) {
-        let cur = self.bursts[drop_idx];
-        if b.least < cur.least || (b.least == cur.least && b.last < cur.last) {
-          drop_idx = idx;
-        }
-      }
-      self.bursts.remove(drop_idx);
-    }
+    });
   }
 
   fn look(&mut self, now: Time) -> Change {
-    if self.phase == ModelPhase::Asked && now >= self.probe_asked_at.saturating_add(MTU_REST) {
+    if self.probe_expired(now) {
       self.phase = ModelPhase::Ready;
       self.tries = 0;
       self.probe_size = 0;
       self.probe_asked_at = Time::from_nanos(0);
     }
     let proofs = self.proofs.clone();
-    self
-      .bursts
-      .retain(|b| b.least > 1_200 && !proofs.iter().any(|&(pn, ps)| pn > b.last && ps >= b.least));
-    if self.bursts.len() > MTU_BURSTS {
+    let sus = |b: ModelBurst| {
+      b.least > 1_200 && !proofs.iter().any(|&(pn, ps)| pn > b.last && ps >= b.least)
+    };
+    self.bursts.retain(|&b| sus(b));
+    let open_sus = usize::from(self.open.is_some_and(sus));
+    if self.bursts.len() + open_sus > MTU_BURSTS {
       self.grown = false;
       self.probe_asked_at = Time::from_nanos(0);
       self.size = 1_200;
@@ -1141,6 +1480,7 @@ impl ReferenceMtu {
       self.probe_size = 0;
       self.tried_top = false;
       self.bursts.clear();
+      self.open = None;
       if self.phase != ModelPhase::NotBegun {
         self.phase = ModelPhase::Resting;
         self.wait_until = now.saturating_add(MTU_REST);

@@ -316,8 +316,9 @@ struct ExchangesApp {
   max_inflight: usize,
   started: usize,
   completed: usize,
-  client_rx: HashMap<qp::StreamId, usize>,
-  server_rx: HashMap<qp::StreamId, usize>,
+  client_inflight: usize,
+  client_rx: Vec<usize>,
+  server_rx: Vec<usize>,
   server_pending_tx: VecDeque<(qp::StreamId, usize)>,
   req_buf: [u8; 100],
   resp_buf: [u8; 400],
@@ -330,8 +331,9 @@ impl ExchangesApp {
       max_inflight,
       started: 0,
       completed: 0,
-      client_rx: HashMap::new(),
-      server_rx: HashMap::new(),
+      client_inflight: 0,
+      client_rx: vec![0; target],
+      server_rx: vec![0; target],
       server_pending_tx: VecDeque::new(),
       req_buf: [0x11; 100],
       resp_buf: [0x22; 400],
@@ -339,7 +341,7 @@ impl ExchangesApp {
   }
 
   fn client_drive(&mut self, conn: &mut qp::Connection) {
-    while self.started < self.target && self.client_rx.len() < self.max_inflight {
+    while self.started < self.target && self.client_inflight < self.max_inflight {
       let Some(id) = conn.streams().open(qp::Dir::Bi) else {
         break;
       };
@@ -353,21 +355,21 @@ impl ExchangesApp {
       }
       assert_eq!(off, self.req_buf.len(), "100-byte request must fit");
       conn.send_stream(id).finish().expect("exchange req finish");
-      self.client_rx.insert(id, 0);
+      self.client_rx[id.index() as usize] = 0;
+      self.client_inflight += 1;
       self.started += 1;
     }
   }
 
   fn client_on_event(&mut self, conn: &mut qp::Connection, ev: qp::Event) -> bool {
     if let qp::Event::Stream(qp::StreamEvent::Readable { id }) = ev {
+      let idx = id.index() as usize;
       if let Ok(mut chunks) = conn.recv_stream(id).read(true) {
         let mut fin = false;
         loop {
           match chunks.next(usize::MAX) {
             Ok(Some(c)) => {
-              if let Some(got) = self.client_rx.get_mut(&id) {
-                *got += c.bytes.len();
-              }
+              self.client_rx[idx] += c.bytes.len();
             }
             Ok(None) => {
               fin = true;
@@ -378,8 +380,8 @@ impl ExchangesApp {
           }
         }
         if fin {
-          let got = self.client_rx.remove(&id).unwrap_or(0);
-          assert_eq!(got, self.resp_buf.len());
+          assert_eq!(self.client_rx[idx], self.resp_buf.len());
+          self.client_inflight -= 1;
           self.completed += 1;
           return true;
         }
@@ -393,7 +395,7 @@ impl ExchangesApp {
       qp::Event::Stream(qp::StreamEvent::Opened { dir: qp::Dir::Bi }) => {
         let mut ready = false;
         while let Some(id) = conn.streams().accept(qp::Dir::Bi) {
-          self.server_rx.insert(id, 0);
+          self.server_rx[id.index() as usize] = 0;
           ready |= self.server_drain(conn, id);
         }
         ready
@@ -404,14 +406,13 @@ impl ExchangesApp {
   }
 
   fn server_drain(&mut self, conn: &mut qp::Connection, id: qp::StreamId) -> bool {
+    let idx = id.index() as usize;
     if let Ok(mut chunks) = conn.recv_stream(id).read(true) {
       let mut fin = false;
       loop {
         match chunks.next(usize::MAX) {
           Ok(Some(c)) => {
-            if let Some(got) = self.server_rx.get_mut(&id) {
-              *got += c.bytes.len();
-            }
+            self.server_rx[idx] += c.bytes.len();
           }
           Ok(None) => {
             fin = true;
@@ -422,8 +423,7 @@ impl ExchangesApp {
         }
       }
       if fin {
-        let got = self.server_rx.remove(&id).unwrap_or(0);
-        assert_eq!(got, self.req_buf.len());
+        assert_eq!(self.server_rx[idx], self.req_buf.len());
         self.server_pending_tx.push_back((id, 0));
         return true;
       }
@@ -460,7 +460,7 @@ struct Streams1000App {
   per_stream: usize,
   opened: usize,
   active: Vec<(qp::StreamId, usize)>,
-  server_received: HashMap<qp::StreamId, usize>,
+  server_received: Vec<usize>,
   server_completed: usize,
   chunk: Vec<u8>,
 }
@@ -472,7 +472,7 @@ impl Streams1000App {
       per_stream,
       opened: 0,
       active: Vec::with_capacity(total_streams),
-      server_received: HashMap::with_capacity(total_streams),
+      server_received: vec![0; total_streams],
       server_completed: 0,
       chunk: vec![0x3cu8; per_stream],
     }
@@ -508,7 +508,7 @@ impl Streams1000App {
     match ev {
       qp::Event::Stream(qp::StreamEvent::Opened { dir: qp::Dir::Uni }) => {
         while let Some(id) = conn.streams().accept(qp::Dir::Uni) {
-          self.server_received.insert(id, 0);
+          self.server_received[id.index() as usize] = 0;
           self.server_drain(conn, id);
         }
       }
@@ -520,14 +520,13 @@ impl Streams1000App {
   }
 
   fn server_drain(&mut self, conn: &mut qp::Connection, id: qp::StreamId) {
+    let idx = id.index() as usize;
     if let Ok(mut chunks) = conn.recv_stream(id).read(true) {
       let mut fin = false;
       loop {
         match chunks.next(usize::MAX) {
           Ok(Some(c)) => {
-            if let Some(got) = self.server_received.get_mut(&id) {
-              *got += c.bytes.len();
-            }
+            self.server_received[idx] += c.bytes.len();
           }
           Ok(None) => {
             fin = true;
@@ -538,8 +537,7 @@ impl Streams1000App {
         }
       }
       if fin {
-        let got = self.server_received.remove(&id).unwrap_or(0);
-        assert_eq!(got, self.per_stream);
+        assert_eq!(self.server_received[idx], self.per_stream);
         self.server_completed += 1;
       }
     }

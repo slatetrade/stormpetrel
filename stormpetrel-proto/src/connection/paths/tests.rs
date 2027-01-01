@@ -6,7 +6,7 @@ use std::vec::Vec;
 
 use super::{ANSWERS_MOST, Answered, Moved, Origin, Outcome, Paths, Spot, Validation};
 use crate::{
-  connection::{Path, canonical_ip, same_addr},
+  connection::{Path, same_addr, same_ip},
   time::Time,
 };
 
@@ -1485,6 +1485,81 @@ fn a_late_clock_says_what_a_punctual_one_says() {
   }
 }
 
+#[test]
+fn link_local_addresses_on_two_links_are_two_paths() {
+  let ll = |last: u16, port: u16, scope: u32, flow: u32| {
+    SocketAddr::V6(SocketAddrV6::new(
+      Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, last),
+      port,
+      flow,
+      scope,
+    ))
+  };
+
+  let local_z2 = ll(1, 443, 2, 0);
+  let local_z3 = ll(1, 443, 3, 0);
+  let peer_z2 = ll(2, 5000, 2, 0);
+  let peer_z3 = ll(2, 5000, 3, 0);
+  let peer_z2_p2 = ll(2, 5001, 2, 99);
+  let peer_z3_p2 = ll(2, 5001, 3, 0);
+
+  let p_z2 = Path::new(local_z2, peer_z2);
+  let p_z3 = Path::new(local_z2, peer_z3);
+  let p_local_z3 = Path::new(local_z3, peer_z2);
+  let p_z2_p2 = Path::new(local_z2, peer_z2_p2);
+  let p_z3_p2 = Path::new(local_z2, peer_z3_p2);
+
+  assert_ne!(p_z2, p_z3);
+  assert_ne!(p_z2, p_local_z3);
+  assert!(!same_ip(peer_z2, peer_z3));
+  assert!(!same_addr(peer_z2, peer_z3));
+
+  // A question from the other link waits in its own place (Probed), not on InUse.
+  let mut s = Paths::new(false, true, p_z2, true);
+  s.confirmed();
+  assert_eq!(s.question(&p_z3, 1_200, [0xaa; 8]), None);
+  assert_eq!(s.answer_owed(Spot::InUse), None);
+  assert_eq!(s.path(Spot::Probed), Some(&p_z3));
+  assert_eq!(s.answer_owed(Spot::Probed), Some([0xaa; 8]));
+  check_ok(&s);
+
+  // Moving to the other link is not port-only; changing port on the same link is.
+  let m_other_link = s.moved(t_ms(0), &p_z3_p2, 1_200, 1, ms(1_000));
+  assert!(!m_other_link.is_port_only);
+  assert_eq!(s.path(Spot::InUse), Some(&p_z3_p2));
+  check_ok(&s);
+
+  let mut s_same = Paths::new(false, true, p_z2, true);
+  s_same.confirmed();
+  let m_same_link = s_same.moved(t_ms(0), &p_z2_p2, 1_200, 1, ms(1_000));
+  assert!(m_same_link.is_port_only);
+  check_ok(&s_same);
+
+  // Client local_changed across links is not port-only; across ports on the same link is.
+  let mut c = Paths::new(true, true, Path::new(ll(1, 5000, 2, 0), peer_z2), true);
+  c.confirmed();
+  let mc1 = c.local_changed(ll(1, 5000, 3, 0), 1);
+  assert!(!mc1.is_port_only);
+  let mc2 = c.local_changed(ll(1, 5001, 3, 77), 2);
+  assert!(mc2.is_port_only);
+  check_ok(&c);
+
+  #[cfg(feature = "simulation")]
+  {
+    let d_z2 = Paths::new(false, true, p_z2, false).digest();
+    let d_z3 = Paths::new(false, true, p_z3, false).digest();
+    let d_z2_flow = Paths::new(
+      false,
+      true,
+      Path::new(ll(1, 443, 2, 55), ll(2, 5000, 2, 88)),
+      false,
+    )
+    .digest();
+    assert_ne!(d_z2, d_z3);
+    assert_eq!(d_z2, d_z2_flow);
+  }
+}
+
 // ── Independent second model (10,000 seeds × 200 steps) ──────────────────────
 
 struct Rng(u64);
@@ -1828,9 +1903,8 @@ impl ReferencePaths {
   }
 
   fn moved(&mut self, now: Time, path: &Path, octets: usize, theirs: u64, span: Duration) -> Moved {
-    let is_port_only = canonical_ip(self.in_use.path.local().ip())
-      == canonical_ip(path.local().ip())
-      && canonical_ip(self.in_use.path.peer().ip()) == canonical_ip(path.peer().ip());
+    let is_port_only = same_ip(self.in_use.path.local(), path.local())
+      && same_ip(self.in_use.path.peer(), path.peer());
     if self.in_use.path == *path {
       let gone = self.set_theirs(Spot::InUse, Some(theirs));
       return Moved {
@@ -1925,7 +1999,7 @@ impl ReferencePaths {
   }
 
   fn local_changed(&mut self, local: SocketAddr, theirs: u64) -> Moved {
-    let is_port_only = canonical_ip(self.in_use.path.local().ip()) == canonical_ip(local.ip());
+    let is_port_only = same_ip(self.in_use.path.local(), local);
     let new_path = Path::new(local, self.in_use.path.peer());
     let old = self.in_use.theirs;
     if self.last.as_ref().is_some_and(|l| l.path == new_path) {

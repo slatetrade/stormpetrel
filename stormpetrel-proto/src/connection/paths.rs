@@ -3,7 +3,9 @@
 
 use core::{net::SocketAddr, time::Duration};
 
-use super::{Path, canonical_ip, same_addr};
+#[cfg(feature = "simulation")]
+use super::canonical_ip;
+use super::{Path, same_addr, same_ip};
 use crate::time::Time;
 
 #[cfg(feature = "simulation")]
@@ -578,8 +580,8 @@ impl Paths {
       };
     };
 
-    let is_port_only = canonical_ip(old_path.local().ip()) == canonical_ip(path.local().ip())
-      && canonical_ip(old_path.peer().ip()) == canonical_ip(path.peer().ip());
+    let is_port_only =
+      same_ip(old_path.local(), path.local()) && same_ip(old_path.peer(), path.peer());
 
     // Moving onto the already-active path: update its peer ID only.
     if old_path == *path {
@@ -706,7 +708,7 @@ impl Paths {
       };
     };
 
-    let is_port_only = canonical_ip(old_path.local().ip()) == canonical_ip(local.ip());
+    let is_port_only = same_ip(old_path.local(), local);
     let new_path = Path::new(local, old_path.peer());
     let old_theirs = self.in_use.theirs();
 
@@ -1273,8 +1275,18 @@ impl Paths {
         Some(p) => {
           h.write_u8(1);
           h.write_bytes(&canonical_ip(p.local().ip()));
+          if let SocketAddr::V6(v6) = p.local()
+            && v6.ip().is_unicast_link_local()
+          {
+            h.write_u32(v6.scope_id());
+          }
           h.write_u16(p.local().port());
           h.write_bytes(&canonical_ip(p.peer().ip()));
+          if let SocketAddr::V6(v6) = p.peer()
+            && v6.ip().is_unicast_link_local()
+          {
+            h.write_u32(v6.scope_id());
+          }
           h.write_u16(p.peer().port());
           h.write_u8(place.validation as u8);
           h.write_u64(place.came);

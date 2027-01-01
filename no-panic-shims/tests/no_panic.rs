@@ -852,7 +852,7 @@ no_panic_shim! {
 }
 
 no_panic_shim! {
-  /// Shim over `Streams::write_again` and `Streams::write_new`.
+  /// Shim over `Streams::write_again`.
   fn shim_streams_write_octets(
     s: &mut NoPanicStreams,
     level: u8,

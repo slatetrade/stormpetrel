@@ -238,6 +238,17 @@ impl NoPanicStreams {
       let _ = s.send(id, b"no-panic stream payload".as_slice());
       let _ = s.finish(id);
     }
+    let mut seed_out = [0u8; 256];
+    let mut first = None;
+    let _ = s.write_new(Level::Data, &mut seed_out, |it| {
+      if first.is_none() {
+        first = Some(it);
+      }
+      true
+    });
+    if let Some(it) = first {
+      s.settle(it, Fate::Lost);
+    }
     let _ = s.write_crypto(Level::Initial, b"no-panic crypto payload".as_slice());
     let _ = s.send_datagram(b"no-panic dgram".as_slice(), 1_200);
     let mut needed = Needed::default();
@@ -324,7 +335,7 @@ pub fn streams_receive(
   acc.wrapping_add(s.0.live_streams() as u64)
 }
 
-/// Forwards to `Streams::write_again` and `Streams::write_new`.
+/// Forwards to non-allocating `Streams::write_again`.
 #[inline]
 pub fn streams_write_octets(
   s: &mut NoPanicStreams,
@@ -334,22 +345,13 @@ pub fn streams_write_octets(
 ) -> usize {
   let lvl = level_of(level);
   let mut left = allow_items;
-  let n1 = s.0.write_again(lvl, out, |_| {
+  s.0.write_again(lvl, out, |_| {
     if left == 0 {
       return false;
     }
     left = left.saturating_sub(1);
     true
-  });
-  let rest = out.get_mut(n1..).unwrap_or(&mut []);
-  let n2 = s.0.write_new(lvl, rest, |_| {
-    if left == 0 {
-      return false;
-    }
-    left = left.saturating_sub(1);
-    true
-  });
-  n1.saturating_add(n2)
+  })
 }
 
 /// Forwards to `Streams::write_control` and `Streams::write_datagram`.

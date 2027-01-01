@@ -489,6 +489,13 @@ impl<A: Allocator> WaitQueues<A> {
     self.queues.get(level.index()).map_or(0, Ring::len)
   }
 
+  /// Returns the currently allocated slot capacity of `level`'s wait queue.
+  #[cfg(test)]
+  #[inline]
+  pub(crate) fn cap(&self, level: Level) -> usize {
+    self.queues.get(level.index()).map_or(0, Ring::cap)
+  }
+
   /// Inspects waiting item `at` in `level` without removing it (for tests).
   #[cfg(test)]
   #[inline]

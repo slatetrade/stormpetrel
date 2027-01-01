@@ -851,4 +851,12 @@ impl<B, A: Allocator> Streams<B, A> {
   pub(crate) fn recv_rows_capacity(&self) -> usize {
     self.recv_pool.rows_capacity()
   }
+
+  pub(crate) fn wait_len(&self, level: Level) -> usize {
+    self.wait.len(level)
+  }
+
+  pub(crate) fn wait_cap(&self, level: Level) -> usize {
+    self.wait.cap(level)
+  }
 }

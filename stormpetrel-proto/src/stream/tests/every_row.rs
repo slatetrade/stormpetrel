@@ -1374,3 +1374,115 @@ fn release_holds_slot_and_max_streams_until_app_lets_go() {
   );
   assert!(cli.open(StreamDir::Uni).is_ok());
 }
+
+#[test]
+fn two_hundred_streams_all_lost_at_once_all_retransmit() {
+  let count = 200u32;
+  let limits = Limits::new()
+    .with_max_local_bidi_streams(count)
+    .with_max_peer_bidi_streams(count)
+    .with_max_chunks(256)
+    .with_max_items(256)
+    .with_max_send_octets(64 * 1024)
+    .with_connection_window(64 * 1024)
+    .with_stream_window(4_096);
+  let mut sender: Streams<Vec<u8>, Global> = Streams::new_in(true, limits, Global);
+  sender
+    .peer_limits(peer_limits_for(64 * 1024, 4_096, u64::from(count), 0, None))
+    .unwrap();
+  let mut peer: Streams<Vec<u8>, Global> = Streams::with_reserved(false, limits, Global).unwrap();
+
+  let mut ids = Vec::with_capacity(count as usize);
+  for i in 0..count {
+    let id = sender.open(StreamDir::Bidi).unwrap();
+    sender.send(id, vec![(i & 0xff) as u8; 100]).unwrap();
+    sender.finish(id).unwrap();
+    ids.push(id);
+  }
+
+  let mut sent_items = Vec::new();
+  let mut buf = [0u8; 1_200];
+  loop {
+    let n = sender.write_new(Level::Data, &mut buf, |it| {
+      sent_items.push(it);
+      true
+    });
+    if n == 0 {
+      break;
+    }
+  }
+  assert_eq!(sent_items.len(), (count as usize) * 2);
+
+  // Every octets item and every End item is lost at once; all 400 must wait.
+  for &it in &sent_items {
+    sender.settle(it, Fate::Lost);
+  }
+  assert_eq!(sender.wait_len(Level::Data), (count as usize) * 2);
+
+  // Retransmit every waiting item, deliver to peer, and verify all 200 streams complete.
+  let mut resent_items = Vec::new();
+  let mut got = vec![(Vec::new(), false); count as usize];
+  loop {
+    let n = sender.write_again(Level::Data, &mut buf, |it| {
+      resent_items.push(it);
+      true
+    });
+    if n == 0 {
+      break;
+    }
+    deliver_payload(
+      &mut peer,
+      Level::Data,
+      &buf[..n],
+      |sid, _, data, end| {
+        let idx = sid.index() as usize;
+        got[idx].0.extend_from_slice(data);
+        if end {
+          got[idx].1 = true;
+        }
+        data.len()
+      },
+      |_, _| 0,
+    )
+    .unwrap();
+  }
+  assert_eq!(sender.wait_len(Level::Data), 0);
+  assert_eq!(resent_items.len(), (count as usize) * 2);
+  for &it in &resent_items {
+    sender.settle(it, Fate::Acked);
+  }
+  assert_eq!(sender.live_data_items(), 0);
+  assert_eq!(sender.live_chunks(), 0);
+  for (i, (bytes, saw_end)) in got.iter().enumerate() {
+    assert!(*saw_end, "stream {i} missed End on retransmit");
+    assert_eq!(bytes.as_slice(), vec![(i & 0xff) as u8; 100].as_slice());
+  }
+  let _ = ids;
+}
+
+#[test]
+fn one_mib_handed_over_without_writes_keeps_wait_queue_at_first_step() {
+  let one_mib = 1_024 * 1_024usize;
+  let limits = Limits::new()
+    .with_max_local_bidi_streams(4)
+    .with_max_chunks(256)
+    .with_max_items(2_048)
+    .with_max_send_octets(2 * 1_024 * 1_024);
+  let mut s: Streams<Vec<u8>, Global> = Streams::new_in(true, limits, Global);
+  s.peer_limits(peer_limits_for(
+    2 * 1_024 * 1_024,
+    2 * 1_024 * 1_024,
+    4,
+    0,
+    None,
+  ))
+  .unwrap();
+
+  let id = s.open(StreamDir::Bidi).unwrap();
+  s.send(id, vec![0x5au8; one_mib]).unwrap();
+  assert!(
+    s.wait_cap(Level::Data) <= 8,
+    "wait queue grew to {} slots before any frame was written",
+    s.wait_cap(Level::Data)
+  );
+}

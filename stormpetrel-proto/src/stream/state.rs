@@ -918,21 +918,11 @@ impl<B, A: Allocator> Streams<B, A> {
       .stores
       .find(stream, self.is_client)
       .ok_or(SendError::InvalidState)?;
-    let (_, s) = self.stores.get(place).ok_or(SendError::InvalidState)?;
+    let (_, s) = self.stores.get_mut(place).ok_or(SendError::InvalidState)?;
     if !s.can_accept_send() {
       return Err(SendError::InvalidState);
     }
-    let need_wait = self
-      .live_data_items
-      .saturating_add(self.live_streams())
-      .saturating_add(4);
-    self
-      .wait
-      .ensure_cap(Level::Data, need_wait)
-      .map_err(|_| SendError::NoMemory)?;
-    if let Some((_, s)) = self.stores.get_mut(place) {
-      s.finish_called = true;
-    }
+    s.finish_called = true;
     self.ranks.enqueue(place, &mut self.stores);
     Ok(())
   }
@@ -1254,7 +1244,8 @@ impl<B, A: Allocator> Streams<B, A> {
           .get(owner)
           .is_none_or(|(_, s)| s.reset_code.is_some() || s.send_ended);
         if fate == Fate::Lost && !is_reset {
-          let _ = self.wait.push(Level::Data, item);
+          let waits = self.wait.push(Level::Data, item);
+          debug_assert!(waits, "an item has a place before it is made");
         } else {
           self.ack_stream_octets(owner, chunk, len);
         }
@@ -1265,7 +1256,8 @@ impl<B, A: Allocator> Streams<B, A> {
           .get(place)
           .is_none_or(|(_, s)| s.reset_code.is_some() || s.send_ended);
         if fate == Fate::Lost && !is_reset {
-          let _ = self.wait.push(Level::Data, item);
+          let waits = self.wait.push(Level::Data, item);
+          debug_assert!(waits, "an item has a place before it is made");
           return;
         }
         let mut finished = false;

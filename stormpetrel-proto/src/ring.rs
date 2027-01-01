@@ -34,6 +34,13 @@ impl<T, A: Allocator> Ring<T, A> {
   pub(crate) const fn most(&self) -> usize {
     self.items.most()
   }
+
+  /// Returns the currently allocated slot capacity of this ring.
+  #[cfg(test)]
+  #[inline]
+  pub(crate) fn cap(&self) -> usize {
+    self.items.len()
+  }
 }
 
 impl<T: Copy + Default, A: Allocator> Ring<T, A> {

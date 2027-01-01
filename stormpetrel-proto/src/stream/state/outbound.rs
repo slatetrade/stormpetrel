@@ -24,6 +24,20 @@ use crate::simulation::{MARK_STREAM_DATAGRAM_DROPPED_OVERSIZED, MARK_STREAM_RETR
 use super::{MAX_COALESCED_PICKS, Streams};
 
 impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
+  /// The places that the queue of Data needs so that everything that lives could wait there at
+  /// once: the items of octets and `more` new ones, one end for each stream, and what CRYPTO
+  /// becomes.
+  fn data_places(&self, more: usize) -> usize {
+    let crypto = self.crypto.get(Level::Data).open_octets >> 6;
+    self
+      .live_data_items
+      .saturating_add(more)
+      .saturating_add(self.live_streams())
+      .saturating_add(usize::try_from(crypto).unwrap_or(usize::MAX))
+      .saturating_add(self.chunks.crypto_chunks_used())
+      .saturating_add(4)
+  }
+
   /// Hands `octets` to `stream` all-or-nothing. Each chunk consumes an item, so
   /// callers producing many tiny pieces should gather them first.
   pub(crate) fn send(&mut self, stream: StreamId, octets: B) -> Result<(), (B, SendError)> {
@@ -58,18 +72,6 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
       || self.chunks.send_octets_used().saturating_add(len_u64) > self.limits.max_send_octets()
     {
       return Err((octets, SendError::Held(Held::Memory)));
-    }
-    let need_wait = self
-      .live_data_items
-      .saturating_add(
-        usize::try_from(self.chunks.send_octets_used().saturating_add(len_u64) >> 6)
-          .unwrap_or(usize::MAX),
-      )
-      .saturating_add(self.chunks.stream_chunks_used())
-      .saturating_add(self.live_streams())
-      .saturating_add(4);
-    if self.wait.ensure_cap(Level::Data, need_wait).is_err() {
-      return Err((octets, SendError::NoMemory));
     }
     let chunk_idx = match self.chunks.alloc(place, queued_end, len_u32, octets) {
       Ok(i) => i,
@@ -116,10 +118,17 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
     else {
       return Err((octets, CryptoError::NoMemory));
     };
-    let need_wait = usize::try_from(c_copy.open_octets.saturating_add(len_u64) >> 6)
-      .unwrap_or(usize::MAX)
-      .saturating_add(self.chunks.crypto_chunks_used())
-      .saturating_add(4);
+    let need_wait = if level == Level::Data {
+      let places = usize::try_from(len_u64 >> 6)
+        .unwrap_or(usize::MAX)
+        .saturating_add(1);
+      self.data_places(places)
+    } else {
+      usize::try_from(c_copy.open_octets.saturating_add(len_u64) >> 6)
+        .unwrap_or(usize::MAX)
+        .saturating_add(self.chunks.crypto_chunks_used())
+        .saturating_add(4)
+    };
     if self.wait.ensure_cap(level, need_wait).is_err() {
       return Err((octets, CryptoError::NoMemory));
     }
@@ -173,7 +182,7 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
     written
   }
 
-  // ── Octet Frame Writing (Non-Allocating) ───────────────────────────────────
+  // ── Octet Frame Writing ────────────────────────────────────────────────────
 
   pub(crate) fn write_again(
     &mut self,
@@ -392,6 +401,10 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
       return pos;
     }
     while let Some((rank, place)) = self.ranks.front() {
+      let places = self.data_places(MAX_COALESCED_PICKS);
+      if self.wait.ensure_cap(Level::Data, places).is_err() {
+        break;
+      }
       let Some((id, s_copy)) = self.stores.get(place).map(|(id, s)| (id, *s)) else {
         self.ranks.remove(place, &mut self.stores);
         continue;

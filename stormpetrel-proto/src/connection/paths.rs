@@ -13,6 +13,9 @@ use crate::simulation::{
   MARK_PATHS_VALIDATION_LOST,
 };
 
+#[cfg(test)]
+mod tests;
+
 /// Maximum queued `PATH_RESPONSE` payloads held across all tracked paths
 /// (144 octets total, fitting comfortably beside other frames).
 pub(crate) const ANSWERS_MOST: usize = 16;

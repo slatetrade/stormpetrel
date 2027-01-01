@@ -1,0 +1,14 @@
+diff --git a/stormpetrel-proto/src/connection/config.rs b/stormpetrel-proto/src/connection/config.rs
+index 9dcdc63..15d025b 100644
+--- a/stormpetrel-proto/src/connection/config.rs
++++ b/stormpetrel-proto/src/connection/config.rs
+@@ -50,8 +50,7 @@ const fn round_up_ms(d: Duration, max_ms: u64) -> Duration {
+     .as_secs()
+     .saturating_mul(1_000)
+     .saturating_add(d.subsec_millis() as u64);
+-  let extra = (d.subsec_nanos() > d.subsec_millis().saturating_mul(1_000_000)) as u64;
+-  let ms = base_ms.saturating_add(extra);
++  let ms = base_ms;
+   let clamped = if ms > max_ms { max_ms } else { ms };
+   Duration::from_millis(clamped)
+ }

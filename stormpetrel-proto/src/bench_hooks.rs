@@ -1,11 +1,19 @@
 //! Benchmark hooks for private `recovery`, `received` and `keys` modules (W12 perf).
 //! Doc-hidden and exempt from semver.
 
-use core::time::Duration;
+use core::{
+  net::{IpAddr, Ipv4Addr, SocketAddr},
+  time::Duration,
+};
 use std::{alloc::Global, vec::Vec};
 
 use crate::{
   cid::ConnectionId,
+  connection::Path,
+  endpoint::{
+    Handle,
+    attempts::{AttemptLimits, Attempts, First, Judged},
+  },
   frame::{AckFrame, AckRange, Frame, StreamDir, StreamFrame, decode_frame, encode_ack},
   keys::{
     hollow::{Hollow, HollowKeys},
@@ -483,5 +491,54 @@ impl BenchKeys {
       packet,
     );
     opened.map_or(0, |opened| opened.payload().len())
+  }
+}
+
+/// Zero-allocation server attempt begin/take benchmark harness.
+pub struct BenchAttempts {
+  attempts: Attempts<Global>,
+  path: Path,
+  first: First,
+}
+
+impl BenchAttempts {
+  /// Creates an `Attempts` queue pre-allocated for `begin`/`take` cycles.
+  pub fn new() -> Option<Self> {
+    let attempts = Attempts::new_in(AttemptLimits::new(), Global).ok()?;
+    let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 443);
+    let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 5000);
+    let first = First {
+      to: ConnectionId::from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]).ok()?,
+      from: ConnectionId::from_slice(&[8, 7, 6, 5, 4, 3, 2, 1]).ok()?,
+    };
+    Some(Self {
+      attempts,
+      path: Path::new(local, peer),
+      first,
+    })
+  }
+
+  /// Runs `n` `begin` + `more` + `take` cycles with zero heap allocations.
+  #[inline]
+  pub fn run_begin_take(&mut self, n: usize) -> u64 {
+    let mut acc = 0u64;
+    for i in 0..n {
+      let at = Time::from_nanos((i as u64).saturating_mul(1_000));
+      if let Some(slot) = self.attempts.begin(
+        at,
+        1_700_000_000,
+        self.path,
+        self.first,
+        Judged::None,
+        1_200,
+        Handle::new(i as u32, 0),
+      ) {
+        let _ = self.attempts.more(slot, 1_200);
+        if let Some(accepted) = self.attempts.take(slot) {
+          acc = acc.wrapping_add(accepted.at().as_nanos());
+        }
+      }
+    }
+    acc
   }
 }

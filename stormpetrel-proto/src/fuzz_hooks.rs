@@ -1296,7 +1296,158 @@ pub fn fuzz_nobody(_data: &[u8]) -> Result<(), &'static str> {
 }
 
 /// Fuzzes server-side incoming connection attempts and token replay tracking.
-pub fn fuzz_attempts(_data: &[u8]) -> Result<(), &'static str> {
+pub fn fuzz_attempts(data: &[u8]) -> Result<(), &'static str> {
+  use core::net::Ipv4Addr;
+  use std::alloc::Global;
+
+  use crate::{
+    connection::Path,
+    endpoint::{
+      Handle,
+      attempts::{AttemptLimits, Attempts, First, Judged, judge, write_refusal},
+      used::{NoTokens, TwoPeriods, UsedTokens},
+    },
+  };
+
+  let Some((&cfg, mut rest)) = data.split_first() else {
+    return Ok(());
+  };
+  let max_att_u8 = (cfg & 0x0f).saturating_add(1);
+  let max_att = u32::from(max_att_u8);
+  let max_dg = ((cfg >> 4) & 0x03).saturating_add(1);
+  let max_octets = usize::from(max_att_u8).saturating_mul(2_400);
+  let limits = AttemptLimits::new()
+    .with_attempts(max_att)
+    .with_datagrams(max_dg)
+    .with_octets(max_octets)
+    .with_age(Duration::from_secs(10));
+  let Ok(mut attempts) = Attempts::new_in(limits, Global) else {
+    return Ok(());
+  };
+  let Ok(mut used) = TwoPeriods::new_in(16, Duration::from_secs(5), [cfg; 16], Global) else {
+    return Ok(());
+  };
+  let plain = Plain::new(u64::from(cfg).saturating_add(1));
+  let ages = TokenAges::new();
+
+  let mut slots: [Option<u32>; 16] = [None; 16];
+  let mut now_ns = 1_000_000u64;
+  let local = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 443);
+
+  while let Some((&op, tail)) = rest.split_first() {
+    let a = tail.first().copied().unwrap_or(0);
+    let b = tail.get(1).copied().unwrap_or(0);
+    let step = if tail.len() >= 2 { 2 } else { tail.len() };
+    rest = tail.get(step..).unwrap_or(&[]);
+
+    now_ns = now_ns.saturating_add(u64::from(a).saturating_mul(100_000_000));
+    let now = Time::from_nanos(now_ns);
+    let peer = SocketAddr::new(
+      IpAddr::V4(Ipv4Addr::new(198, 51, 100, (a & 7).saturating_add(1))),
+      5_000u16.saturating_add(u16::from(b & 7)),
+    );
+    let path = Path::new(local, peer);
+    let to = ConnectionId::from_slice(&[a, b, 1, 2, 3, 4, 5, 6]).unwrap_or_default();
+    let from = ConnectionId::from_slice(&[b, a, 7, 8, 9, 10, 11, 12]).unwrap_or_default();
+    let first = First { to, from };
+    let idx = usize::from(a & 0x0f);
+    let slot = slots
+      .get(idx)
+      .copied()
+      .flatten()
+      .unwrap_or(u32::from(b & 0x1f));
+
+    match op & 0x07 {
+      0 | 1 => {
+        let octets = usize::from(b).saturating_mul(16).saturating_add(1_200);
+        let judged = match (op >> 3) & 3 {
+          0 => Judged::None,
+          1 => Judged::Validated { first_id: None },
+          2 => Judged::Validated {
+            first_id: Some(from),
+          },
+          _ => Judged::Invalid,
+        };
+        if let Some(s) = attempts.begin(
+          now,
+          1_700_000_000,
+          path,
+          first,
+          judged,
+          octets,
+          Handle::new(u32::from(a), u32::from(b)),
+        ) && let Some(dst) = slots.get_mut(idx)
+        {
+          *dst = Some(s);
+        }
+      }
+      2 => {
+        let _ = attempts.more(slot, usize::from(b).saturating_mul(16));
+      }
+      3 => {
+        let _ = attempts.view(slot);
+      }
+      4 => {
+        let _ = attempts.take(slot);
+      }
+      5 => {
+        let _ = attempts.forget(slot);
+      }
+      6 => {
+        let fire = if (op & 0x08) != 0 {
+          attempts.deadline().unwrap_or(now).max(now)
+        } else {
+          now
+        };
+        now_ns = fire.as_nanos();
+        let _ = attempts.expire(fire);
+      }
+      _ => {
+        let mut salt = [0u8; 16];
+        if let Some(first_two) = salt.get_mut(..2) {
+          first_two.copy_from_slice(&[a & 7, b & 7]);
+        }
+        let _ = NoTokens.take(&salt, now);
+        let _ = used.take(&salt, now);
+        let mut tok = [0u8; MAX_TOKEN_LEN];
+        let tlen = write_token(
+          &plain,
+          &salt,
+          &TokenFor::Address,
+          peer,
+          1_700_000_000,
+          &mut tok,
+        )
+        .unwrap_or(0);
+        let _ = judge(
+          &plain,
+          tok.get(..tlen).unwrap_or(&[]),
+          peer,
+          &to,
+          now,
+          1_700_000_000,
+          ages,
+          &mut used,
+        );
+        let mut out = [0u8; 128];
+        let _ = write_refusal(
+          &plain,
+          &first,
+          TransportError::ConnectionRefused,
+          out.get_mut(..usize::from(b).min(128)).unwrap_or(&mut []),
+        );
+      }
+    }
+
+    #[cfg(feature = "simulation")]
+    {
+      if attempts.check().is_err() {
+        return Err("attempts invariant broken");
+      }
+      let _ = attempts.digest();
+      let _ = attempts.marks();
+    }
+  }
   Ok(())
 }
 

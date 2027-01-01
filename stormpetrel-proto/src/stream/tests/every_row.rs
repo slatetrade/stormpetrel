@@ -1495,7 +1495,7 @@ fn crypto_large_flight_257_items_all_lost_and_200kb_in_70_octet_packets() {
   let limits = Limits::new().with_max_crypto_octets(256 * 1024);
   let mut sender: Streams<Vec<u8>, Global> = Streams::with_reserved(true, limits, Global).unwrap();
   let mut peer: Streams<Vec<u8>, Global> = Streams::with_reserved(false, limits, Global).unwrap();
-  let flight_257: Vec<u8> = (0..(257 * 512))
+  let flight_257: Vec<u8> = (0usize..(257 * 512))
     .map(|i| (i.wrapping_mul(17).wrapping_add(3) & 0xff) as u8)
     .collect();
   sender
@@ -1589,7 +1589,7 @@ fn crypto_large_flight_257_items_all_lost_and_200kb_in_70_octet_packets() {
   //    1-byte type + 4-byte offset past 16,384 + 2-byte length + 64-byte
   //    MIN_NEW_FRAME_ROOM payload) with loss every alternate round delivers
   //    every octet cleanly with zero leaks.
-  let flight_200k: Vec<u8> = (0..(200 * 1024))
+  let flight_200k: Vec<u8> = (0usize..(200 * 1024))
     .map(|i| (i.wrapping_mul(31).wrapping_add(7) & 0xff) as u8)
     .collect();
   let mut s2: Streams<Vec<u8>, Global> = Streams::new_in(true, limits, Global);

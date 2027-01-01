@@ -3,8 +3,18 @@
 //! Each row executes `n` operations inside the measured region with zero heap
 //! allocations and pre-encoded wire inputs built outside the region:
 //!
+//! - `quic_long_header`: Step-1 `decode_packet` + Step-2 `decode_unprotected`
+//!   + `packet_number::decode` over a QUIC v1 Initial long header.
 //! - `quic_short_header`: Step-1 `decode_packet` + Step-2 `decode_unprotected`
 //!   + `packet_number::decode` over an 8-byte-CID 1-RTT short header.
+//! - `quic_coalesced_3`: `decode_datagram` over 3 coalesced packets in one
+//!   datagram (Initial + Handshake + 1-RTT short header).
+//! - `quic_packet_read`: full 1-RTT short header decode + `decode_payload`
+//!   walking an `ACK` (4 ranges) and a 1,150-octet `STREAM` frame.
+//! - `quic_packet_write`: full 1-RTT short header encode + `encode_ack` (4
+//!   ranges) + 1,150-octet `STREAM` frame encode into a stack buffer.
+//! - `quic_params_read` / `quic_params_write`: `transport_params::decode` and
+//!   `transport_params::encode` over a realistic QUIC v1 parameter set.
 //! - `quic_stream_frame`: `frame::decode_frame` over a `STREAM` frame with
 //!   offset, explicit length, and 64-byte payload.
 //! - `quic_ack_1`, `quic_ack_8`, `quic_ack_64`: `frame::decode_frame` plus full
@@ -21,13 +31,49 @@ use std::hint::black_box;
 
 use stormpetrel_proto::{
   __bench::{BenchFullRing, BenchReceived, BenchRecovery},
-  AckRange, ConnectionId, EncodedPacketNumber, Frame, PacketNumberLen, ShortHeader, StreamFrame,
-  frame::{decode_frame, encode_ack},
-  packet::decode_packet,
-  packet_number,
+  AckRange, ConnectionId, EncodedPacketNumber, EndpointRole, Frame, InitialHeader, LongHeader,
+  LongHeaderKind, PacketNumberLen, ShortHeader, StreamFrame, TransportParameters,
+  frame::{decode_frame, decode_payload, encode_ack},
+  packet::{decode_datagram, decode_packet},
+  packet_number, transport_params,
 };
 
 use super::Region;
+
+pub(super) fn long_header(n: usize, region: &mut Region<'_>) {
+  let dcid = ConnectionId::from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88])
+    .expect("8-byte DCID");
+  let scid = ConnectionId::from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02])
+    .expect("8-byte SCID");
+  let pn = EncodedPacketNumber::new(PacketNumberLen::Two, 0x0042);
+  let hdr = InitialHeader::new(dcid, scid, &[0x99; 16], 48, pn);
+  let mut wire = [0u8; 128];
+  let written = hdr.encode(&mut wire).expect("encode initial header");
+  let pkt_len = written.len() + 48;
+  let pkt = &wire[..pkt_len];
+
+  let check = || -> u64 {
+    let (consumed, parsed) = decode_packet(pkt, 8).expect("step 1");
+    assert_eq!(consumed, pkt_len);
+    let unprot = parsed.decode_unprotected(pkt).expect("step 2");
+    packet_number::decode(Some(0x0040), unprot.truncated_pn(), unprot.pn_len())
+  };
+  assert_eq!(check(), 0x0042);
+
+  region(&mut || {
+    let mut acc = 0u64;
+    for _ in 0..n {
+      let slice = black_box(pkt);
+      let (_, parsed) = decode_packet(slice, 8).expect("step 1");
+      let unprot = parsed.decode_unprotected(slice).expect("step 2");
+      let full = packet_number::decode(Some(0x0040), unprot.truncated_pn(), unprot.pn_len());
+      acc = acc
+        .wrapping_add(full)
+        .wrapping_add(unprot.payload().len() as u64);
+    }
+    black_box(acc);
+  });
+}
 
 pub(super) fn short_header(n: usize, region: &mut Region<'_>) {
   let cid = ConnectionId::from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88])
@@ -56,6 +102,214 @@ pub(super) fn short_header(n: usize, region: &mut Region<'_>) {
       acc = acc
         .wrapping_add(full)
         .wrapping_add(unprot.payload().len() as u64);
+    }
+    black_box(acc);
+  });
+}
+
+pub(super) fn coalesced_3(n: usize, region: &mut Region<'_>) {
+  let dcid = ConnectionId::from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88])
+    .expect("8-byte DCID");
+  let scid = ConnectionId::from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 0x02])
+    .expect("8-byte SCID");
+  let mut dgram = [0u8; 512];
+  let mut pos = 0usize;
+
+  let init_hdr = InitialHeader::new(
+    dcid,
+    scid,
+    &[],
+    48,
+    EncodedPacketNumber::new(PacketNumberLen::Two, 1),
+  );
+  let w1 = init_hdr.encode(&mut dgram[pos..]).expect("encode initial");
+  pos += w1.len() + 48;
+
+  let hs_hdr = LongHeader::new(
+    LongHeaderKind::Handshake,
+    dcid,
+    scid,
+    64,
+    EncodedPacketNumber::new(PacketNumberLen::Two, 2),
+  );
+  let w2 = hs_hdr.encode(&mut dgram[pos..]).expect("encode handshake");
+  pos += w2.len() + 64;
+
+  let short_hdr = ShortHeader::new(
+    dcid,
+    true,
+    false,
+    EncodedPacketNumber::new(PacketNumberLen::Two, 3),
+  );
+  let w3 = short_hdr.encode(&mut dgram[pos..]).expect("encode short");
+  pos += w3.len() + 48;
+
+  let wire = &dgram[..pos];
+  assert_eq!(decode_datagram(wire, 8).count(), 3);
+
+  region(&mut || {
+    let mut acc = 0usize;
+    for _ in 0..n {
+      for pkt in decode_datagram(black_box(wire), 8) {
+        let p = pkt.expect("valid coalesced packet");
+        acc = acc.wrapping_add(p.raw().len());
+      }
+    }
+    black_box(acc);
+  });
+}
+
+fn sample_packet_ack_ranges() -> [AckRange; 4] {
+  [
+    AckRange::new(100, 108).expect("range 0"),
+    AckRange::new(90, 96).expect("range 1"),
+    AckRange::new(80, 86).expect("range 2"),
+    AckRange::new(70, 76).expect("range 3"),
+  ]
+}
+
+pub(super) fn packet_read(n: usize, region: &mut Region<'_>) {
+  let cid = ConnectionId::from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88])
+    .expect("8-byte CID");
+  let pn = EncodedPacketNumber::new(PacketNumberLen::Two, 0x1234);
+  let hdr = ShortHeader::new(cid, true, false, pn);
+  let ranges = sample_packet_ack_ranges();
+  let stream_data = [0x5au8; 1_150];
+  let stream = Frame::Stream(StreamFrame::new(4, 65_536, &stream_data, false).expect("stream"));
+
+  let mut wire = [0u8; 1_452];
+  let written_hdr = hdr.encode(&mut wire).expect("header");
+  let mut pos = written_hdr.len();
+  pos += encode_ack(25, &ranges, None, &mut wire[pos..]).expect("ack");
+  pos += stream.encode(&mut wire[pos..]).expect("stream");
+  let pkt = &wire[..pos];
+
+  region(&mut || {
+    let mut acc = 0u64;
+    for _ in 0..n {
+      let slice = black_box(pkt);
+      let (_, parsed) = decode_packet(slice, 8).expect("step 1");
+      let unprot = parsed.decode_unprotected(slice).expect("step 2");
+      let full_pn = packet_number::decode(Some(0x1230), unprot.truncated_pn(), unprot.pn_len());
+      acc = acc.wrapping_add(full_pn);
+      for frame in decode_payload(unprot.payload()).expect("payload") {
+        match frame.expect("frame") {
+          Frame::Ack(ack) => {
+            for r in ack.ranges() {
+              acc = acc.wrapping_add(r.smallest()).wrapping_add(r.largest());
+            }
+          }
+          Frame::Stream(s) => {
+            acc = acc
+              .wrapping_add(s.stream_id())
+              .wrapping_add(s.offset())
+              .wrapping_add(s.data().len() as u64);
+          }
+          _ => {}
+        }
+      }
+    }
+    black_box(acc);
+  });
+}
+
+pub(super) fn packet_write(n: usize, region: &mut Region<'_>) {
+  let cid = ConnectionId::from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88])
+    .expect("8-byte CID");
+  let pn = EncodedPacketNumber::new(PacketNumberLen::Two, 0x1234);
+  let hdr = ShortHeader::new(cid, true, false, pn);
+  let ranges = sample_packet_ack_ranges();
+  let stream_data = [0x5au8; 1_150];
+  let stream = Frame::Stream(StreamFrame::new(4, 65_536, &stream_data, false).expect("stream"));
+  let mut out = [0u8; 1_452];
+
+  region(&mut || {
+    let mut acc = 0usize;
+    for _ in 0..n {
+      let buf = black_box(&mut out);
+      let written_hdr = hdr.encode(buf).expect("header");
+      let mut pos = written_hdr.len();
+      pos += encode_ack(25, &ranges, None, &mut buf[pos..]).expect("ack");
+      pos += stream.encode(&mut buf[pos..]).expect("stream");
+      acc = acc.wrapping_add(pos);
+    }
+    black_box(acc);
+  });
+}
+
+fn sample_transport_params() -> TransportParameters {
+  let scid = ConnectionId::from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88])
+    .expect("8-byte CID");
+  TransportParameters::new()
+    .with_max_idle_timeout(30_000)
+    .expect("idle")
+    .with_max_udp_payload_size(1_452)
+    .expect("mtu")
+    .with_initial_max_data(4_194_304)
+    .expect("max_data")
+    .with_initial_max_stream_data_bidi_local(1_048_576)
+    .expect("bidi_local")
+    .with_initial_max_stream_data_bidi_remote(1_048_576)
+    .expect("bidi_remote")
+    .with_initial_max_stream_data_uni(1_048_576)
+    .expect("uni")
+    .with_initial_max_streams_bidi(128)
+    .expect("streams_bidi")
+    .with_initial_max_streams_uni(128)
+    .expect("streams_uni")
+    .with_ack_delay_exponent(3)
+    .expect("ack_exp")
+    .with_max_ack_delay(25)
+    .expect("max_ack")
+    .with_active_connection_id_limit(4)
+    .expect("cid_limit")
+    .with_initial_source_connection_id(Some(scid))
+    .with_max_datagram_frame_size(Some(1_452))
+    .expect("dgram")
+}
+
+pub(super) fn params_read(n: usize, region: &mut Region<'_>) {
+  let params = sample_transport_params();
+  let mut wire = [0u8; 256];
+  let len = transport_params::encode(
+    &params,
+    EndpointRole::Client,
+    0x0123_4567_89ab_cdef,
+    &mut wire,
+  )
+  .expect("encode params");
+  let encoded = &wire[..len];
+  let decoded = transport_params::decode(encoded, EndpointRole::Client).expect("decode params");
+  assert_eq!(decoded, params);
+
+  region(&mut || {
+    let mut acc = 0u64;
+    for _ in 0..n {
+      let tp =
+        transport_params::decode(black_box(encoded), EndpointRole::Client).expect("decode params");
+      acc = acc
+        .wrapping_add(tp.initial_max_data())
+        .wrapping_add(tp.max_udp_payload_size());
+    }
+    black_box(acc);
+  });
+}
+
+pub(super) fn params_write(n: usize, region: &mut Region<'_>) {
+  let params = sample_transport_params();
+  let mut out = [0u8; 256];
+
+  region(&mut || {
+    let mut acc = 0usize;
+    for _ in 0..n {
+      let written = transport_params::encode(
+        black_box(&params),
+        EndpointRole::Client,
+        0x0123_4567_89ab_cdef,
+        black_box(&mut out),
+      )
+      .expect("encode params");
+      acc = acc.wrapping_add(written);
     }
     black_box(acc);
   });

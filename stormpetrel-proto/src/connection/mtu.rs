@@ -67,7 +67,7 @@ enum Phase {
 
 const FLAG_TRIED_TOP: u8 = 1 << 0;
 const FLAG_GROWN_PENDING: u8 = 1 << 1;
-const FLAG_HAS_LAST_LOST: u8 = 1 << 2;
+const FLAG_HAS_OPEN: u8 = 1 << 2;
 
 /// DPLPMTUD search and burst-based black-hole detector (<= 224 octets inline).
 pub(crate) struct Mtu {
@@ -75,13 +75,14 @@ pub(crate) struct Mtu {
   probe_number: u64,
   wait_until: Time,
   probe_asked_at: Time,
-  last_lost_num: u64,
-  last_lost_at: Time,
+  open_begun: Time,
+  open_last: u64,
   burst_begun: [Time; TRACK_CAP],
   burst_last: [u64; TRACK_CAP],
   proof_num: [u64; TRACK_CAP],
   burst_least: [u16; TRACK_CAP],
   proof_size: [u16; TRACK_CAP],
+  open_least: u16,
   size: u16,
   our_most: u16,
   peer_most: u16,
@@ -109,13 +110,14 @@ impl Mtu {
       probe_number: 0,
       wait_until: Time::from_nanos(0),
       probe_asked_at: Time::from_nanos(0),
-      last_lost_num: 0,
-      last_lost_at: Time::from_nanos(0),
+      open_begun: Time::from_nanos(0),
+      open_last: 0,
       burst_begun: [Time::from_nanos(0); TRACK_CAP],
       burst_last: [0u64; TRACK_CAP],
       proof_num: [0u64; TRACK_CAP],
       burst_least: [0u16; TRACK_CAP],
       proof_size: [0u16; TRACK_CAP],
+      open_least: 0,
       size: MTU_FLOOR,
       our_most: clamped_most,
       peer_most: u16::MAX,
@@ -198,9 +200,10 @@ impl Mtu {
   /// previously validated path from packet number `first` onward.
   pub(crate) fn back(&mut self, first: u64) {
     self.first = first;
-    self.last_lost_num = 0;
-    self.last_lost_at = Time::from_nanos(0);
-    self.clear_flag(FLAG_HAS_LAST_LOST);
+    self.open_begun = Time::from_nanos(0);
+    self.open_last = 0;
+    self.open_least = 0;
+    self.clear_flag(FLAG_HAS_OPEN);
     self.burst_len = 0;
     self.proof_len = 0;
     self.burst_begun = [Time::from_nanos(0); TRACK_CAP];
@@ -245,12 +248,24 @@ impl Mtu {
     self.size
   }
 
+  #[inline]
+  fn probe_expired(&self, now: Time) -> bool {
+    self.phase == Phase::Asked && now >= self.probe_asked_at.saturating_add(MTU_REST)
+  }
+
   /// Returns the probe payload size owed at `now`, or `None` if no probe may be
   /// sent now.
   pub(crate) fn owed(&self, now: Time) -> Option<u16> {
     let top = self.top();
     match self.phase {
-      Phase::NotBegun | Phase::Begun | Phase::Asked => None,
+      Phase::NotBegun | Phase::Begun => None,
+      Phase::Asked => {
+        if self.probe_expired(now) {
+          self.next_probe_size(self.high, self.flag(FLAG_TRIED_TOP), 0, top)
+        } else {
+          None
+        }
+      }
       Phase::Ready => self.next_probe_size(self.high, self.flag(FLAG_TRIED_TOP), self.tries, top),
       Phase::Done | Phase::Resting => {
         if self.size < top && now >= self.wait_until {
@@ -291,7 +306,10 @@ impl Mtu {
   pub(crate) fn asked(&mut self, now: Time, number: u64, size: u16) {
     let top = self.top();
     let bounded = size.clamp(MTU_FLOOR, top);
-    if matches!(self.phase, Phase::Done | Phase::Resting) {
+    if self.probe_expired(now) {
+      self.tries = 0;
+      self.mark(MARK_MTU_PROBE_ORPHANED_CLEARED_BIT);
+    } else if matches!(self.phase, Phase::Done | Phase::Resting) {
       self.high = top;
       self.tries = 0;
       self.clear_flag(FLAG_TRIED_TOP);
@@ -378,7 +396,7 @@ impl Mtu {
   pub(crate) fn look(&mut self, now: Time) -> Change {
     // Clear an orphaned in-flight probe (e.g., evicted from a full recovery ring
     // without settlement) once MTU_REST has elapsed since it was asked.
-    if self.phase == Phase::Asked && now >= self.probe_asked_at.saturating_add(MTU_REST) {
+    if self.probe_expired(now) {
       self.phase = Phase::Ready;
       self.tries = 0;
       self.probe_size = 0;
@@ -386,10 +404,18 @@ impl Mtu {
       self.mark(MARK_MTU_PROBE_ORPHANED_CLEARED_BIT);
     }
 
-    // Prune non-suspicious bursts and check for black-hole (> MTU_BURSTS = 4+).
-    self.prune_non_suspicious_bursts();
-    if usize::from(self.burst_len) > MTU_BURSTS {
+    // Prune non-suspicious closed bursts while leaving the open burst intact,
+    // then count closed suspicious bursts plus the open burst if suspicious.
+    self.prune_non_suspicious_closed_bursts();
+    let open_suspicious = usize::from(
+      self.flag(FLAG_HAS_OPEN) && self.is_values_suspicious(self.open_last, self.open_least),
+    );
+    if usize::from(self.burst_len).saturating_add(open_suspicious) > MTU_BURSTS {
       self.clear_flag(FLAG_GROWN_PENDING);
+      self.clear_flag(FLAG_HAS_OPEN);
+      self.open_begun = Time::from_nanos(0);
+      self.open_last = 0;
+      self.open_least = 0;
       self.probe_asked_at = Time::from_nanos(0);
       self.size = MTU_FLOOR;
       self.high = self.top();
@@ -448,6 +474,9 @@ impl Mtu {
   }
 
   fn forget_bursts_disproved_by(&mut self, number: u64, size: u16) {
+    if self.flag(FLAG_HAS_OPEN) && number > self.open_last && size >= self.open_least {
+      self.open_least = MTU_FLOOR;
+    }
     let len = usize::from(self.burst_len).min(TRACK_CAP);
     let mut write = 0usize;
     let mut read = 0usize;
@@ -579,72 +608,63 @@ impl Mtu {
   }
 
   fn record_burst(&mut self, number: u64, at: Time, size: u16, rtt: Duration) {
-    if self.flag(FLAG_HAS_LAST_LOST) {
+    if self.flag(FLAG_HAS_OPEN) {
       debug_assert!(
-        number > self.last_lost_num,
+        number > self.open_last,
         "lost packet numbers must arrive in rising order"
       );
       debug_assert!(
-        at >= self.last_lost_at,
+        at >= self.open_begun,
         "lost packet timestamps must arrive in non-decreasing order"
       );
+      if at <= self.open_begun.saturating_add(rtt) {
+        self.open_last = self.open_last.max(number);
+        self.open_least = self.open_least.min(size);
+        return;
+      }
+      self.close_open_burst();
     }
-    self.last_lost_num = number;
-    self.last_lost_at = at;
-    self.set_flag(FLAG_HAS_LAST_LOST);
 
-    let len = usize::from(self.burst_len).min(TRACK_CAP);
-    // Merge only into the newest burst if `at` falls within `rtt` of its `begun`.
-    if let Some(newest_idx) = len.checked_sub(1)
-      && let Some(&begun) = self.burst_begun.get(newest_idx)
-      && at <= begun.saturating_add(rtt)
-    {
-      if let Some(last) = self.burst_last.get_mut(newest_idx) {
-        *last = (*last).max(number);
-      }
-      if let Some(least) = self.burst_least.get_mut(newest_idx) {
-        *least = (*least).min(size);
-      }
+    self.open_begun = at;
+    self.open_last = number;
+    self.open_least = size;
+    self.set_flag(FLAG_HAS_OPEN);
+  }
+
+  fn close_open_burst(&mut self) {
+    let begun = self.open_begun;
+    let last = self.open_last;
+    let least = self.open_least;
+    self.clear_flag(FLAG_HAS_OPEN);
+    self.open_begun = Time::from_nanos(0);
+    self.open_last = 0;
+    self.open_least = 0;
+
+    self.prune_non_suspicious_closed_bursts();
+    if !self.is_values_suspicious(last, least) {
       return;
     }
 
-    // Start a new burst.
-    if len < TRACK_CAP {
-      if let Some(dst) = self.burst_begun.get_mut(len) {
-        *dst = at;
-      }
-      if let Some(dst) = self.burst_last.get_mut(len) {
-        *dst = number;
-      }
-      if let Some(dst) = self.burst_least.get_mut(len) {
-        *dst = size;
-      }
-      self.burst_len = len.saturating_add(1) as u8;
-      return;
-    }
-
-    // Fifth burst: first forget all bursts that are no longer suspicious.
-    self.prune_non_suspicious_bursts();
     let kept = usize::from(self.burst_len).min(TRACK_CAP);
     if kept < TRACK_CAP {
       if let Some(dst) = self.burst_begun.get_mut(kept) {
-        *dst = at;
+        *dst = begun;
       }
       if let Some(dst) = self.burst_last.get_mut(kept) {
-        *dst = number;
+        *dst = last;
       }
       if let Some(dst) = self.burst_least.get_mut(kept) {
-        *dst = size;
+        *dst = least;
       }
       self.burst_len = kept.saturating_add(1) as u8;
       return;
     }
 
-    // Four suspicious bursts remain: among the five (including the newcomer),
-    // drop the one with the smallest `least`, tie-breaking by smallest `last`.
+    // Five suspicious bursts (four closed plus the newly closed one): drop the
+    // one with the smallest `least`, tie-breaking by smallest `last`.
     let mut drop_idx: Option<usize> = None;
-    let mut min_least = size;
-    let mut min_last = number;
+    let mut min_least = least;
+    let mut min_last = last;
     let mut k = 0usize;
     while k < TRACK_CAP {
       if let (Some(&bl), Some(&bs)) = (self.burst_last.get(k), self.burst_least.get(k))
@@ -678,21 +698,18 @@ impl Mtu {
         j = next;
       }
       if let Some(dst) = self.burst_begun.get_mut(TRACK_CAP - 1) {
-        *dst = at;
+        *dst = begun;
       }
       if let Some(dst) = self.burst_last.get_mut(TRACK_CAP - 1) {
-        *dst = number;
+        *dst = last;
       }
       if let Some(dst) = self.burst_least.get_mut(TRACK_CAP - 1) {
-        *dst = size;
+        *dst = least;
       }
     }
   }
 
-  fn is_burst_suspicious(&self, idx: usize) -> bool {
-    let (Some(&last), Some(&least)) = (self.burst_last.get(idx), self.burst_least.get(idx)) else {
-      return false;
-    };
+  fn is_values_suspicious(&self, last: u64, least: u16) -> bool {
     if least <= MTU_FLOOR {
       return false;
     }
@@ -710,12 +727,19 @@ impl Mtu {
     true
   }
 
-  fn prune_non_suspicious_bursts(&mut self) {
+  fn is_closed_burst_suspicious(&self, idx: usize) -> bool {
+    let (Some(&last), Some(&least)) = (self.burst_last.get(idx), self.burst_least.get(idx)) else {
+      return false;
+    };
+    self.is_values_suspicious(last, least)
+  }
+
+  fn prune_non_suspicious_closed_bursts(&mut self) {
     let len = usize::from(self.burst_len).min(TRACK_CAP);
     let mut write = 0usize;
     let mut read = 0usize;
     while read < len {
-      if self.is_burst_suspicious(read) {
+      if self.is_closed_burst_suspicious(read) {
         if write != read
           && let (Some(&begun), Some(&last), Some(&least)) = (
             self.burst_begun.get(read),
@@ -809,6 +833,18 @@ impl Mtu {
       }
       i = i.saturating_add(1);
     }
+    if self.flag(FLAG_HAS_OPEN)
+      && let Some(last_closed) = usize::from(self.burst_len).checked_sub(1)
+      && let (Some(&cl), Some(&cb)) = (
+        self.burst_last.get(last_closed),
+        self.burst_begun.get(last_closed),
+      )
+      && (cl >= self.open_last || cb > self.open_begun)
+    {
+      return Err(Broken::new(
+        "mtu: closed burst is not strictly older than open burst",
+      ));
+    }
     Ok(())
   }
 
@@ -828,6 +864,11 @@ impl Mtu {
     h.write_u16(self.probe_size);
     h.write_time(self.wait_until);
     h.write_time(self.probe_asked_at);
+    if self.flag(FLAG_HAS_OPEN) {
+      h.write_time(self.open_begun);
+      h.write_u64(self.open_last);
+      h.write_u16(self.open_least);
+    }
     h.write_u8(self.burst_len);
     let blen = usize::from(self.burst_len).min(TRACK_CAP);
     let mut i = 0usize;

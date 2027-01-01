@@ -74,23 +74,6 @@ pub(crate) enum State {
   Over = 3,
 }
 
-/// Test-only fault injection switches verifying every named mistake turns its
-/// regression test red. Compiles away completely outside `#[cfg(test)]`.
-#[cfg(test)]
-#[derive(Copy, Clone, Eq, PartialEq)]
-pub(crate) enum Planted {
-  ResetClosingCountOnSend,
-  RecomputeCloseDrainPto,
-  ZeroIdleOverridesOther,
-  KeepAliveHalfOfOursOnly,
-  KeepAliveWithoutPtoFloor,
-  KeepAliveZeroWithoutIdle,
-  OpenedMovesHandshakeDeadline,
-  HandshakeDeadlineAfterCompleted,
-  ResetInClosingChangesReason,
-  CutInsideUtf8Char,
-}
-
 const FLAG_COMPLETED: u16 = 1 << 0;
 const FLAG_CONFIRMED: u16 = 1 << 1;
 const FLAG_HAS_OPENED: u16 = 1 << 2;
@@ -119,15 +102,8 @@ pub(crate) struct End {
   state: State,
   #[cfg(feature = "simulation")]
   marks_bits: u8,
-  #[cfg(test)]
-  planted: Option<Planted>,
-  #[cfg(test)]
-  closed_at: Time,
-  #[cfg(test)]
-  handshake_most_for_fault: Duration,
 }
 
-#[cfg(not(test))]
 const _: () = assert!(size_of::<End>() <= 144);
 
 #[inline]
@@ -186,23 +162,7 @@ impl End {
       state: State::Open,
       #[cfg(feature = "simulation")]
       marks_bits: 0,
-      #[cfg(test)]
-      planted: None,
-      #[cfg(test)]
-      closed_at: now,
-      #[cfg(test)]
-      handshake_most_for_fault: handshake_most,
     }
-  }
-
-  #[cfg(test)]
-  pub(crate) fn set_planted(&mut self, planted: Option<Planted>) {
-    self.planted = planted;
-  }
-
-  #[cfg(test)]
-  fn has_planted(&self, kind: Planted) -> bool {
-    self.planted == Some(kind)
   }
 
   #[inline]
@@ -256,10 +216,6 @@ impl End {
         self.clear_flag(FLAG_SENT_SINCE_OPEN);
         self.clear_flag(FLAG_PING_OWED);
         self.clear_flag(FLAG_PING_SENT_SINCE_OPEN);
-        #[cfg(test)]
-        if self.has_planted(Planted::OpenedMovesHandshakeDeadline) {
-          self.handshake_at = now.saturating_add(self.handshake_most_for_fault);
-        }
       }
       State::Closing => {
         if on_path_in_use {
@@ -307,10 +263,6 @@ impl End {
     self.set_flag(FLAG_CLOSE_OWED);
     self.closing_opened = 0;
     self.end_at = now.saturating_add(pto.saturating_mul(3));
-    #[cfg(test)]
-    {
-      self.closed_at = now;
-    }
   }
 
   /// Records a peer `CONNECTION_CLOSE` frame or stateless [`Reason::Reset`]
@@ -324,10 +276,6 @@ impl End {
         self.clear_flag(FLAG_PING_OWED);
         self.state = State::Draining;
         self.end_at = now.saturating_add(pto.saturating_mul(3));
-        #[cfg(test)]
-        {
-          self.closed_at = now;
-        }
         if matches!(reason, Reason::Reset) {
           self.clear_flag(FLAG_CLOSE_OWED);
         } else {
@@ -335,11 +283,6 @@ impl End {
         }
       }
       State::Closing => {
-        #[cfg(test)]
-        if self.has_planted(Planted::ResetInClosingChangesReason) && matches!(reason, Reason::Reset)
-        {
-          self.reason = Some(reason);
-        }
         self.state = State::Draining;
         self.clear_flag(FLAG_CLOSE_OWED);
         self.mark(MARK_END_CLOSING_TO_DRAINING_BIT);
@@ -371,10 +314,6 @@ impl End {
   /// Marks the owed `CONNECTION_CLOSE` frame as sent.
   pub(crate) fn close_sent(&mut self) {
     self.clear_flag(FLAG_CLOSE_OWED);
-    #[cfg(test)]
-    if self.has_planted(Planted::ResetClosingCountOnSend) {
-      self.closing_opened = 0;
-    }
   }
 
   /// Returns `true` if a keep-alive `PING` frame is currently owed.
@@ -428,12 +367,7 @@ impl End {
           let avail = room.saturating_sub(fixed);
           let mut cut = text.len().min(max_reason_len_for_avail(avail));
 
-          #[cfg(test)]
-          let skip_utf8_align = self.has_planted(Planted::CutInsideUtf8Char);
-          #[cfg(not(test))]
-          let skip_utf8_align = false;
-
-          if cut < text.len() && !skip_utf8_align {
+          if cut < text.len() {
             for _ in 0..3 {
               if cut > 0 && text.get(cut).is_some_and(|&b| (b & 0xc0) == 0x80) {
                 cut = cut.saturating_sub(1);
@@ -498,7 +432,7 @@ impl End {
         }
         earliest
       }
-      State::Closing | State::Draining => Some(self.close_drain_deadline(pto)),
+      State::Closing | State::Draining => Some(self.end_at),
       State::Over => None,
     }
   }
@@ -543,7 +477,7 @@ impl End {
         }
       }
       State::Closing | State::Draining => {
-        if now >= self.close_drain_deadline(pto) {
+        if now >= self.end_at {
           self.state = State::Over;
           self.clear_flag(FLAG_CLOSE_OWED);
           self.end_at = Time::from_nanos(0);
@@ -572,12 +506,7 @@ impl End {
   // ── Internal timer calculations ────────────────────────────────────────────
 
   fn handshake_deadline(&self) -> Option<Time> {
-    #[cfg(test)]
-    let ignore_completed = self.has_planted(Planted::HandshakeDeadlineAfterCompleted);
-    #[cfg(not(test))]
-    let ignore_completed = false;
-
-    if self.flag(FLAG_COMPLETED) && !ignore_completed {
+    if self.flag(FLAG_COMPLETED) {
       None
     } else {
       Some(self.handshake_at)
@@ -585,13 +514,6 @@ impl End {
   }
 
   fn agreed_idle(&self) -> Option<Duration> {
-    #[cfg(test)]
-    if self.has_planted(Planted::ZeroIdleOverridesOther)
-      && (self.our_idle.is_zero() || self.peer_idle.is_zero())
-    {
-      return None;
-    }
-
     match (self.our_idle.is_zero(), self.peer_idle.is_zero()) {
       (true, true) => None,
       (false, true) => Some(self.our_idle),
@@ -624,35 +546,6 @@ impl End {
       return None;
     }
     let given = self.keep_alive?;
-
-    #[cfg(test)]
-    if self.has_planted(Planted::KeepAliveHalfOfOursOnly) {
-      let interval = if self.our_idle.is_zero() {
-        given
-      } else {
-        let half = half_duration(self.our_idle);
-        if given <= half { given } else { half }
-      };
-      return Some(self.last_opened.saturating_add(interval));
-    }
-
-    #[cfg(test)]
-    if self.has_planted(Planted::KeepAliveWithoutPtoFloor) {
-      let interval = match self.agreed_idle() {
-        Some(agreed) => {
-          let half = half_duration(agreed);
-          if given <= half { given } else { half }
-        }
-        None => given,
-      };
-      return Some(self.last_opened.saturating_add(interval));
-    }
-
-    #[cfg(test)]
-    if self.has_planted(Planted::KeepAliveZeroWithoutIdle) && self.effective_idle(pto).is_none() {
-      return Some(self.last_opened);
-    }
-
     let interval = match self.effective_idle(pto) {
       Some(idle) => {
         let half = half_duration(idle);
@@ -661,15 +554,6 @@ impl End {
       None => given,
     };
     Some(self.last_opened.saturating_add(interval))
-  }
-
-  fn close_drain_deadline(&self, pto: Duration) -> Time {
-    #[cfg(test)]
-    if self.has_planted(Planted::RecomputeCloseDrainPto) {
-      return self.closed_at.saturating_add(pto.saturating_mul(3));
-    }
-    let _ = pto;
-    self.end_at
   }
 }
 

@@ -1,0 +1,15 @@
+diff --git a/stormpetrel-proto/src/endpoint/table.rs b/stormpetrel-proto/src/endpoint/table.rs
+index 5e585fc..51ce73c 100644
+--- a/stormpetrel-proto/src/endpoint/table.rs
++++ b/stormpetrel-proto/src/endpoint/table.rs
+@@ -435,9 +435,7 @@ impl<A: Allocator> Table<A> {
+         .then_some((p.first_ip, p.first_port, p.first_id))
+     });
+ 
+-    if let Some((old_ip, old_port, old_id)) = prev {
+-      let old_hash = self.hash_first_parts(&old_ip, old_port, old_id.as_bytes());
+-      self.remove_slot_matching(WHAT_FIRST, old_hash, idx as u32);
++    if prev.is_some() {
+       self.mark(MARK_TABLE_FIRST_REPLACED_BIT);
+     }
+ 

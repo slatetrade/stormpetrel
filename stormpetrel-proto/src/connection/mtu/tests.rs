@@ -1,0 +1,917 @@
+use core::time::Duration;
+use std::vec::Vec;
+
+use super::{
+  Change, MTU_AGAIN, MTU_BURSTS, MTU_FULL, MTU_MOST, MTU_REST, MTU_STEP, MTU_TRIES, Mtu,
+};
+use crate::time::Time;
+
+#[cfg(feature = "simulation")]
+use crate::simulation::{
+  MARK_MTU_FALLEN, MARK_MTU_GROWN, MARK_MTU_PROBE_ORPHANED_CLEARED, MARK_MTU_PROBE_RETRIED,
+  MARK_MTU_REPROBE_AFTER_AGAIN, MARKS,
+};
+
+fn t_s(secs: u64) -> Time {
+  Time::from_nanos(secs.saturating_mul(1_000_000_000))
+}
+
+fn t_ms(ms: u64) -> Time {
+  Time::from_nanos(ms.saturating_mul(1_000_000))
+}
+
+fn ms(v: u64) -> Duration {
+  Duration::from_millis(v)
+}
+
+#[cfg(feature = "simulation")]
+fn check_ok(mtu: &Mtu) {
+  assert_eq!(mtu.check(), Ok(()));
+}
+
+#[cfg(not(feature = "simulation"))]
+fn check_ok(_mtu: &Mtu) {}
+
+// ── Search state table rows ──────────────────────────────────────────────────
+
+#[test]
+fn row_not_begun_begun_sent_full_and_at_once() {
+  let mut m = Mtu::new(0, MTU_MOST);
+  assert_eq!(m.size(), 1_200);
+  assert_eq!(m.owed(t_s(0)), None);
+
+  // Without at_once: waits for MTU_FULL (10) calls to sent_full().
+  m.begin(false);
+  for _ in 0..(MTU_FULL - 1) {
+    assert_eq!(m.owed(t_s(0)), None);
+    m.sent_full();
+  }
+  assert_eq!(m.owed(t_s(0)), None);
+  m.sent_full();
+  // Top is tried first!
+  assert_eq!(m.owed(t_s(0)), Some(MTU_MOST));
+  check_ok(&m);
+
+  // With at_once: owed immediately without sent_full().
+  let mut m2 = Mtu::new(0, MTU_MOST);
+  m2.begin(true);
+  assert_eq!(m2.owed(t_s(0)), Some(MTU_MOST));
+  check_ok(&m2);
+
+  // Disabled or no range above 1,200: never emits probes.
+  let mut m3 = Mtu::new(0, 1_200);
+  m3.begin(true);
+  assert_eq!(m3.owed(t_s(0)), None);
+  assert_eq!(m3.look(t_s(0)), Change::None);
+  assert_eq!(m3.owed(t_s(1_000)), None);
+  check_ok(&m3);
+}
+
+#[test]
+fn row_asked_acked_lost_retries_done_and_reprobe_after_mtu_again() {
+  let mut m = Mtu::new(0, MTU_MOST);
+  m.begin(true);
+
+  // One probe at a time.
+  assert_eq!(m.owed(t_s(0)), Some(1_452));
+  m.asked(10, 1_452);
+  assert_eq!(m.owed(t_s(0)), None);
+
+  // Delayed/mismatched probe ack for wrong number does not confirm 1,452.
+  m.acked(9, 1_452, true);
+  assert_eq!(m.size(), 1_200);
+  assert_eq!(m.owed(t_s(0)), None);
+
+  // Losing 1st and 2nd attempt retries the exact same size 1,452.
+  m.lost(10, t_s(0), 1_452, true, ms(50));
+  assert_eq!(m.look(t_s(1)), Change::None);
+  assert_eq!(m.owed(t_s(1)), Some(1_452));
+  m.asked(11, 1_452);
+  m.lost(11, t_s(1), 1_452, true, ms(50));
+  assert_eq!(m.look(t_s(2)), Change::None);
+  assert_eq!(m.owed(t_s(2)), Some(1_452));
+  m.asked(12, 1_452);
+
+  // 3rd loss lowers high to 1,451; next probe is midpoint (1200 + 1451) / 2 = 1325.
+  m.lost(12, t_s(2), 1_452, true, ms(50));
+  assert_eq!(m.look(t_s(3)), Change::None);
+  assert_eq!(m.owed(t_s(3)), Some(1_325));
+  m.asked(13, 1_325);
+  m.acked(13, 1_325, true);
+  assert_eq!(m.look(t_s(4)), Change::Grown);
+  assert_eq!(m.size(), 1_325);
+
+  // Continue converging on a 1,325-byte line: 1388, 1356, 1340 all fail 3x -> high=1339 (1339-1325=14 < 20 -> Done).
+  let mut pn = 14u64;
+  let mut now = 5u64;
+  while let Some(sz) = m.owed(t_s(now)) {
+    m.asked(pn, sz);
+    m.lost(pn, t_s(now), sz, true, ms(50));
+    let _ = m.look(t_s(now));
+    pn += 1;
+    now += 1;
+  }
+  let done_at = t_s(now - 1);
+  // Before MTU_AGAIN (600s): no probes.
+  assert_eq!(
+    m.owed(done_at.saturating_add(Duration::from_secs(599))),
+    None
+  );
+  // At MTU_AGAIN (600s): size < top so re-probing begins with top (1_452).
+  let again_at = done_at.saturating_add(MTU_AGAIN);
+  assert_eq!(m.owed(again_at), Some(1_452));
+  assert_eq!(m.look(again_at), Change::None);
+  assert_eq!(m.owed(again_at), Some(1_452));
+  check_ok(&m);
+}
+
+#[test]
+fn row_peer_most_clamps_mid_search_without_panic() {
+  let mut m = Mtu::new(0, 1_500);
+  m.begin(true);
+  assert_eq!(m.owed(t_s(0)), Some(1_500));
+  m.asked(1, 1_500);
+
+  // Peer advertises max_udp_payload_size = 1,350 mid-probe: clears oversized probe cleanly.
+  m.peer_most(1_350);
+  assert_eq!(m.size(), 1_200);
+  assert_eq!(m.owed(t_s(1)), Some(1_350));
+  m.asked(2, 1_350);
+  m.acked(2, 1_350, true);
+  assert_eq!(m.look(t_s(2)), Change::Grown);
+  assert_eq!(m.size(), 1_350);
+
+  // Lowering below active size clamps size too (never above top, never below 1,200).
+  m.peer_most(1_280);
+  assert_eq!(m.size(), 1_280);
+  m.peer_most(500);
+  assert_eq!(m.size(), 1_200);
+  check_ok(&m);
+}
+
+// ── Simulated line convergence & dynamic drop ────────────────────────────────
+
+#[test]
+fn simulated_line_every_mtu_1200_to_1500_converges_within_15_questions() {
+  // Exact counts for MTU_MOST = 1,452: 1 for 1,452, 11 for 1,400.
+  for (line_mtu, expected_q) in [(1_452u16, 1usize), (1_400u16, 11usize)] {
+    let mut m = Mtu::new(0, MTU_MOST);
+    m.begin(true);
+    let mut pn = 1u64;
+    let mut q = 0usize;
+    while let Some(sz) = m.owed(t_s(pn)) {
+      m.asked(pn, sz);
+      q += 1;
+      if sz <= line_mtu {
+        m.acked(pn, sz, true);
+      } else {
+        m.lost(pn, t_s(pn), sz, true, ms(50));
+      }
+      let _ = m.look(t_s(pn));
+      pn += 1;
+    }
+    assert_eq!(q, expected_q, "line_mtu={line_mtu}");
+    assert!(m.size() <= line_mtu);
+    assert!(line_mtu - m.size() < MTU_STEP);
+    check_ok(&m);
+  }
+
+  // Every single MTU from 1,200 to 1,500 converges to within MTU_STEP in <= 15 questions.
+  for line_mtu in 1_200u16..=1_500u16 {
+    let mut m = Mtu::new(0, 1_500);
+    m.begin(true);
+    let mut pn = 1u64;
+    let mut q = 0usize;
+    while let Some(sz) = m.owed(t_s(pn)) {
+      m.asked(pn, sz);
+      q += 1;
+      if sz <= line_mtu {
+        m.acked(pn, sz, true);
+      } else {
+        m.lost(pn, t_s(pn), sz, true, ms(50));
+      }
+      let _ = m.look(t_s(pn));
+      pn += 1;
+      assert!(q <= 15, "line_mtu={line_mtu} exceeded 15 questions");
+    }
+    assert!(
+      m.size() <= line_mtu,
+      "line_mtu={line_mtu} size={}",
+      m.size()
+    );
+    assert!(
+      line_mtu - m.size() < MTU_STEP,
+      "line_mtu={line_mtu} size={}",
+      m.size()
+    );
+    check_ok(&m);
+  }
+}
+
+#[test]
+fn simulated_line_falls_from_1452_to_1300_behind_fourth_burst() {
+  let mut m = Mtu::new(0, MTU_MOST);
+  m.begin(true);
+  let sz = m.owed(t_s(0)).unwrap();
+  assert_eq!(sz, 1_452);
+  m.asked(1, sz);
+  m.acked(1, sz, true);
+  assert_eq!(m.look(t_s(1)), Change::Grown);
+  assert_eq!(m.size(), 1_452);
+
+  // Line drops to 1,300: 4 separate bursts (> 1 RTT apart) of lost 1,452-byte packets.
+  let rtt = ms(50);
+  for burst in 0u64..3 {
+    let t = t_s(10 + burst);
+    m.lost(10 + burst, t, 1_452, false, rtt);
+    assert_eq!(
+      m.look(t),
+      Change::None,
+      "burst {burst} should not trigger yet"
+    );
+    assert_eq!(m.size(), 1_452);
+  }
+  // 4th suspicious burst -> Fallen to 1,200, resting for MTU_REST (60s).
+  let fall_at = t_s(13);
+  m.lost(13, fall_at, 1_452, false, rtt);
+  assert_eq!(m.look(fall_at), Change::Fallen);
+  assert_eq!(m.size(), 1_200);
+  assert_eq!(
+    m.owed(fall_at.saturating_add(Duration::from_secs(59))),
+    None
+  );
+
+  // After MTU_REST (60s), re-probing resumes and finds ~1,300 within MTU_STEP.
+  let resume = fall_at.saturating_add(MTU_REST);
+  let mut pn = 100u64;
+  let mut t = resume;
+  while let Some(psz) = m.owed(t) {
+    m.asked(pn, psz);
+    if psz <= 1_300 {
+      m.acked(pn, psz, true);
+    } else {
+      m.lost(pn, t, psz, true, rtt);
+    }
+    let _ = m.look(t);
+    pn += 1;
+    t = t.saturating_add(ms(100));
+  }
+  assert!(m.size() <= 1_300 && 1_300 - m.size() < MTU_STEP);
+  check_ok(&m);
+}
+
+// ── Three named false alarms ─────────────────────────────────────────────────
+
+#[test]
+fn false_alarm_steady_loss_of_five_percent_with_few_largest_packets() {
+  let mut m = Mtu::new(0, MTU_MOST);
+  m.begin(true);
+  m.asked(1, 1_452);
+  m.acked(1, 1_452, true);
+  assert_eq!(m.look(t_s(1)), Change::Grown);
+  assert_eq!(m.size(), 1_452);
+
+  // 2,000 packets at 5% uniform loss (1 in 20 lost); every 10th packet is 1,452
+  // (others are 600 bytes). Periodic acked 1,452 packets clear prior bursts.
+  let rtt = ms(50);
+  for i in 2u64..2_002 {
+    let now = t_ms(i * 20);
+    let size = if i % 10 == 0 { 1_452 } else { 600 };
+    let is_lost = (i.wrapping_mul(7) % 20) == 0;
+    if is_lost {
+      m.lost(i, now, size, false, rtt);
+    } else {
+      m.acked(i, size, false);
+    }
+    assert_ne!(m.look(now), Change::Fallen, "false alarm at packet {i}");
+    assert_eq!(m.size(), 1_452);
+  }
+  check_ok(&m);
+}
+
+#[test]
+fn false_alarm_lost_packets_of_exactly_1200_octets() {
+  let mut m = Mtu::new(0, MTU_MOST);
+  m.begin(true);
+  m.asked(1, 1_452);
+  m.acked(1, 1_452, true);
+  assert_eq!(m.look(t_s(1)), Change::Grown);
+  assert_eq!(m.size(), 1_452);
+
+  // 50 separate bursts of exactly 1,200-octet losses must never trigger Fallen.
+  let rtt = ms(50);
+  for i in 0u64..50 {
+    let t = t_s(10 + i);
+    m.lost(10 + i, t, 1_200, false, rtt);
+    assert_eq!(m.look(t), Change::None);
+    assert_eq!(m.size(), 1_452);
+  }
+  check_ok(&m);
+}
+
+#[test]
+fn false_alarm_one_ack_with_four_old_holes_and_full_datagrams_behind_them() {
+  let mut m = Mtu::new(0, MTU_MOST);
+  m.begin(true);
+  m.asked(1, 1_452);
+  m.acked(1, 1_452, true);
+  assert_eq!(m.look(t_s(1)), Change::Grown);
+  assert_eq!(m.size(), 1_452);
+
+  // One ACK delivers 4 old lost bursts followed by acks of newer 1,452-byte packets
+  // BEFORE look() is called. None of the 4 bursts remain suspicious!
+  let rtt = ms(50);
+  m.lost(10, t_s(2), 1_452, false, rtt);
+  m.lost(20, t_s(3), 1_452, false, rtt);
+  m.lost(30, t_s(4), 1_452, false, rtt);
+  m.lost(40, t_s(5), 1_452, false, rtt);
+  m.acked(41, 1_452, false);
+  m.acked(42, 1_452, false);
+  assert_eq!(m.look(t_s(6)), Change::None);
+  assert_eq!(m.size(), 1_452);
+  check_ok(&m);
+}
+
+// ── Regression tests for named mistakes ──────────────────────────────────────
+
+#[test]
+fn mistake_01_lost_waits_for_acked_before_look_decides() {
+  // lost() must not decide Fallen before the same ACK's acked() delivers proof.
+  let mut m = Mtu::new(0, MTU_MOST);
+  m.begin(true);
+  m.asked(1, 1_452);
+  m.acked(1, 1_452, true);
+  let _ = m.look(t_s(1));
+
+  let rtt = ms(50);
+  m.lost(10, t_s(2), 1_452, false, rtt);
+  m.lost(20, t_s(3), 1_452, false, rtt);
+  m.lost(30, t_s(4), 1_452, false, rtt);
+  m.lost(40, t_s(5), 1_452, false, rtt);
+  m.acked(41, 1_452, false);
+  assert_eq!(m.look(t_s(6)), Change::None);
+  assert_eq!(m.size(), 1_452);
+  check_ok(&m);
+}
+
+#[test]
+fn mistake_02_top_is_tried_first() {
+  // Top (1,452) must be tried first, not last.
+  let mut m = Mtu::new(0, MTU_MOST);
+  m.begin(true);
+  assert_eq!(m.owed(t_s(0)), Some(MTU_MOST));
+  check_ok(&m);
+}
+
+#[test]
+fn mistake_03_lost_probe_does_not_count_as_burst() {
+  // Lost MTU probes must never count as black-hole bursts.
+  let mut m = Mtu::new(0, 1_500);
+  m.begin(true);
+  // First establish 1,400 as active size.
+  m.asked(1, 1_400);
+  m.acked(1, 1_400, true);
+  let _ = m.look(t_s(1));
+
+  // Lose 6 separate probes (1s apart): must NEVER trigger black-hole Fallen!
+  let rtt = ms(50);
+  for i in 0u64..6 {
+    let t = t_s(10 + i);
+    m.asked(10 + i, 1_500);
+    m.lost(10 + i, t, 1_500, true, rtt);
+    assert_ne!(m.look(t), Change::Fallen);
+  }
+  check_ok(&m);
+}
+
+#[test]
+fn mistake_04_search_respects_peer_most() {
+  // Search must never exceed peer's max_udp_payload_size.
+  let mut m = Mtu::new(0, 1_452);
+  m.peer_most(1_320);
+  m.begin(true);
+  assert_eq!(m.owed(t_s(0)), Some(1_320));
+  check_ok(&m);
+}
+
+#[test]
+fn mistake_05a_does_not_wait_forever_for_evicted_probe() {
+  // Must not wait forever for a probe evicted from the recovery ring without fate.
+  let mut m = Mtu::new(0, MTU_MOST);
+  m.begin(true);
+  let _ = m.look(t_s(0));
+  m.asked(10, MTU_MOST);
+  // Advance past MTU_REST without reporting acked or lost for packet 10.
+  let _ = m.look(t_s(61));
+  assert!(m.owed(t_s(61)).is_some());
+  check_ok(&m);
+}
+
+#[test]
+fn mistake_05b_does_not_wait_forever_for_pre_back_probe() {
+  // Must not wait forever for a probe sent before back(first) returned to this path.
+  let mut m = Mtu::new(0, MTU_MOST);
+  m.begin(true);
+  m.asked(10, MTU_MOST);
+  m.back(50);
+  assert!(m.owed(t_s(1)).is_some());
+  check_ok(&m);
+}
+
+// ── Simulation marks & canonical digest ──────────────────────────────────────
+
+#[cfg(feature = "simulation")]
+#[test]
+fn all_five_mtu_marks_are_reachable_and_named() {
+  let mut seen: u128 = 0;
+
+  let mut m = Mtu::new(0, MTU_MOST);
+  m.begin(true);
+  let _ = m.look(t_s(0));
+  // 1. probe_retried
+  m.asked(1, 1_452);
+  m.lost(1, t_s(0), 1_452, true, ms(50));
+  let _ = m.look(t_s(1));
+  // 2. probe_orphaned_cleared
+  m.asked(2, 1_452);
+  let _ = m.look(t_s(62));
+  // 3. grown
+  m.asked(3, 1_452);
+  m.acked(3, 1_452, true);
+  assert_eq!(m.look(t_s(63)), Change::Grown);
+  // 4. fallen + 5. reprobe_after_again (resting -> ready)
+  for b in 0u64..4 {
+    m.lost(10 + b, t_s(70 + b), 1_452, false, ms(50));
+  }
+  assert_eq!(m.look(t_s(75)), Change::Fallen);
+  let _ = m.look(t_s(135)); // 75 + 60s MTU_REST -> reprobe
+
+  seen |= m.marks();
+  assert_eq!(m.marks(), 0);
+  let all = MARK_MTU_GROWN
+    | MARK_MTU_FALLEN
+    | MARK_MTU_PROBE_RETRIED
+    | MARK_MTU_REPROBE_AFTER_AGAIN
+    | MARK_MTU_PROBE_ORPHANED_CLEARED;
+  assert_eq!(seen & all, all);
+
+  for bit in [
+    MARK_MTU_GROWN,
+    MARK_MTU_FALLEN,
+    MARK_MTU_PROBE_RETRIED,
+    MARK_MTU_REPROBE_AFTER_AGAIN,
+    MARK_MTU_PROBE_ORPHANED_CLEARED,
+  ] {
+    let idx = bit.trailing_zeros() as usize;
+    assert!(MARKS[idx].starts_with("mtu."), "idx={idx}");
+  }
+}
+
+#[cfg(feature = "simulation")]
+#[test]
+fn digest_is_deterministic_and_sensitive_to_state() {
+  let mut a = Mtu::new(0, MTU_MOST);
+  let mut b = Mtu::new(0, MTU_MOST);
+  assert_eq!(a.digest(), b.digest());
+  a.begin(true);
+  assert_ne!(a.digest(), b.digest());
+  b.begin(true);
+  assert_eq!(a.digest(), b.digest());
+}
+
+// ── Independent second model (10,000 seeds × 200 steps) ──────────────────────
+
+struct Rng(u64);
+
+impl Rng {
+  fn next(&mut self) -> u64 {
+    let mut x = self.0;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    self.0 = x;
+    x
+  }
+
+  fn range(&mut self, upper: u64) -> u64 {
+    self.next() % upper
+  }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum ModelPhase {
+  NotBegun,
+  Begun,
+  Ready,
+  Asked,
+  Done,
+  Resting,
+}
+
+#[derive(Copy, Clone)]
+struct ModelBurst {
+  begun: Time,
+  last: u64,
+  least: u16,
+}
+
+struct ReferenceMtu {
+  first: u64,
+  size: u16,
+  our_most: u16,
+  peer_most: u16,
+  high: u16,
+  phase: ModelPhase,
+  tries: u8,
+  tried_top: bool,
+  full_sent: u8,
+  probe_number: u64,
+  probe_size: u16,
+  probe_asked_at: Option<Time>,
+  last_now: Option<Time>,
+  wait_until: Time,
+  grown: bool,
+  bursts: Vec<ModelBurst>,
+  proofs: Vec<(u64, u16)>,
+}
+
+impl ReferenceMtu {
+  fn new(first: u64, most: u16) -> Self {
+    let clamped = most.max(1_200);
+    Self {
+      first,
+      size: 1_200,
+      our_most: clamped,
+      peer_most: u16::MAX,
+      high: clamped,
+      phase: ModelPhase::NotBegun,
+      tries: 0,
+      tried_top: false,
+      full_sent: 0,
+      probe_number: 0,
+      probe_size: 0,
+      probe_asked_at: None,
+      last_now: None,
+      wait_until: Time::from_nanos(0),
+      grown: false,
+      bursts: Vec::new(),
+      proofs: Vec::new(),
+    }
+  }
+
+  fn top(&self) -> u16 {
+    self.our_most.min(self.peer_most).max(1_200)
+  }
+
+  fn peer_most(&mut self, octets: u64) {
+    self.peer_most = octets.clamp(1_200, u64::from(u16::MAX)) as u16;
+    let t = self.top();
+    self.high = self.high.min(t);
+    self.size = self.size.min(t);
+    if self.phase == ModelPhase::Asked && self.probe_size > t {
+      self.phase = ModelPhase::Ready;
+      self.tries = 0;
+      self.probe_size = 0;
+      self.tried_top = false;
+      self.probe_asked_at = None;
+    }
+  }
+
+  fn back(&mut self, first: u64) {
+    self.first = first;
+    self.bursts.clear();
+    self.proofs.clear();
+    if self.phase == ModelPhase::Asked {
+      self.phase = ModelPhase::Ready;
+      self.tries = 0;
+      self.probe_size = 0;
+      self.probe_asked_at = None;
+    }
+  }
+
+  fn begin(&mut self, at_once: bool) {
+    match self.phase {
+      ModelPhase::NotBegun => {
+        self.high = self.top();
+        self.tries = 0;
+        self.full_sent = 0;
+        self.tried_top = false;
+        self.phase = if at_once {
+          ModelPhase::Ready
+        } else {
+          ModelPhase::Begun
+        };
+      }
+      ModelPhase::Begun if at_once => {
+        self.high = self.top();
+        self.tries = 0;
+        self.tried_top = false;
+        self.phase = ModelPhase::Ready;
+      }
+      _ => {}
+    }
+  }
+
+  fn next_size(&self, high: u16, tried_top: bool, tries: u8, top: u16) -> Option<u16> {
+    let bh = high.min(top);
+    if bh.saturating_sub(self.size) < MTU_STEP {
+      return None;
+    }
+    if tries > 0 && self.probe_size > self.size && self.probe_size <= bh {
+      return Some(self.probe_size);
+    }
+    if !tried_top {
+      Some(top)
+    } else {
+      let mid = self.size + (bh - self.size) / 2;
+      (mid > self.size && mid <= bh).then_some(mid)
+    }
+  }
+
+  fn owed(&self, now: Time) -> Option<u16> {
+    let t = self.top();
+    match self.phase {
+      ModelPhase::NotBegun | ModelPhase::Begun | ModelPhase::Asked => None,
+      ModelPhase::Ready => self.next_size(self.high, self.tried_top, self.tries, t),
+      ModelPhase::Done | ModelPhase::Resting => {
+        if self.size < t && now >= self.wait_until {
+          self.next_size(t, false, 0, t)
+        } else {
+          None
+        }
+      }
+    }
+  }
+
+  fn asked(&mut self, number: u64, size: u16) {
+    let t = self.top();
+    let bounded = size.clamp(1_200, t);
+    if matches!(self.phase, ModelPhase::Done | ModelPhase::Resting) {
+      self.high = t;
+      self.tries = 0;
+      self.tried_top = false;
+    }
+    if bounded == t {
+      self.tried_top = true;
+    }
+    self.probe_number = number;
+    self.probe_size = bounded;
+    self.phase = ModelPhase::Asked;
+    self.probe_asked_at = self.last_now;
+  }
+
+  fn sent_full(&mut self) {
+    if self.phase == ModelPhase::Begun {
+      self.full_sent = self.full_sent.saturating_add(1);
+      if self.full_sent >= MTU_FULL {
+        self.high = self.top();
+        self.tries = 0;
+        self.tried_top = false;
+        self.phase = ModelPhase::Ready;
+      }
+    }
+  }
+
+  fn is_suspicious(&self, b: ModelBurst) -> bool {
+    b.least > 1_200
+      && !self
+        .proofs
+        .iter()
+        .any(|&(pn, ps)| pn > b.last && ps >= b.least)
+  }
+
+  fn acked(&mut self, number: u64, size: u16, is_probe: bool) {
+    if self.phase == ModelPhase::Asked && number == self.probe_number {
+      let confirmed = size.min(self.probe_size).min(self.top());
+      if confirmed > self.size {
+        self.size = confirmed;
+        if self.high < self.size {
+          self.high = self.size;
+        }
+        self.grown = true;
+      }
+      self.tries = 0;
+      self.probe_size = 0;
+      self.probe_asked_at = None;
+      self.phase = ModelPhase::Ready;
+      return;
+    }
+    if is_probe || number < self.first || size <= 1_200 {
+      return;
+    }
+    if self
+      .proofs
+      .iter()
+      .any(|&(pn, ps)| pn >= number && ps >= size)
+    {
+      return;
+    }
+    self
+      .proofs
+      .retain(|&(pn, ps)| !(pn <= number && ps <= size));
+    if self.proofs.len() < 4 {
+      self.proofs.push((number, size));
+    } else {
+      let mut min_idx = None;
+      let mut min_s = size;
+      let mut min_n = number;
+      for (idx, &(pn, ps)) in self.proofs.iter().enumerate() {
+        if ps < min_s || (ps == min_s && pn < min_n) {
+          min_s = ps;
+          min_n = pn;
+          min_idx = Some(idx);
+        }
+      }
+      if let Some(idx) = min_idx {
+        self.proofs[idx] = (number, size);
+      }
+    }
+  }
+
+  fn lost(&mut self, number: u64, at: Time, size: u16, is_probe: bool, rtt: Duration) {
+    if self.phase == ModelPhase::Asked && number == self.probe_number {
+      self.tries += 1;
+      self.probe_asked_at = None;
+      if self.tries >= MTU_TRIES {
+        self.high = self.probe_size.saturating_sub(1).max(self.size);
+        self.tries = 0;
+        self.probe_size = 0;
+      }
+      self.phase = ModelPhase::Ready;
+      return;
+    }
+    if is_probe || number < self.first {
+      return;
+    }
+    for b in &mut self.bursts {
+      if (b.begun..=b.begun.saturating_add(rtt)).contains(&at) {
+        b.last = b.last.max(number);
+        b.least = b.least.min(size);
+        return;
+      }
+      if at < b.begun && b.begun <= at.saturating_add(rtt) {
+        b.begun = at;
+        b.last = b.last.max(number);
+        b.least = b.least.min(size);
+        return;
+      }
+    }
+    let nb = ModelBurst {
+      begun: at,
+      last: number,
+      least: size,
+    };
+    if self.bursts.len() < 4 {
+      self.bursts.push(nb);
+    } else if let Some(idx) = self.bursts.iter().position(|&b| !self.is_suspicious(b)) {
+      self.bursts[idx] = nb;
+    } else if let Some((idx, _)) = self.bursts.iter().enumerate().min_by_key(|(_, b)| b.begun) {
+      self.bursts[idx] = nb;
+    }
+  }
+
+  fn look(&mut self, now: Time) -> Change {
+    self.last_now = Some(now);
+    if self.phase == ModelPhase::Asked {
+      match self.probe_asked_at {
+        None => self.probe_asked_at = Some(now),
+        Some(at) if now >= at.saturating_add(MTU_REST) => {
+          self.phase = ModelPhase::Ready;
+          self.tries = 0;
+          self.probe_size = 0;
+          self.probe_asked_at = None;
+        }
+        Some(_) => {}
+      }
+    }
+    let proofs = self.proofs.clone();
+    self
+      .bursts
+      .retain(|b| b.least > 1_200 && !proofs.iter().any(|&(pn, ps)| pn > b.last && ps >= b.least));
+    if self.bursts.len() > MTU_BURSTS {
+      self.grown = false;
+      self.probe_asked_at = None;
+      self.size = 1_200;
+      self.high = self.top();
+      self.tries = 0;
+      self.probe_size = 0;
+      self.tried_top = false;
+      self.bursts.clear();
+      if self.phase != ModelPhase::NotBegun {
+        self.phase = ModelPhase::Resting;
+        self.wait_until = now.saturating_add(MTU_REST);
+      }
+      return Change::Fallen;
+    }
+    let t = self.top();
+    match self.phase {
+      ModelPhase::Ready => {
+        if self.high.min(t).saturating_sub(self.size) < MTU_STEP {
+          self.phase = ModelPhase::Done;
+          self.wait_until = now.saturating_add(MTU_AGAIN);
+        }
+      }
+      ModelPhase::Done | ModelPhase::Resting => {
+        if self.size < t && now >= self.wait_until {
+          self.phase = ModelPhase::Ready;
+          self.high = t;
+          self.tries = 0;
+          self.probe_size = 0;
+          self.tried_top = false;
+        }
+      }
+      _ => {}
+    }
+    if self.grown {
+      self.grown = false;
+      Change::Grown
+    } else {
+      Change::None
+    }
+  }
+}
+
+#[test]
+fn second_model_equivalence_over_ten_thousand_seeds() {
+  let seeds: u64 = if cfg!(miri) { 64 } else { 10_000 };
+  let steps: usize = if cfg!(miri) { 40 } else { 200 };
+
+  for seed in 1..=seeds {
+    let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x369d_ea0f_31a5_3f85);
+    let most = (1_200 + rng.range(400)) as u16;
+    let first = rng.range(10);
+    let mut real = Mtu::new(first, most);
+    let mut model = ReferenceMtu::new(first, most);
+    let mut now_ns = 1_000_000u64;
+    let mut next_pn = first;
+
+    for step in 0..steps {
+      now_ns = now_ns.saturating_add(rng.range(4_000_000_000));
+      let now = Time::from_nanos(now_ns);
+      let sz = (1_180 + rng.range(400)) as u16;
+      let is_probe = rng.range(4) == 0;
+
+      match rng.range(9) {
+        0 => {
+          let pm = 1_150 + rng.range(500);
+          real.peer_most(pm);
+          model.peer_most(pm);
+        }
+        1 => {
+          if rng.range(4) == 0 {
+            next_pn += 1;
+            real.back(next_pn);
+            model.back(next_pn);
+          }
+        }
+        2 => {
+          let at_once = rng.range(2) == 0;
+          real.begin(at_once);
+          model.begin(at_once);
+        }
+        3 => {
+          let ro = real.owed(now);
+          let mo = model.owed(now);
+          assert_eq!(ro, mo, "seed={seed} step={step}");
+          if let Some(psz) = ro {
+            let pn = next_pn;
+            next_pn += 1;
+            real.asked(pn, psz);
+            model.asked(pn, psz);
+          }
+        }
+        4 => {
+          real.sent_full();
+          model.sent_full();
+        }
+        5 => {
+          let pn = if rng.range(2) == 0 && model.phase == ModelPhase::Asked {
+            model.probe_number
+          } else {
+            next_pn.saturating_sub(rng.range(8))
+          };
+          real.acked(pn, sz, is_probe);
+          model.acked(pn, sz, is_probe);
+        }
+        6 => {
+          let pn = if rng.range(2) == 0 && model.phase == ModelPhase::Asked {
+            model.probe_number
+          } else {
+            next_pn.saturating_sub(rng.range(8))
+          };
+          let sent_at = Time::from_nanos(now_ns.saturating_sub(rng.range(200_000_000)));
+          let rtt = ms(rng.range(100) + 1);
+          real.lost(pn, sent_at, sz, is_probe, rtt);
+          model.lost(pn, sent_at, sz, is_probe, rtt);
+        }
+        _ => {
+          assert_eq!(real.look(now), model.look(now), "seed={seed} step={step}");
+        }
+      }
+
+      check_ok(&real);
+      assert_eq!(real.size(), model.size, "seed={seed} step={step}");
+      assert_eq!(real.owed(now), model.owed(now), "seed={seed} step={step}");
+    }
+  }
+}

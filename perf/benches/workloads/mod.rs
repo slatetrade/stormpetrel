@@ -6,6 +6,7 @@
 //! | Family | Rows | What one region does |
 //! |---|---|---|
 //! | wire | `quic_long_header`, `quic_short_header`, `quic_coalesced_3`, `quic_packet_read`, `quic_packet_write`, `quic_params_read`, `quic_params_write`, `quic_stream_frame`, `quic_ack_1`, `quic_ack_8`, `quic_ack_64` | packet header, coalesced datagram, full packet, transport parameter, STREAM, and ACK hot paths |
+//! | recovery | `quic_recovery_ack_1000`, `quic_recovery_full_ring_1000`, `quic_received_in_order` | 1,000-packet ACK/loss sweep, full-ring churn at bound, and in-order ACK generation |
 
 #![allow(dead_code)]
 
@@ -21,6 +22,8 @@ pub type Region<'a> = dyn FnMut(&mut dyn FnMut()) + 'a;
 pub enum Family {
   /// Wire-format packet header and frame hot paths.
   Wire,
+  /// Loss recovery and received-packet tracking hot paths.
+  Recovery,
 }
 
 impl Family {
@@ -28,6 +31,7 @@ impl Family {
   pub fn name(self) -> &'static str {
     match self {
       Self::Wire => "wire",
+      Self::Recovery => "recovery",
     }
   }
 }
@@ -119,6 +123,27 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 16,
     hi: 32,
     run: quic::ack_64,
+  },
+  Workload {
+    name: "quic_recovery_ack_1000",
+    family: Family::Recovery,
+    lo: 500,
+    hi: 1_000,
+    run: quic::recovery_ack_1000,
+  },
+  Workload {
+    name: "quic_recovery_full_ring_1000",
+    family: Family::Recovery,
+    lo: 500,
+    hi: 1_000,
+    run: quic::recovery_full_ring_1000,
+  },
+  Workload {
+    name: "quic_received_in_order",
+    family: Family::Recovery,
+    lo: 32,
+    hi: 64,
+    run: quic::received_in_order,
   },
 ];
 

@@ -15,6 +15,6 @@
 [ratios]
 quic_long_header = 0.3299
 quic_short_header = 0.1467
-quic_coalesced_3 = 0.1405
+quic_coalesced_3 = 0.1368
 quic_params_read = 0.7178
 quic_params_write = 0.7440

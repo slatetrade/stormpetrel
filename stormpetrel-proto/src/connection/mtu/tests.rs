@@ -461,6 +461,40 @@ fn a_living_size_never_hides_a_dead_one() {
   }
 }
 
+#[test]
+fn a_question_lives_a_whole_rest_from_when_it_went() {
+  let mut m = Mtu::new(0, MTU_MOST);
+  m.begin(true);
+  assert_eq!(m.look(t_s(0)), Change::None);
+
+  // Wait longer than MTU_REST before actually sending the probe at t = 61s.
+  assert_eq!(m.owed(t_s(61)), Some(1_452));
+  m.asked(10, 1_452);
+
+  // An unrelated look 1 ms later must NOT expire the fresh probe.
+  assert_eq!(m.look(t_ms(61_001)), Change::None);
+  assert_eq!(m.owed(t_ms(61_001)), None);
+
+  // Still alive 1 ms before 61s + MTU_REST (121s), and its ACK confirms 1,452.
+  assert_eq!(m.look(t_ms(120_999)), Change::None);
+  assert_eq!(m.owed(t_ms(120_999)), None);
+  m.acked(10, 1_452, true);
+  assert_eq!(m.look(t_ms(120_999)), Change::Grown);
+  assert_eq!(m.size(), 1_452);
+  check_ok(&m);
+
+  // Without an ACK, the probe lives until exactly sent_at + MTU_REST (121s).
+  let mut m2 = Mtu::new(0, MTU_MOST);
+  m2.begin(true);
+  assert_eq!(m2.look(t_s(0)), Change::None);
+  m2.asked(20, 1_452);
+  assert_eq!(m2.look(t_ms(120_999)), Change::None);
+  assert_eq!(m2.owed(t_ms(120_999)), None);
+  assert_eq!(m2.look(t_s(121)), Change::None);
+  assert_eq!(m2.owed(t_s(121)), Some(1_452));
+  check_ok(&m2);
+}
+
 // ── Simulation marks & canonical digest ──────────────────────────────────────
 
 #[cfg(feature = "simulation")]

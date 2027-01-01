@@ -7,5 +7,5 @@ diff --git a/stormpetrel-proto/src/stream/state.rs b/stormpetrel-proto/src/strea
      self.next_peer_seq = ByDir::new(0, 0);
 +    self.peer_max_open = peer_open;
      self.peer_gone = ByDir::new(0, 0);
-     for dir in [StreamDir::Bidi, StreamDir::Uni] {
-       let init = *peer_open.get(dir);
+     debug_assert!(
+       *self.peer_max_open.get(StreamDir::Bidi) <= *peer_open.get(StreamDir::Bidi)

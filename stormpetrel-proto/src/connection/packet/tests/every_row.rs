@@ -893,8 +893,9 @@ fn build_order_cancel_end_level_ack_reclaim_padding_skips_and_close() {
   assert_eq!(pair.client.recovery().next_packet_number(Space::Data), 0);
 
   // Non-due riding ACK (`rides == true, should_ack == false`) when `begin`
-  // succeeds in a 30-octet tail but Step 4 writes nothing -> returns None and
-  // leaves the pending ACK state intact.
+  // succeeds in a 50-octet tail (enough room for an ACK, too small for a
+  // 200-octet datagram) and Step 4 writes nothing -> returns None and leaves
+  // the pending ACK state intact.
   let mut pair_unsent_ack = PlainPair::new(limits, Some(1_200), u64::MAX);
   let mut cua = VecControl::new();
   pair_unsent_ack
@@ -912,7 +913,7 @@ fn build_order_cancel_end_level_ack_reclaim_padding_skips_and_close() {
   assert!(
     pair_unsent_ack
       .client
-      .build(t0, &ask, &mut cua, &mut tail_out, 1_170)
+      .build(t0, &ask, &mut cua, &mut tail_out, 1_150)
       .is_none()
   );
   assert!(

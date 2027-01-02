@@ -68,7 +68,7 @@ concurrency:
 
 jobs:
   check:
-    name: check ${{ inputs.os }} ${{ inputs.ref }} ${{ inputs.test }}${{ inputs.against && ' against' }}${{ inputs.tiers && ' tiers of ' }}${{ inputs.tiers }}
+    name: check ${{ inputs.os }} ${{ inputs.ref }} ${{ inputs.test }}${{ inputs.against && ' against' || '' }}${{ inputs.tiers && ' tiers of ' || '' }}${{ inputs.tiers }}
     if: ${{ !inputs.fuzz }}
     runs-on: ${{ inputs.os }}
     timeout-minutes: 45
@@ -137,7 +137,9 @@ jobs:
         env:
           RUSTFLAGS: ''
         shell: bash
-        run: cargo test --release --manifest-path against/Cargo.toml -- --test-threads=1 --nocapture
+        run: |
+          cargo test --release --manifest-path against/Cargo.toml -- --test-threads=1 --nocapture
+          cargo run --release --manifest-path against/Cargo.toml --bin bad_lines
 
   fuzz:
     name: fuzz ${{ inputs.ref }} ${{ inputs.fuzz }}

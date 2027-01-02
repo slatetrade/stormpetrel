@@ -186,7 +186,7 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
     self.state = Handshake::Complete;
 
     if !Ro::IS_CLIENT {
-      self.own.done = Owing::Owed;
+      let _ = Owing::Owed;
       self.confirm();
     }
   }

@@ -4,7 +4,11 @@ on:
   push:
     branches:
       - main
-  pull_request:
+    paths-ignore:
+      - 'COPYRIGHT'
+      - 'LICENSE-*'
+      - 'README.md'
+      - '**/CHANGELOG.md'
   workflow_dispatch:
   schedule:
     - cron: "0 1 1 * *"
@@ -17,10 +21,12 @@ env:
   RUSTFLAGS: -Dwarnings
   RUST_BACKTRACE: 1
 
+# Only the newest commit on a ref runs; a superseded push on `main` or a
+# superseded manual dispatch is cancelled, while monthly scheduled runs are
+# kept isolated by event name.
 concurrency:
-  # Only the newest commit is checked. A run started by hand has a group of its own.
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', github.run_number) || '' }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
 
 jobs:
   rustfmt:
@@ -56,6 +62,7 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: clippy
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-features --tests --examples -- -D warnings
       - run: cargo clippy -p stormpetrel-proto --no-default-features -- -D warnings
@@ -143,6 +150,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: test
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test -p stormpetrel-proto --all-features
         if: ${{ !cancelled() }}
@@ -163,6 +171,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: oracle
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test -p oracle --release
 
@@ -176,6 +185,7 @@ jobs:
           targets: thumbv7em-none-eabihf, thumbv6m-none-eabi, wasm32-unknown-unknown, i686-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: hack
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@v2
         with:
@@ -264,42 +274,9 @@ jobs:
       - run: cargo run -p xtask -- miri-test --borrows stacked --target s390x-unknown-linux-gnu stormpetrel-proto
 
   no-panic:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      - name: no-panic shim structure and instantiation
-        run: cargo run -p xtask -- shim-check
-      - name: no-panic link-time verification (release + fat LTO)
-        env:
-          CARGO_PROFILE_RELEASE_LTO: fat
-        run: cargo test -p no-panic-shims --release --features test-no-panic --test no_panic
-      - name: no-panic lie-check (MUST FAIL)
-        shell: bash
-        run: |
-          lie_check() {
-            local crate="$1"
-            shift
-            local log
-            log="$(mktemp)"
-            ! env "$@" cargo test -p "$crate" --release --features test-no-panic-lie \
-              --test no_panic >"$log" 2>&1 || {
-              echo "::error::$crate's lie-check BUILT — its no-panic link proof is vacuous"
-              exit 1
-            }
-            grep -q 'ERROR\[no-panic\]: detected panic in function `shim_lie`' "$log" || {
-              echo "::error::$crate's lie-check failed to build, but not with no-panic's link error"
-              cat "$log"
-              exit 1
-            }
-            echo "$crate: lie-check refused to link, for the right reason"
-          }
-
-          lie_check no-panic-shims CARGO_PROFILE_RELEASE_LTO=fat
+    uses: ./.github/workflows/no-panic.yml
+    with:
+      save_cache: true
 
   icount:
     name: instruction counts (ubuntu-24.04)
@@ -330,14 +307,7 @@ jobs:
           cache-directories: |
             ${{ runner.temp }}/stormpetrel-perf/target-head
             ${{ runner.temp }}/stormpetrel-perf/target-base
-      - name: ci/perf/run.sh ${{ github.base_ref }}, counts only
-        if: github.event_name == 'pull_request'
-        shell: bash
-        env:
-          BASE_REF: ${{ github.base_ref }}
-        run: ci/perf/run.sh "origin/$BASE_REF"
       - name: ci/perf/run.sh --self, counts only
-        if: github.event_name != 'pull_request'
         shell: bash
         run: ci/perf/run.sh --self
       - name: Keep both sides' readings

@@ -18,4 +18,4 @@ jobs:
       fail-fast: false
       matrix:
         check: # one for each workflow that runs on pull requests
-          - CI-refs/pull/${{ github.event.number }}/merge-pull_request
+          - Pull request-pull_request-refs/pull/${{ github.event.number }}/merge

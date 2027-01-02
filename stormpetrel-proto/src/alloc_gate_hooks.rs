@@ -10,6 +10,14 @@ use std::alloc::{Allocator, Global};
 
 use crate::{
   cid::ConnectionId,
+  connection::{
+    Arrival, Client, Connection, EarlyData, Event, Handled, Path, Server, Target,
+    build::{Ask, Why},
+    config::Config,
+    item::{Control, Item as ConnItem, Lent},
+    packet::{Arrived, Packets},
+  },
+  endpoint::Accepted,
   error::TransportError,
   frame::{
     AckRange, CryptoFrame, DataBlockedFrame, EcnCounts, Frame, MaxStreamsFrame, ResetStreamFrame,
@@ -26,13 +34,13 @@ use crate::{
     write_token,
   },
   limits::{CongestionAlgorithm, Limits},
-  packet::{PacketType, ProtectedPacket, ShortHeader, decode_packet},
+  packet::{PacketType, ProtectedPacket, ShortHeader, VERSION_1, decode_packet},
   packet_number,
   received::{EcnCodepoint, Received, Space},
-  recovery::{Fate, Recovery, Sent, View},
+  recovery::{Fate, Recovery, Sent, Settled, View},
   stream::{
     Needed, Streams,
-    types::{Item, Level, OpenError, PeerLimits, StreamId, WhenFull},
+    types::{CryptoError, Item, Level, OpenError, PeerLimits, StreamId, WhenFull},
   },
   time::Time,
 };
@@ -77,7 +85,7 @@ pub fn exercise_q2_in<A: Allocator + Clone>(alloc: A) -> Result<usize, &'static 
       return Err("Received::check failed during arena gate");
     }
     if rx.should_ack(t)
-      && let Some((written, largest)) = rx.write(t, ack_buf.len(), &mut ack_buf)
+      && let Some((written, largest)) = rx.write(t, ack_buf.len(), 0, &mut ack_buf)
     {
       if written == 0 {
         return Err("Received::write wrote 0 bytes");
@@ -92,6 +100,77 @@ pub fn exercise_q2_in<A: Allocator + Clone>(alloc: A) -> Result<usize, &'static 
   }
 
   Ok(bound)
+}
+
+/// Exercises full 16-octet-item recovery rings across all three spaces over
+/// `alloc`, returning `(recovery_bound_16, recovery_bound_12, max_memory)`.
+pub fn exercise_16b_full_rings_in<A: Allocator + Clone>(
+  alloc: A,
+) -> Result<(usize, usize, usize), &'static str> {
+  let limits = Limits::new()
+    .with_max_packets_in_flight(64)
+    .with_max_items(256);
+  let bound_16 = limits.recovery_memory::<[u8; 16]>().octets();
+  let bound_12 = limits.recovery_memory::<Item>().octets();
+  let max_mem = limits.max_memory::<[usize; 4]>().octets();
+
+  let mut rec = Recovery::<[u8; 16], A>::with_reserved(true, limits, alloc)
+    .map_err(|_| "with_reserved failed for 16-octet item rings")?;
+
+  for space in Space::ALL {
+    let pkt_cap = if space == Space::Data {
+      limits.max_packets_in_flight()
+    } else {
+      limits.handshake_packet_cap()
+    };
+    let item_cap = if space == Space::Data {
+      limits.data_item_cap()
+    } else {
+      limits.handshake_item_cap()
+    };
+    let per_pkt = (item_cap.checked_div(pkt_cap).unwrap_or(1)).min(255);
+    for idx in 0..pkt_cap {
+      for k in 0..per_pkt {
+        let payload = [
+          (idx & 0xff) as u8,
+          (k & 0xff) as u8,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+        ];
+        if !rec.item(space, payload) {
+          return Err("full-ring item reservation failed unexpectedly");
+        }
+      }
+      let _ = rec.sent(
+        Time::from_nanos((idx as u64).saturating_mul(MS)),
+        space,
+        Sent {
+          size: 1_200,
+          eliciting: true,
+          padded: false,
+          ecn: false,
+          path_probe: false,
+        },
+      );
+    }
+  }
+  #[cfg(feature = "simulation")]
+  if rec.check().is_err() {
+    return Err("Recovery::check failed on full 16-octet item rings");
+  }
+  Ok((bound_16, bound_12, max_mem))
 }
 
 /// Runs a full Q3 stream, CRYPTO, flow-control, retransmission, and datagram
@@ -694,6 +773,545 @@ pub fn exercise_streams_rest_lifecycle(mut sample: impl FnMut(usize)) -> Result<
   drop(reserved);
   sample(7);
   Ok(())
+}
+
+struct GateControl;
+
+impl Control for GateControl {
+  fn front(&self, _kind: PacketType, _room: usize) -> Option<(ConnItem, Frame<'_>)> {
+    None
+  }
+
+  fn written(&mut self, _kind: PacketType) {}
+
+  fn settled(&mut self, _item: ConnItem, _fate: Fate) {}
+
+  fn packet(&mut self, _packet: Settled) {}
+}
+
+/// Exercises `Receipts`'s on-demand early `Block<Received>` lifecycle using the
+/// global allocator so a counting global allocator can verify that:
+/// 1. Construction allocates 0 bytes for early `Received`.
+/// 2. The first Initial/Handshake packet allocates the 2-slot early block.
+/// 3. `end_level(Handshake)` frees the entire early block back to 0 live bytes.
+/// 4. Post-handshake queries (`ack_deadline`, `should_ack`, `rides`, `build`)
+///    stay at 0 bytes and never re-allocate it.
+pub fn exercise_no_received_behind_the_handshake(
+  mut observe: impl FnMut(&'static str),
+) -> Result<(), &'static str> {
+  let limits = Limits::new();
+  let mut p: Packets<Hollow, &'static [u8]> =
+    Packets::new_in(true, limits, VERSION_1, 8, None, std::alloc::Global);
+  observe("after_new");
+
+  // Read and note one Initial PING packet -> allocates the 2-slot early block.
+  let init_reading = p
+    .read(PacketType::Initial, &[0x01])
+    .map_err(|_| "initial read failed")?;
+  if !init_reading.asks {
+    return Err("PING must be ack-eliciting");
+  }
+  let t1 = Time::from_nanos(MS);
+  p.note(
+    &Arrived {
+      at: t1,
+      now: t1,
+      kind: PacketType::Initial,
+      number: 0,
+      generation: 0,
+      is_confirmed: false,
+    },
+    true,
+    EcnCodepoint::NotEct,
+  );
+  observe("after_initial");
+
+  // Read and note one Handshake PING packet -> reuses existing 2-slot early block.
+  let hs_reading = p
+    .read(PacketType::Handshake, &[0x01])
+    .map_err(|_| "handshake read failed")?;
+  if !hs_reading.asks {
+    return Err("handshake PING must be ack-eliciting");
+  }
+  let t2 = Time::from_nanos(TWO_MS);
+  p.note(
+    &Arrived {
+      at: t2,
+      now: t2,
+      kind: PacketType::Handshake,
+      number: 0,
+      generation: 0,
+      is_confirmed: false,
+    },
+    true,
+    EcnCodepoint::NotEct,
+  );
+  observe("after_handshake");
+
+  let mut ctrl = GateControl;
+  p.end_level(PacketType::Initial, &mut ctrl);
+  observe("after_end_initial");
+
+  p.end_level(PacketType::Handshake, &mut ctrl);
+  observe("after_end_handshake");
+
+  // Queries on discarded early spaces must answer cleanly with 0 allocations.
+  if p.received().should_ack(Space::Initial, t2)
+    || p.received().should_ack(Space::Handshake, t2)
+    || p.received().rides(Space::Initial)
+    || p.received().rides(Space::Handshake)
+    || p.received().ack_deadline(Space::Initial).is_some()
+    || p.received().ack_deadline(Space::Handshake).is_some()
+  {
+    return Err("early space still active after end_level(Handshake)");
+  }
+  let ask = Ask {
+    kind: PacketType::Handshake,
+    to: ConnectionId::EMPTY,
+    from: ConnectionId::EMPTY,
+    token: &[],
+    why: Why::AckAlone,
+    purpose: Purpose::Traffic,
+    path_probe: false,
+    is_confirmed: true,
+    spin: false,
+    must_pad: false,
+  };
+  let mut out = [0u8; 256];
+  if p.build(t2, &ask, &mut ctrl, &mut out, 0).is_some() {
+    return Err("discarded handshake space should not emit an ACK");
+  }
+  observe("after_queries");
+  Ok(())
+}
+
+static GATE_CLIENT_HELLO: [u8; 200] = [0x11; 200];
+static GATE_SERVER_INIT: [u8; 96] = [0x22; 96];
+static GATE_SERVER_HS: [u8; 600] = [0x33; 600];
+static GATE_CLIENT_FIN: [u8; 48] = [0x44; 48];
+
+struct StackKept {
+  arrivals: [Option<Arrival>; 2],
+  lens: [usize; 2],
+  bufs: [[u8; 1_500]; 2],
+  count: usize,
+}
+
+impl StackKept {
+  const fn new() -> Self {
+    Self {
+      arrivals: [None, None],
+      lens: [0; 2],
+      bufs: [[0u8; 1_500]; 2],
+      count: 0,
+    }
+  }
+
+  fn push(&mut self, arrival: Arrival, data: &[u8]) {
+    if self.count >= 2 || data.len() > 1_500 {
+      return;
+    }
+    let idx = self.count;
+    if let Some(arr_slot) = self.arrivals.get_mut(idx)
+      && let Some(len_slot) = self.lens.get_mut(idx)
+      && let Some(buf_slot) = self.bufs.get_mut(idx)
+      && let Some(dst) = buf_slot.get_mut(..data.len())
+    {
+      dst.copy_from_slice(data);
+      *arr_slot = Some(arrival);
+      *len_slot = data.len();
+      self.count = self.count.saturating_add(1);
+    }
+  }
+}
+
+/// Runs a complete two-end `Connection` handshake (plus Retry token handling)
+/// over `alloc` using only stack scratch buffers and static `CRYPTO` slices,
+/// without touching the global allocator.
+///
+/// Designed to run both with zero refusals (verifying zero global allocations)
+/// and with single-allocation refusal at every attempt `k` (verifying graceful
+/// recovery with zero panics and intact `check()` invariants).
+pub fn exercise_connection_refusal_in<A: Allocator + Clone>(alloc: A) -> Result<(), &'static str> {
+  let c_id = ConnectionId::from_slice(&[0xc1; 8]).map_err(|_| "c_id")?;
+  let f_id = ConnectionId::from_slice(&[0xf1; 8]).map_err(|_| "f_id")?;
+  let s_id = ConnectionId::from_slice(&[0x51; 8]).map_err(|_| "s_id")?;
+  let r_id = ConnectionId::from_slice(&[0x91; 8]).map_err(|_| "r_id")?;
+
+  let c_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 41_000);
+  let s_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 4_433);
+  let c_path = Path::new(c_addr, s_addr);
+  let s_path = Path::new(s_addr, c_addr);
+  let t0 = Time::from_nanos(1_000_000_000);
+
+  let c_cfg = Config::for_client();
+  let s_cfg = Config::for_server();
+
+  // Subcase 1: client initial token copy under allocator refusal.
+  if let Some(target_tok) = Target::new(c_id, f_id, c_path, b"init-retry-token")
+    && let Ok(c_tok) = Connection::<Client, Hollow, &'static [u8], A>::connect_in(
+      t0,
+      &c_cfg,
+      Hollow,
+      target_tok,
+      alloc.clone(),
+    )
+  {
+    #[cfg(feature = "simulation")]
+    c_tok
+      .check()
+      .map_err(|_| "client check failed after token connect_in")?;
+    drop(c_tok);
+  }
+
+  // Subcase 2: Retry packet token allocation under allocator refusal.
+  if let Some(target_retry) = Target::new(c_id, f_id, c_path, &[])
+    && let Ok(mut c_retry) = Connection::<Client, Hollow, &'static [u8], A>::connect_in(
+      t0,
+      &c_cfg,
+      Hollow,
+      target_retry,
+      alloc.clone(),
+    )
+  {
+    let mut retry_buf = [0u8; 256];
+    let rlen = write_retry(
+      &Hollow,
+      &f_id,
+      c_id,
+      r_id,
+      b"retry-token-body",
+      &mut retry_buf,
+    )
+    .map_err(|_| "write_retry failed")?;
+    if let Some(slice) = retry_buf.get_mut(..rlen) {
+      let _ = c_retry.handle_datagram(Arrival::new(t0, c_path, EcnCodepoint::NotEct), slice, |_| 0);
+    }
+    #[cfg(feature = "simulation")]
+    c_retry
+      .check()
+      .map_err(|_| "client check failed after retry")?;
+    drop(c_retry);
+  }
+
+  // Subcase 3: full client <-> server handshake with PTO recovery on refused allocations.
+  let target = Target::new(c_id, f_id, c_path, &[]).ok_or("target")?;
+  let Ok(mut client) = Connection::<Client, Hollow, &'static [u8], A>::connect_in(
+    t0,
+    &c_cfg,
+    Hollow,
+    target,
+    alloc.clone(),
+  ) else {
+    return Ok(());
+  };
+  let accepted = Accepted::new(s_path, f_id, c_id, t0, 1_700_000_000);
+  let Ok(mut server) = Connection::<Server, Hollow, &'static [u8], A>::accept_in(
+    &s_cfg, Hollow, accepted, s_id, alloc,
+  ) else {
+    return Ok(());
+  };
+
+  let mut c_params = [0u8; 256];
+  let c_params_len = client
+    .local_parameters(1, &mut c_params)
+    .ok_or("client local_parameters")?;
+  let mut s_params = [0u8; 256];
+  let s_params_len = server
+    .local_parameters(2, &mut s_params)
+    .ok_or("server local_parameters")?;
+
+  let mut c_hello_sent = false;
+  let mut s_hs_installed = false;
+  let mut s_init_sent = false;
+  let mut s_hs_sent = false;
+  let mut s_complete = false;
+  let mut s_init_rx = 0usize;
+  let mut s_hs_rx = 0usize;
+
+  let mut c_hs_installed = false;
+  let mut c_data_installed = false;
+  let mut c_fin_sent = false;
+  let mut c_complete = false;
+  let mut c_init_rx = 0usize;
+  let mut c_hs_rx = 0usize;
+
+  let mut c_confirmed = false;
+  let mut s_confirmed = false;
+  let mut c_kept = StackKept::new();
+  let mut s_kept = StackKept::new();
+
+  let mut now = t0;
+  let mut wire = [0u8; 1_500];
+  let mut step = 0u32;
+  while step < 40 {
+    step = step.saturating_add(1);
+
+    if !c_hello_sent {
+      match client.write_crypto(Level::Initial, &GATE_CLIENT_HELLO) {
+        Ok(()) => c_hello_sent = true,
+        Err((_, CryptoError::NoMemory)) => {}
+        Err(_) => return Err("unexpected client hello crypto error"),
+      }
+    }
+
+    // Client -> Server
+    let mut tx_count = 0u8;
+    while tx_count < 4 {
+      tx_count = tx_count.saturating_add(1);
+      let Some(tx) = client.poll_transmit(now, |b| b.fill(0x55), &mut wire, 1) else {
+        break;
+      };
+      let arr_t = now.saturating_add(Duration::from_millis(10));
+      let arr = Arrival::new(arr_t, s_path, tx.ecn());
+      let Some(pkt) = wire.get_mut(..tx.len()) else {
+        return Err("client tx len out of bounds");
+      };
+      let handled = server.handle_datagram(arr, pkt, |lent| {
+        if let Lent::Crypto(cp) = lent {
+          match cp.level() {
+            Level::Initial => s_init_rx = s_init_rx.saturating_add(cp.octets().len()),
+            Level::Handshake => s_hs_rx = s_hs_rx.saturating_add(cp.octets().len()),
+            Level::Data => {}
+          }
+        }
+        0
+      });
+      if let Handled::Rest(off) = handled
+        && let Some(tail) = pkt.get(off..)
+      {
+        s_kept.push(arr, tail);
+      }
+    }
+
+    now = now.saturating_add(Duration::from_millis(10));
+
+    if s_init_rx >= GATE_CLIENT_HELLO.len() && !s_hs_installed {
+      s_hs_installed = true;
+      if let Some(cp) = c_params.get(..c_params_len) {
+        server.peer_parameters(now, cp, EarlyData::NotSent);
+      }
+    }
+    if s_hs_installed && !s_init_sent {
+      match server.write_crypto(Level::Initial, &GATE_SERVER_INIT) {
+        Ok(()) => {
+          s_init_sent = true;
+          server.install_handshake(HollowKeys::new(11), HollowKeys::new(11));
+          let old = core::mem::replace(&mut s_kept, StackKept::new());
+          let mut k = 0usize;
+          while k < old.count {
+            if let Some(Some(ka)) = old.arrivals.get(k)
+              && let Some(&kl) = old.lens.get(k)
+              && let Some(kb) = old.bufs.get(k)
+              && let Some(src) = kb.get(..kl)
+            {
+              let mut tmp = [0u8; 1_500];
+              if let Some(dst) = tmp.get_mut(..kl) {
+                dst.copy_from_slice(src);
+                let h = server.handle_rest(now, *ka, dst, |lent| {
+                  if let Lent::Crypto(cp) = lent
+                    && cp.level() == Level::Handshake
+                  {
+                    s_hs_rx = s_hs_rx.saturating_add(cp.octets().len());
+                  }
+                  0
+                });
+                if let Handled::Rest(off) = h
+                  && let Some(rem) = dst.get(off..)
+                {
+                  s_kept.push(*ka, rem);
+                }
+              }
+            }
+            k = k.saturating_add(1);
+          }
+        }
+        Err((_, CryptoError::NoMemory)) => {}
+        Err(_) => return Err("unexpected server initial crypto error"),
+      }
+    }
+    if s_init_sent && !s_hs_sent {
+      match server.write_crypto(Level::Handshake, &GATE_SERVER_HS) {
+        Ok(()) => s_hs_sent = true,
+        Err((_, CryptoError::NoMemory)) => {}
+        Err(_) => return Err("unexpected server hs crypto error"),
+      }
+    }
+    if s_hs_rx >= GATE_CLIENT_FIN.len() && !s_complete {
+      s_complete = true;
+      server.install_data(
+        HollowKeys::new(22),
+        HollowKeys::new(22),
+        HollowKeys::new(23),
+        500,
+      );
+      server.handshake_complete(now);
+      let old = core::mem::replace(&mut s_kept, StackKept::new());
+      let mut k = 0usize;
+      while k < old.count {
+        if let Some(Some(ka)) = old.arrivals.get(k)
+          && let Some(&kl) = old.lens.get(k)
+          && let Some(kb) = old.bufs.get(k)
+          && let Some(src) = kb.get(..kl)
+        {
+          let mut tmp = [0u8; 1_500];
+          if let Some(dst) = tmp.get_mut(..kl) {
+            dst.copy_from_slice(src);
+            let _ = server.handle_rest(now, *ka, dst, |_| 0);
+          }
+        }
+        k = k.saturating_add(1);
+      }
+    }
+
+    // Server -> Client
+    let mut tx_count = 0u8;
+    while tx_count < 4 {
+      tx_count = tx_count.saturating_add(1);
+      let Some(tx) = server.poll_transmit(now, |b| b.fill(0x55), &mut wire, 1) else {
+        break;
+      };
+      let arr_t = now.saturating_add(Duration::from_millis(10));
+      let arr = Arrival::new(arr_t, c_path, tx.ecn());
+      let Some(pkt) = wire.get_mut(..tx.len()) else {
+        return Err("server tx len out of bounds");
+      };
+      let handled = client.handle_datagram(arr, pkt, |lent| {
+        if let Lent::Crypto(cp) = lent {
+          match cp.level() {
+            Level::Initial => c_init_rx = c_init_rx.saturating_add(cp.octets().len()),
+            Level::Handshake => c_hs_rx = c_hs_rx.saturating_add(cp.octets().len()),
+            Level::Data => {}
+          }
+        }
+        0
+      });
+      if let Handled::Rest(off) = handled
+        && let Some(tail) = pkt.get(off..)
+      {
+        c_kept.push(arr, tail);
+      }
+    }
+
+    now = now.saturating_add(Duration::from_millis(10));
+
+    if c_init_rx >= GATE_SERVER_INIT.len() && !c_hs_installed {
+      c_hs_installed = true;
+      client.install_handshake(HollowKeys::new(11), HollowKeys::new(11));
+      let old = core::mem::replace(&mut c_kept, StackKept::new());
+      let mut k = 0usize;
+      while k < old.count {
+        if let Some(Some(ka)) = old.arrivals.get(k)
+          && let Some(&kl) = old.lens.get(k)
+          && let Some(kb) = old.bufs.get(k)
+          && let Some(src) = kb.get(..kl)
+        {
+          let mut tmp = [0u8; 1_500];
+          if let Some(dst) = tmp.get_mut(..kl) {
+            dst.copy_from_slice(src);
+            let h = client.handle_rest(now, *ka, dst, |lent| {
+              if let Lent::Crypto(cp) = lent
+                && cp.level() == Level::Handshake
+              {
+                c_hs_rx = c_hs_rx.saturating_add(cp.octets().len());
+              }
+              0
+            });
+            if let Handled::Rest(off) = h
+              && let Some(rem) = dst.get(off..)
+            {
+              c_kept.push(*ka, rem);
+            }
+          }
+        }
+        k = k.saturating_add(1);
+      }
+    }
+    if c_hs_rx >= GATE_SERVER_HS.len() && !c_fin_sent {
+      if !c_data_installed {
+        c_data_installed = true;
+        if let Some(sp) = s_params.get(..s_params_len) {
+          client.peer_parameters(now, sp, EarlyData::NotSent);
+        }
+        client.install_data(
+          HollowKeys::new(22),
+          HollowKeys::new(22),
+          HollowKeys::new(23),
+          500,
+        );
+      }
+      match client.write_crypto(Level::Handshake, &GATE_CLIENT_FIN) {
+        Ok(()) => {
+          c_fin_sent = true;
+          c_complete = true;
+          client.handshake_complete(now);
+          let old = core::mem::replace(&mut c_kept, StackKept::new());
+          let mut k = 0usize;
+          while k < old.count {
+            if let Some(Some(ka)) = old.arrivals.get(k)
+              && let Some(&kl) = old.lens.get(k)
+              && let Some(kb) = old.bufs.get(k)
+              && let Some(src) = kb.get(..kl)
+            {
+              let mut tmp = [0u8; 1_500];
+              if let Some(dst) = tmp.get_mut(..kl) {
+                dst.copy_from_slice(src);
+                let _ = client.handle_rest(now, *ka, dst, |_| 0);
+              }
+            }
+            k = k.saturating_add(1);
+          }
+        }
+        Err((_, CryptoError::NoMemory)) => {}
+        Err(_) => return Err("unexpected client fin crypto error"),
+      }
+    }
+    let _ = c_complete;
+
+    while let Some(ev) = client.poll_event() {
+      if ev == Event::Confirmed {
+        c_confirmed = true;
+      }
+    }
+    while let Some(ev) = server.poll_event() {
+      if ev == Event::Confirmed {
+        s_confirmed = true;
+      }
+    }
+    #[cfg(feature = "simulation")]
+    {
+      client
+        .check()
+        .map_err(|_| "client check failed during arena handshake")?;
+      server
+        .check()
+        .map_err(|_| "server check failed during arena handshake")?;
+    }
+
+    if c_confirmed && s_confirmed {
+      return Ok(());
+    }
+
+    // Advance to the next timer if both sides are quiet (e.g., PTO after a
+    // dropped packet whose receive reservation encountered `NoMemory`).
+    let next_dl = match (client.deadline(), server.deadline()) {
+      (Some(a), Some(b)) => Some(a.min(b)),
+      (a, b) => a.or(b),
+    };
+    if let Some(dl) = next_dl
+      && step >= 4
+    {
+      now = now.max(dl);
+      client.handle_deadline(now);
+      server.handle_deadline(now);
+    }
+  }
+
+  if c_confirmed && s_confirmed {
+    Ok(())
+  } else {
+    Err("arena handshake did not reach Confirmed on both ends")
+  }
 }
 
 /// Returns `size_of::<Item>()` for allocator-gate sizing tests.

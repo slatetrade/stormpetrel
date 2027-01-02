@@ -995,6 +995,7 @@ impl<B, A: Allocator> Streams<B, A> {
     true
   }
 
+  #[inline]
   fn maybe_reclaim(&mut self, place: u32) {
     let Some((id, s)) = self.stores.get(place) else {
       return;
@@ -1253,6 +1254,7 @@ impl<B, A: Allocator> Streams<B, A> {
 
   // ── Receive Window Updates ─────────────────────────────────────────────────
 
+  #[inline]
   fn credit_connection(&mut self, octets: u64) {
     if octets > 0 {
       self.conn_recv_consumed = self.conn_recv_consumed.saturating_add(octets);
@@ -1280,6 +1282,7 @@ impl<B, A: Allocator> Streams<B, A> {
     }
   }
 
+  #[inline]
   fn maybe_update_stream_window(&mut self, place: u32, force: bool) {
     let Some((_, s)) = self.stores.get_mut(place) else {
       return;
@@ -1626,6 +1629,7 @@ impl<B, A: Allocator> Streams<B, A> {
     }
   }
 
+  #[inline]
   fn ack_stream_octets(&mut self, place: u32, chunk: u32, len: u16) {
     self.live_data_items = self.live_data_items.saturating_sub(1);
     let free_chunk = self.chunks.get_mut(chunk).is_some_and(|m| {

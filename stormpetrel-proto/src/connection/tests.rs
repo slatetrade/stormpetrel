@@ -2,6 +2,9 @@ use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use super::{Path, canonical_ip, same_addr, same_ip};
 
+#[cfg(any(feature = "alloc", feature = "std"))]
+mod handshake;
+
 #[test]
 fn path_preserves_supplied_addresses() {
   let local = SocketAddr::V6(SocketAddrV6::new(

@@ -10,21 +10,25 @@ use std::{alloc::Global, vec::Vec};
 use crate::{
   cid::ConnectionId,
   connection::{
-    Path,
+    Arrival, Client, Connection, EarlyData, Event, Handled, Path, Server, Target,
+    build::{Ask, Why},
+    config::Config,
     end::End,
     ids::Ids,
+    item::{Control, Item as ConnItem, Lent},
     mtu::Mtu,
+    packet::{Arrived, Next, Opening, Packets},
     paths::{Origin, Paths},
   },
   endpoint::{
-    Handle,
+    Accepted, Handle,
     attempts::{AttemptLimits, Attempts, First, Judged},
     nobody::{Nobody, RESET_EVERY, destination},
     table::{TOKENS_EACH, Table},
   },
   frame::{
     AckFrame, AckRange, Frame, NewConnectionIdFrame, StreamDir, StreamFrame, decode_frame,
-    encode_ack,
+    decode_payload, encode_ack,
   },
   keys::{
     ResetToken,
@@ -33,13 +37,13 @@ use crate::{
     protect::Purpose,
   },
   limits::Limits,
-  packet::{PacketType, ShortHeader},
+  packet::{PacketType, ShortHeader, VERSION_1},
   packet_number,
   received::{EcnCodepoint, Received, Space},
-  recovery::{Fate, Recovery, Room, Sent},
+  recovery::{Fate, Recovery, Room, Sent, Settled},
   stream::{
     Needed, Streams,
-    types::{Item, Level, PeerLimits, StreamId},
+    types::{Item, Level, PeerLimits, StreamId, WhenFull},
   },
   time::Time,
 };
@@ -191,6 +195,17 @@ impl BenchFullRing {
     }
     full_hits
   }
+
+  /// Runs `rounds` calls to `new_path` while the packet ring sits at its full
+  /// `8_192` bound.
+  pub fn run_new_path(&mut self, rounds: usize) -> u64 {
+    let mut acc = 0u64;
+    for _ in 0..rounds {
+      let saved = self.rec.new_path();
+      acc = acc.wrapping_add(saved.probe_timeout().as_nanos() as u64);
+    }
+    acc
+  }
 }
 
 /// Zero-allocation received-packet benchmark harness.
@@ -227,12 +242,37 @@ impl BenchReceived {
     let t1 = t0.saturating_add(Duration::from_micros(500));
     let _ = self.rx.insert(t0, pn0, true, EcnCodepoint::NotEct);
     let _ = self.rx.insert(t1, pn1, true, EcnCodepoint::NotEct);
-    if let Some((len, largest)) = self.rx.write(t1, out.len(), out) {
+    if let Some((len, largest)) = self.rx.write(t1, out.len(), 0, out) {
       self.rx.ack_acked(largest);
       len
     } else {
       0
     }
+  }
+
+  /// Creates an Application Data received-packet tracker pre-populated with
+  /// four disjoint packet-number ranges for benchmarking `encoded_len`.
+  pub fn with_four_ranges() -> Self {
+    let mut rx = Received::new(Space::Data);
+    let mut t_ns = 1_000_000u64;
+    for base in [70u64, 80, 90, 100] {
+      for off in 0u64..=6 {
+        let _ = rx.insert(
+          Time::from_nanos(t_ns),
+          base.saturating_add(off),
+          true,
+          EcnCodepoint::NotEct,
+        );
+        t_ns = t_ns.saturating_add(200_000);
+      }
+    }
+    Self { rx, next_pn: 107 }
+  }
+
+  /// Computes `Received::encoded_len` for `room` octets at `now_ns`.
+  #[inline]
+  pub fn run_encoded_len(&self, now_ns: u64, room: usize) -> usize {
+    self.rx.encoded_len(Time::from_nanos(now_ns), room)
   }
 }
 
@@ -999,5 +1039,948 @@ impl BenchNobody {
       }
     }
     total
+  }
+}
+
+struct EmptyControl;
+
+impl Control for EmptyControl {
+  #[inline]
+  fn front(&self, _kind: PacketType, _room: usize) -> Option<(ConnItem, Frame<'_>)> {
+    None
+  }
+
+  #[inline]
+  fn written(&mut self, _kind: PacketType) {}
+
+  #[inline]
+  fn settled(&mut self, _item: ConnItem, _fate: Fate) {}
+
+  #[inline]
+  fn packet(&mut self, _packet: Settled) {}
+}
+
+struct PingOnceControl {
+  owed: bool,
+}
+
+impl Control for PingOnceControl {
+  #[inline]
+  fn front(&self, _kind: PacketType, room: usize) -> Option<(ConnItem, Frame<'_>)> {
+    if self.owed && room >= 1 {
+      Some((ConnItem::Ping(1), Frame::Ping))
+    } else {
+      None
+    }
+  }
+
+  #[inline]
+  fn written(&mut self, _kind: PacketType) {
+    self.owed = false;
+  }
+
+  #[inline]
+  fn settled(&mut self, _item: ConnItem, _fate: Fate) {}
+
+  #[inline]
+  fn packet(&mut self, _packet: Settled) {}
+}
+
+static BENCH_STREAM_16K: [u8; 16_384] = [0x5au8; 16_384];
+static BENCH_SMALL_64: [u8; 64] = [0x3cu8; 64];
+static BENCH_DGRAM_48: [u8; 48] = [0x6eu8; 48];
+
+/// Distinct buffer wrapper so packet benchmarks monomorphize [`Streams`]
+/// independently from the standalone stream benchmarks under `codegen-units = 1`.
+#[repr(transparent)]
+struct BenchPacketSlice(&'static [u8]);
+
+impl AsRef<[u8]> for BenchPacketSlice {
+  #[inline]
+  fn as_ref(&self) -> &[u8] {
+    self.0
+  }
+}
+
+/// Pre-reserved packet-layer send benchmark harness (`quic_packet_send_1000`
+/// and `quic_packet_small_frames_1000`).
+pub struct BenchPacketSend {
+  packets: Packets<Hollow, BenchPacketSlice, Global>,
+  stream: StreamId,
+  peer_id: ConnectionId,
+  our_id: ConnectionId,
+  now_ns: u64,
+  rx_pn: u64,
+  last_acked: Option<u64>,
+  out: [u8; 1_452],
+}
+
+impl BenchPacketSend {
+  /// Pre-allocates packet-layer state with 1-RTT hollow keys and an open stream.
+  pub fn new(datagram_size: u16) -> Option<Self> {
+    let limits = Limits::new()
+      .with_max_packets_in_flight(64)
+      .with_max_items(256)
+      .with_max_chunks(64)
+      .with_max_datagrams(16)
+      .with_max_local_bidi_streams(4)
+      .with_max_local_uni_streams(2)
+      .with_max_peer_bidi_streams(2)
+      .with_max_peer_uni_streams(2);
+    let mut packets =
+      Packets::with_reserved(true, limits, VERSION_1, 8, Some(1_200), Global).ok()?;
+    let [now, next] = [HollowKeys::new(1), HollowKeys::new(2)];
+    packets.levels_mut().install_data(now, now, next, u64::MAX);
+    packets.levels_mut().complete();
+    packets.levels_mut().confirm();
+    packets.set_size(datagram_size);
+    packets
+      .streams_mut()
+      .peer_limits(PeerLimits {
+        initial_max_data: 1u64 << 50,
+        initial_max_stream_data_bidi_local: 1u64 << 50,
+        initial_max_stream_data_bidi_remote: 1u64 << 50,
+        initial_max_stream_data_uni: 1u64 << 50,
+        initial_max_streams_bidi: 4,
+        initial_max_streams_uni: 4,
+        max_datagram_frame_size: Some(1_200),
+      })
+      .ok()?;
+    packets
+      .recovery_mut()
+      .set_next_pn_for_bench(Space::Data, 40_000, Some(39_999));
+    let stream = packets.streams_mut().open(StreamDir::Bidi).ok()?;
+    let peer_id = ConnectionId::from_slice(&[0x22; 8]).ok()?;
+    let our_id = ConnectionId::from_slice(&[0x11; 8]).ok()?;
+    Some(Self {
+      packets,
+      stream,
+      peer_id,
+      our_id,
+      now_ns: 1_000_000,
+      rx_pn: 40_000,
+      last_acked: Some(39_999),
+      out: [0u8; 1_452],
+    })
+  }
+
+  fn ack_in_flight(&mut self, now: Time, upto: u64, control: &mut impl Control) {
+    let start = self.last_acked.map_or(0, |p| p.saturating_add(1));
+    if upto < start {
+      return;
+    }
+    let Ok(range) = AckRange::new(start, upto) else {
+      return;
+    };
+    let mut ack_buf = [0u8; 32];
+    let Ok(len) = encode_ack(0, &[range], None, &mut ack_buf) else {
+      return;
+    };
+    let Some(slice) = ack_buf.get(..len) else {
+      return;
+    };
+    let Ok((_, frame)) = decode_frame(slice) else {
+      return;
+    };
+    let arrived = Arrived {
+      at: now,
+      now,
+      kind: PacketType::OneRtt,
+      number: self.rx_pn,
+      generation: 0,
+      is_confirmed: true,
+    };
+    let _ = self.packets.act(&arrived, &frame, control, &mut |_| 0);
+    self.last_acked = Some(upto);
+  }
+
+  /// Builds and seals `n` 1,452-octet 1-RTT packets carrying stream data.
+  pub fn run_send_stream(&mut self, n: usize) -> usize {
+    let mut control = EmptyControl;
+    let ask = Ask {
+      kind: PacketType::OneRtt,
+      to: self.peer_id,
+      from: self.our_id,
+      token: &[],
+      why: Why::Room,
+      purpose: Purpose::Traffic,
+      path_probe: false,
+      is_confirmed: true,
+      spin: false,
+      must_pad: false,
+    };
+    let mut total = 0usize;
+    let mut pending = 0u8;
+    let mut last_sent = 0u64;
+    for _ in 0..n {
+      if !self.packets.streams().has_new(Level::Data) {
+        let _ = self
+          .packets
+          .streams_mut()
+          .send(self.stream, BenchPacketSlice(BENCH_STREAM_16K.as_slice()));
+      }
+      self.now_ns = self.now_ns.saturating_add(1_000_000);
+      let now = Time::from_nanos(self.now_ns);
+      if let Some(draft) = self
+        .packets
+        .build(now, &ask, &mut control, &mut self.out, 0)
+        && self
+          .packets
+          .seal(now, &draft, false, &mut control, &mut self.out)
+          .is_ok()
+      {
+        total = total.saturating_add(draft.sealed_len());
+        last_sent = draft.number;
+        pending = pending.saturating_add(1);
+        if pending >= 4 {
+          self.now_ns = self.now_ns.saturating_add(100_000);
+          self.ack_in_flight(Time::from_nanos(self.now_ns), last_sent, &mut control);
+          pending = 0;
+        }
+      }
+    }
+    if pending > 0 {
+      self.now_ns = self.now_ns.saturating_add(100_000);
+      self.ack_in_flight(Time::from_nanos(self.now_ns), last_sent, &mut control);
+    }
+    total
+  }
+
+  /// Builds and seals `n` 1-RTT packets each carrying a control PING, a small
+  /// stream frame, a small datagram, and a riding ACK.
+  pub fn run_small_frames(&mut self, n: usize) -> usize {
+    let mut control = PingOnceControl { owed: false };
+    let ask = Ask {
+      kind: PacketType::OneRtt,
+      to: self.peer_id,
+      from: self.our_id,
+      token: &[],
+      why: Why::Room,
+      purpose: Purpose::Traffic,
+      path_probe: false,
+      is_confirmed: true,
+      spin: false,
+      must_pad: false,
+    };
+    let mut total = 0usize;
+    let mut pending = 0u8;
+    let mut last_sent = 0u64;
+    let mut buf = [0u8; 1_200];
+    for _ in 0..n {
+      self.now_ns = self.now_ns.saturating_add(1_000_000);
+      let now = Time::from_nanos(self.now_ns);
+      control.owed = true;
+      let _ = self
+        .packets
+        .streams_mut()
+        .send(self.stream, BenchPacketSlice(BENCH_SMALL_64.as_slice()));
+      let _ = self.packets.streams_mut().send_datagram(
+        BenchPacketSlice(BENCH_DGRAM_48.as_slice()),
+        1_200,
+        WhenFull::Refuse,
+      );
+      let _ = self.packets.received_mut().insert(
+        Space::Data,
+        now,
+        self.rx_pn,
+        true,
+        EcnCodepoint::NotEct,
+      );
+      self.rx_pn = self.rx_pn.saturating_add(1);
+      if let Some(draft) = self.packets.build(now, &ask, &mut control, &mut buf, 0)
+        && self
+          .packets
+          .seal(now, &draft, false, &mut control, &mut buf)
+          .is_ok()
+      {
+        total = total.saturating_add(draft.sealed_len());
+        last_sent = draft.number;
+        pending = pending.saturating_add(1);
+        if pending >= 4 {
+          self.now_ns = self.now_ns.saturating_add(100_000);
+          self.ack_in_flight(Time::from_nanos(self.now_ns), last_sent, &mut control);
+          pending = 0;
+        }
+      }
+    }
+    if pending > 0 {
+      self.now_ns = self.now_ns.saturating_add(100_000);
+      self.ack_in_flight(Time::from_nanos(self.now_ns), last_sent, &mut control);
+    }
+    total
+  }
+}
+
+/// Pre-reserved packet-layer receive benchmark harness (`quic_packet_receive_1000`).
+pub struct BenchPacketRecv {
+  packets: Packets<Hollow, BenchPacketSlice, Global>,
+  pkt: [u8; 1_452],
+  next_pn: u64,
+  next_offset: u64,
+  now_ns: u64,
+}
+
+impl BenchPacketRecv {
+  /// Pre-allocates receiver state and builds a 1,452-octet 1-RTT template packet.
+  pub fn new() -> Option<Self> {
+    let limits = Limits::new()
+      .with_max_packets_in_flight(64)
+      .with_max_items(128)
+      .with_max_chunks(16)
+      .with_max_datagrams(4)
+      .with_max_local_bidi_streams(2)
+      .with_max_local_uni_streams(2)
+      .with_max_peer_bidi_streams(2)
+      .with_max_peer_uni_streams(2)
+      .with_connection_window(262_144)
+      .with_stream_window(131_072)
+      .with_stream_update_threshold(32_768)
+      .with_connection_update_threshold(32_768);
+    let mut packets =
+      Packets::with_reserved(false, limits, VERSION_1, 8, Some(1_200), Global).ok()?;
+    let [now, next] = [HollowKeys::new(1), HollowKeys::new(2)];
+    packets.levels_mut().install_data(now, now, next, u64::MAX);
+    packets.levels_mut().complete();
+    packets.levels_mut().confirm();
+    let stream_id = StreamId::from_parts(0, true, StreamDir::Uni)?;
+    let mut needed = Needed::default();
+    packets
+      .streams_mut()
+      .make_room(&mut needed, stream_id, 0, 131_072)
+      .ok()?;
+
+    // 1-RTT short header (1 + 8 + 4 = 13B) + STREAM(0x0c, id=2, 8B offset, 1413B data) + 16B tag = 1452B.
+    let mut pkt = [0x5au8; 1_452];
+    if let Some(cid) = pkt.get_mut(1..9) {
+      cid.fill(0x11);
+    }
+    if let Some(head) = pkt.get_mut(13..15) {
+      head.copy_from_slice(&[0x0c, 0x02]);
+    }
+    Some(Self {
+      packets,
+      pkt,
+      next_pn: 40_000,
+      next_offset: 0,
+      now_ns: 1_000_000,
+    })
+  }
+
+  /// Processes `n` 1,452-octet 1-RTT packets through `next -> open -> read -> act -> note`.
+  pub fn run_receive(&mut self, n: usize) -> usize {
+    const CHUNK_LEN: usize = 1_452 - 23 - 16;
+    let mut control = EmptyControl;
+    let mut taken = 0usize;
+    let mut ctrl_buf = [0u8; 64];
+    let mut ack_buf = [0u8; 64];
+
+    for _ in 0..n {
+      let pn = self.next_pn;
+      self.next_pn = pn.saturating_add(1);
+      let off = self.next_offset;
+      self.next_offset = off.saturating_add(CHUNK_LEN as u64);
+      self.now_ns = self.now_ns.saturating_add(100_000);
+      let now = Time::from_nanos(self.now_ns);
+
+      // Populate 8-byte varint offset, masked 4-byte PN, first byte, and Hollow tag.
+      let off_bytes = (0xc000_0000_0000_0000u64 | off).to_be_bytes();
+      if let Some(slot) = self.pkt.get_mut(15..23) {
+        slot.copy_from_slice(&off_bytes);
+      }
+      // HollowKeys mask is pkt[13..18] = [0x0c, 0x02, off_bytes[0], off_bytes[1], off_bytes[2]].
+      let mask0 = 0x0cu8;
+      let mask_pn = u32::from_be_bytes([0x02, off_bytes[0], off_bytes[1], off_bytes[2]]);
+      if let Some(first) = self.pkt.first_mut() {
+        *first = 0x43 ^ (mask0 & 0x1f);
+      }
+      let pn_masked = ((pn as u32) ^ mask_pn).to_be_bytes();
+      if let Some(slot) = self.pkt.get_mut(9..13) {
+        slot.copy_from_slice(&pn_masked);
+      }
+      let tag = ((1u128 << 64) | u128::from(pn)).to_le_bytes();
+      if let Some(slot) = self.pkt.get_mut(1_436..1_452) {
+        slot.copy_from_slice(&tag);
+      }
+
+      if let Some(Next::Packet(cut)) = self.packets.next(&self.pkt)
+        && let Some(pkt_slice) = self.pkt.get_mut(..cut.len)
+        && let Opening::Open {
+          number,
+          generation,
+          payload,
+        } = self.packets.open(now, &cut, pkt_slice)
+        && let Some(plain) = pkt_slice.get(payload)
+        && let Ok(reading) = self.packets.read(cut.kind, plain)
+      {
+        let arrived = Arrived {
+          at: now,
+          now,
+          kind: cut.kind,
+          number,
+          generation,
+          is_confirmed: true,
+        };
+        if let Ok(iter) = decode_payload(plain) {
+          for frame in iter.flatten() {
+            let _ = self
+              .packets
+              .act(&arrived, &frame, &mut control, &mut |lent| {
+                if let Lent::Stream(p) = lent {
+                  let l = p.octets.len();
+                  taken = taken.saturating_add(l);
+                  l
+                } else {
+                  0
+                }
+              });
+          }
+        }
+        self
+          .packets
+          .note(&arrived, reading.asks, EcnCodepoint::NotEct);
+      }
+
+      if self.packets.streams().has_control() {
+        let mut items = [Item::Window; 4];
+        let mut count = 0usize;
+        let _ = self
+          .packets
+          .streams_mut()
+          .write_control(&mut ctrl_buf, |it| {
+            if let Some(slot) = items.get_mut(count) {
+              *slot = it;
+              count = count.saturating_add(1);
+              true
+            } else {
+              false
+            }
+          });
+        for &it in items.get(..count).unwrap_or(&[]) {
+          self.packets.streams_mut().settle(it, Fate::Acked);
+        }
+      }
+      if self.packets.received().should_ack(Space::Data, now)
+        && let Some((_, largest)) =
+          self
+            .packets
+            .received_mut()
+            .write(Space::Data, now, ack_buf.len(), 0, &mut ack_buf)
+      {
+        self.packets.received_mut().ack_acked(Space::Data, largest);
+      }
+    }
+    taken
+  }
+}
+
+/// Pre-reserved ACK-alone packet build/seal benchmark (`quic_packet_ack_alone_1000`).
+pub struct BenchPacketAckAlone {
+  packets: Packets<Hollow, BenchPacketSlice, Global>,
+  peer_id: ConnectionId,
+  our_id: ConnectionId,
+  now_ns: u64,
+  rx_pn: u64,
+  out: [u8; 128],
+}
+
+impl BenchPacketAckAlone {
+  /// Pre-allocates packet-layer state with 1-RTT hollow keys for ACK-only emission.
+  pub fn new() -> Option<Self> {
+    let limits = Limits::new()
+      .with_max_packets_in_flight(16)
+      .with_max_items(32)
+      .with_max_chunks(4)
+      .with_max_datagrams(0);
+    let mut packets = Packets::with_reserved(true, limits, VERSION_1, 8, None, Global).ok()?;
+    let [now, next] = [HollowKeys::new(1), HollowKeys::new(2)];
+    packets.levels_mut().install_data(now, now, next, u64::MAX);
+    packets.levels_mut().complete();
+    packets.levels_mut().confirm();
+    packets
+      .recovery_mut()
+      .set_next_pn_for_bench(Space::Data, 40_000, None);
+    let peer_id = ConnectionId::from_slice(&[0x22; 8]).ok()?;
+    let our_id = ConnectionId::from_slice(&[0x11; 8]).ok()?;
+    Some(Self {
+      packets,
+      peer_id,
+      our_id,
+      now_ns: 1_000_000,
+      rx_pn: 40_000,
+      out: [0u8; 128],
+    })
+  }
+
+  /// Inserts two in-order packets and builds + seals one ACK-only 1-RTT packet, `n` times.
+  pub fn run_ack_alone(&mut self, n: usize) -> usize {
+    let mut control = EmptyControl;
+    let ask = Ask {
+      kind: PacketType::OneRtt,
+      to: self.peer_id,
+      from: self.our_id,
+      token: &[],
+      why: Why::AckAlone,
+      purpose: Purpose::Traffic,
+      path_probe: false,
+      is_confirmed: true,
+      spin: false,
+      must_pad: false,
+    };
+    let mut total = 0usize;
+    for _ in 0..n {
+      let pn0 = self.rx_pn;
+      let pn1 = pn0.saturating_add(1);
+      self.rx_pn = pn0.saturating_add(2);
+      self.now_ns = self.now_ns.saturating_add(1_000_000);
+      let t0 = Time::from_nanos(self.now_ns);
+      let t1 = t0.saturating_add(Duration::from_micros(200));
+      let _ = self
+        .packets
+        .received_mut()
+        .insert(Space::Data, t0, pn0, true, EcnCodepoint::NotEct);
+      let _ = self
+        .packets
+        .received_mut()
+        .insert(Space::Data, t1, pn1, true, EcnCodepoint::NotEct);
+      if let Some(draft) = self.packets.build(t1, &ask, &mut control, &mut self.out, 0)
+        && self
+          .packets
+          .seal(t1, &draft, false, &mut control, &mut self.out)
+          .is_ok()
+      {
+        total = total.saturating_add(draft.sealed_len());
+        self.packets.received_mut().ack_acked(Space::Data, pn1);
+      }
+    }
+    total
+  }
+}
+
+static BENCH_CLIENT_HELLO: [u8; 320] = [0x11u8; 320];
+static BENCH_SERVER_HELLO: [u8; 128] = [0x22u8; 128];
+static BENCH_SERVER_FLIGHT: [u8; 960] = [0x33u8; 960];
+static BENCH_CLIENT_FINISHED: [u8; 64] = [0x44u8; 64];
+
+/// Distinct buffer wrapper so connection handshake benchmarks monomorphize
+/// independently from standalone stream and packet benchmarks.
+#[repr(transparent)]
+struct BenchConnSlice(&'static [u8]);
+
+impl AsRef<[u8]> for BenchConnSlice {
+  #[inline]
+  fn as_ref(&self) -> &[u8] {
+    self.0
+  }
+}
+
+struct RecordedHandshake {
+  client_cfg: Config,
+  server_cfg: Config,
+  client_path: Path,
+  server_path: Path,
+  client_id: ConnectionId,
+  first_id: ConnectionId,
+  server_id: ConnectionId,
+  client_params: Vec<u8>,
+  server_params: Vec<u8>,
+  client_flight_1: Vec<Vec<u8>>,
+  server_flight_1: Vec<Vec<u8>>,
+  client_flight_2: Vec<Vec<u8>>,
+}
+
+fn record_handshake() -> Option<RecordedHandshake> {
+  let client_cfg = Config::for_client();
+  let server_cfg = Config::for_server();
+  let c_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 50_000);
+  let s_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 443);
+  let client_path = Path::new(c_addr, s_addr);
+  let server_path = Path::new(s_addr, c_addr);
+  let client_id = ConnectionId::from_slice(&[0xc1; 8]).ok()?;
+  let first_id = ConnectionId::from_slice(&[0xf1; 8]).ok()?;
+  let server_id = ConnectionId::from_slice(&[0x51; 8]).ok()?;
+  let t0 = Time::from_nanos(1_000_000);
+  let t1 = Time::from_nanos(21_000_000);
+
+  let target = Target::new(client_id, first_id, client_path, &[])?;
+  let mut client = Connection::<Client, Hollow, BenchConnSlice, Global>::connect_in(
+    t0,
+    &client_cfg,
+    Hollow,
+    target,
+    Global,
+  )
+  .ok()?;
+  let mut pbuf = [0u8; 256];
+  let cp_len = client.local_parameters(1, &mut pbuf)?;
+  let client_params = pbuf.get(..cp_len)?.to_vec();
+  client
+    .write_crypto(Level::Initial, BenchConnSlice(&BENCH_CLIENT_HELLO))
+    .ok()?;
+
+  let mut out = [0u8; 1_452];
+  let mut client_flight_1 = Vec::new();
+  while let Some(tx) = client.poll_transmit(t0, |b| b.fill(0x55), &mut out, 1) {
+    client_flight_1.push(out.get(..tx.len())?.to_vec());
+  }
+
+  let accepted = Accepted::new(server_path, first_id, client_id, t0, 1_700_000_000);
+  let mut server = Connection::<Server, Hollow, BenchConnSlice, Global>::accept_in(
+    &server_cfg,
+    Hollow,
+    accepted,
+    server_id,
+    Global,
+  )
+  .ok()?;
+  let sp_len = server.local_parameters(2, &mut pbuf)?;
+  let server_params = pbuf.get(..sp_len)?.to_vec();
+
+  for dgram in &client_flight_1 {
+    let mut scratch = dgram.clone();
+    let _ = server.handle_datagram(
+      Arrival::new(t0, server_path, EcnCodepoint::NotEct),
+      &mut scratch,
+      |_| 0,
+    );
+  }
+  server.peer_parameters(t0, &client_params, EarlyData::NotSent);
+  server
+    .write_crypto(Level::Initial, BenchConnSlice(&BENCH_SERVER_HELLO))
+    .ok()?;
+  server.install_handshake(HollowKeys::new(10), HollowKeys::new(10));
+  server
+    .write_crypto(Level::Handshake, BenchConnSlice(&BENCH_SERVER_FLIGHT))
+    .ok()?;
+  server.install_data(
+    HollowKeys::new(20),
+    HollowKeys::new(20),
+    HollowKeys::new(21),
+    500,
+  );
+  server.handshake_complete(t0);
+
+  let mut server_flight_1 = Vec::new();
+  while let Some(tx) = server.poll_transmit(t0, |b| b.fill(0x66), &mut out, 1) {
+    server_flight_1.push(out.get(..tx.len())?.to_vec());
+  }
+
+  let mut kept: Vec<Vec<u8>> = Vec::new();
+  let mut installed = false;
+  for dgram in &server_flight_1 {
+    let mut scratch = dgram.clone();
+    let arrival = Arrival::new(t1, client_path, EcnCodepoint::NotEct);
+    if let Handled::Rest(off) = client.handle_datagram(arrival, &mut scratch, |_| 0)
+      && let Some(tail) = scratch.get(off..)
+    {
+      kept.push(tail.to_vec());
+    }
+    if !installed {
+      installed = true;
+      client.install_handshake(HollowKeys::new(10), HollowKeys::new(10));
+      client.peer_parameters(t1, &server_params, EarlyData::NotSent);
+      client.install_data(
+        HollowKeys::new(20),
+        HollowKeys::new(20),
+        HollowKeys::new(21),
+        500,
+      );
+      client
+        .write_crypto(Level::Handshake, BenchConnSlice(&BENCH_CLIENT_FINISHED))
+        .ok()?;
+      client.handshake_complete(t1);
+      for mut tail in kept.drain(..) {
+        let _ = client.handle_rest(t1, arrival, &mut tail, |_| 0);
+      }
+    }
+  }
+
+  let mut client_flight_2 = Vec::new();
+  while let Some(tx) = client.poll_transmit(t1, |b| b.fill(0x77), &mut out, 1) {
+    client_flight_2.push(out.get(..tx.len())?.to_vec());
+  }
+
+  Some(RecordedHandshake {
+    client_cfg,
+    server_cfg,
+    client_path,
+    server_path,
+    client_id,
+    first_id,
+    server_id,
+    client_params,
+    server_params,
+    client_flight_1,
+    server_flight_1,
+    client_flight_2,
+  })
+}
+
+/// Client handshake benchmark harness (`quic_handshake_client`).
+pub struct BenchHandshakeClient {
+  rec: RecordedHandshake,
+  out: [u8; 1_452],
+  scratch: [u8; 1_452],
+}
+
+impl BenchHandshakeClient {
+  /// Pre-records a deterministic server handshake flight over `Hollow` keys.
+  pub fn new() -> Option<Self> {
+    Some(Self {
+      rec: record_handshake()?,
+      out: [0u8; 1_452],
+      scratch: [0u8; 1_452],
+    })
+  }
+
+  /// Runs `n` full client handshakes to `Event::Confirmed`, returning the count
+  /// confirmed.
+  pub fn run_handshakes(&mut self, n: usize) -> usize {
+    let t0 = Time::from_nanos(1_000_000);
+    let t1 = Time::from_nanos(21_000_000);
+    let mut confirmed = 0usize;
+    let mut pbuf = [0u8; 256];
+
+    for _ in 0..n {
+      let Some(target) = Target::new(
+        self.rec.client_id,
+        self.rec.first_id,
+        self.rec.client_path,
+        &[],
+      ) else {
+        break;
+      };
+      let Ok(mut client) = Connection::<Client, Hollow, BenchConnSlice, Global>::connect_in(
+        t0,
+        &self.rec.client_cfg,
+        Hollow,
+        target,
+        Global,
+      ) else {
+        break;
+      };
+      let _ = client.local_parameters(1, &mut pbuf);
+      let _ = client.write_crypto(Level::Initial, BenchConnSlice(&BENCH_CLIENT_HELLO));
+      while client
+        .poll_transmit(t0, |b| b.fill(0x55), &mut self.out, 1)
+        .is_some()
+      {}
+
+      let arrival = Arrival::new(t1, self.rec.client_path, EcnCodepoint::NotEct);
+      let mut installed = false;
+      for dgram in &self.rec.server_flight_1 {
+        let len = dgram.len();
+        let Some(dst) = self.scratch.get_mut(..len) else {
+          break;
+        };
+        dst.copy_from_slice(dgram);
+        let handled = client.handle_datagram(arrival, dst, |_| 0);
+        if !installed {
+          installed = true;
+          client.install_handshake(HollowKeys::new(10), HollowKeys::new(10));
+          client.peer_parameters(t1, &self.rec.server_params, EarlyData::NotSent);
+          client.install_data(
+            HollowKeys::new(20),
+            HollowKeys::new(20),
+            HollowKeys::new(21),
+            500,
+          );
+          let _ = client.write_crypto(Level::Handshake, BenchConnSlice(&BENCH_CLIENT_FINISHED));
+          client.handshake_complete(t1);
+          if let Handled::Rest(off) = handled
+            && let Some(tail) = self.scratch.get_mut(off..len)
+          {
+            let _ = client.handle_rest(t1, arrival, tail, |_| 0);
+          }
+        }
+      }
+      while client
+        .poll_transmit(t1, |b| b.fill(0x77), &mut self.out, 1)
+        .is_some()
+      {}
+      while let Some(ev) = client.poll_event() {
+        if ev == Event::Confirmed {
+          confirmed = confirmed.saturating_add(1);
+        }
+      }
+    }
+    confirmed
+  }
+}
+
+/// Server handshake benchmark harness (`quic_handshake_server`).
+pub struct BenchHandshakeServer {
+  rec: RecordedHandshake,
+  out: [u8; 1_452],
+  scratch: [u8; 1_452],
+}
+
+impl BenchHandshakeServer {
+  /// Pre-records deterministic client handshake flights over `Hollow` keys.
+  pub fn new() -> Option<Self> {
+    Some(Self {
+      rec: record_handshake()?,
+      out: [0u8; 1_452],
+      scratch: [0u8; 1_452],
+    })
+  }
+
+  /// Runs `n` full server handshakes through client Finished and 1-RTT ACK,
+  /// returning the count confirmed.
+  pub fn run_handshakes(&mut self, n: usize) -> usize {
+    let t0 = Time::from_nanos(1_000_000);
+    let t2 = Time::from_nanos(41_000_000);
+    let mut confirmed = 0usize;
+    let mut pbuf = [0u8; 256];
+
+    for _ in 0..n {
+      let accepted = Accepted::new(
+        self.rec.server_path,
+        self.rec.first_id,
+        self.rec.client_id,
+        t0,
+        1_700_000_000,
+      );
+      let Ok(mut server) = Connection::<Server, Hollow, BenchConnSlice, Global>::accept_in(
+        &self.rec.server_cfg,
+        Hollow,
+        accepted,
+        self.rec.server_id,
+        Global,
+      ) else {
+        break;
+      };
+      let _ = server.local_parameters(2, &mut pbuf);
+      let arr0 = Arrival::new(t0, self.rec.server_path, EcnCodepoint::NotEct);
+      for dgram in &self.rec.client_flight_1 {
+        let len = dgram.len();
+        let Some(dst) = self.scratch.get_mut(..len) else {
+          break;
+        };
+        dst.copy_from_slice(dgram);
+        let _ = server.handle_datagram(arr0, dst, |_| 0);
+      }
+      server.peer_parameters(t0, &self.rec.client_params, EarlyData::NotSent);
+      let _ = server.write_crypto(Level::Initial, BenchConnSlice(&BENCH_SERVER_HELLO));
+      server.install_handshake(HollowKeys::new(10), HollowKeys::new(10));
+      let _ = server.write_crypto(Level::Handshake, BenchConnSlice(&BENCH_SERVER_FLIGHT));
+      server.install_data(
+        HollowKeys::new(20),
+        HollowKeys::new(20),
+        HollowKeys::new(21),
+        500,
+      );
+      server.handshake_complete(t0);
+      while server
+        .poll_transmit(t0, |b| b.fill(0x66), &mut self.out, 1)
+        .is_some()
+      {}
+      let arr2 = Arrival::new(t2, self.rec.server_path, EcnCodepoint::NotEct);
+      for dgram in &self.rec.client_flight_2 {
+        let len = dgram.len();
+        let Some(dst) = self.scratch.get_mut(..len) else {
+          break;
+        };
+        dst.copy_from_slice(dgram);
+        let _ = server.handle_datagram(arr2, dst, |_| 0);
+      }
+      while server
+        .poll_transmit(t2, |b| b.fill(0x88), &mut self.out, 1)
+        .is_some()
+      {}
+      while let Some(ev) = server.poll_event() {
+        if ev == Event::Confirmed {
+          confirmed = confirmed.saturating_add(1);
+        }
+      }
+    }
+    confirmed
+  }
+}
+
+/// Zero-allocation idle connection poll benchmark (`quic_connection_idle_poll`).
+pub struct BenchConnectionIdlePoll {
+  conn: Connection<Client, Hollow, BenchConnSlice, Global>,
+  now: Time,
+  out: [u8; 1_452],
+}
+
+impl BenchConnectionIdlePoll {
+  /// Drives a client connection to `Confirmed` and drains all pending work so
+  /// subsequent polls observe an idle connection.
+  pub fn new() -> Option<Self> {
+    let rec = record_handshake()?;
+    let t0 = Time::from_nanos(1_000_000);
+    let t1 = Time::from_nanos(21_000_000);
+    let target = Target::new(rec.client_id, rec.first_id, rec.client_path, &[])?;
+    let mut conn = Connection::<Client, Hollow, BenchConnSlice, Global>::connect_in(
+      t0,
+      &rec.client_cfg,
+      Hollow,
+      target,
+      Global,
+    )
+    .ok()?;
+    conn
+      .write_crypto(Level::Initial, BenchConnSlice(&BENCH_CLIENT_HELLO))
+      .ok()?;
+    let mut out = [0u8; 1_452];
+    while conn
+      .poll_transmit(t0, |b| b.fill(0x55), &mut out, 1)
+      .is_some()
+    {}
+    let arrival = Arrival::new(t1, rec.client_path, EcnCodepoint::NotEct);
+    let mut installed = false;
+    for dgram in &rec.server_flight_1 {
+      let mut scratch = dgram.clone();
+      let handled = conn.handle_datagram(arrival, &mut scratch, |_| 0);
+      if !installed {
+        installed = true;
+        conn.install_handshake(HollowKeys::new(10), HollowKeys::new(10));
+        conn.peer_parameters(t1, &rec.server_params, EarlyData::NotSent);
+        conn.install_data(
+          HollowKeys::new(20),
+          HollowKeys::new(20),
+          HollowKeys::new(21),
+          500,
+        );
+        conn
+          .write_crypto(Level::Handshake, BenchConnSlice(&BENCH_CLIENT_FINISHED))
+          .ok()?;
+        conn.handshake_complete(t1);
+        if let Handled::Rest(off) = handled
+          && let Some(tail) = scratch.get_mut(off..)
+        {
+          let _ = conn.handle_rest(t1, arrival, tail, |_| 0);
+        }
+      }
+    }
+    while conn
+      .poll_transmit(t1, |b| b.fill(0x77), &mut out, 1)
+      .is_some()
+    {}
+    while conn.poll_event().is_some() {}
+    Some(Self {
+      conn,
+      now: Time::from_nanos(25_000_000),
+      out,
+    })
+  }
+
+  /// Executes `n` idle poll triples (`deadline`, `poll_event`, `poll_transmit`).
+  #[inline]
+  pub fn run_idle_polls(&mut self, n: usize) -> u64 {
+    let mut acc = 0u64;
+    for _ in 0..n {
+      if let Some(dl) = self.conn.deadline() {
+        acc = acc.wrapping_add(dl.as_nanos());
+      }
+      if self.conn.poll_event().is_some() {
+        acc = acc.wrapping_add(1);
+      }
+      if let Some(tx) = self.conn.poll_transmit(self.now, |_| {}, &mut self.out, 1) {
+        acc = acc.wrapping_add(tx.len() as u64);
+      }
+    }
+    acc
   }
 }

@@ -1,18 +1,25 @@
 //! Token-bucket packet pacer (RFC 9002 §7.7).
 //!
-//! Bounds bursts to `clamp(window * 10 ms / smoothed, 10 * d, 256 * d)` and
-//! refills at `5/4 * window / smoothed`. Below a 2 ms RTT, pacing falls back to
-//! burst limiting with a 1 ms wakeup interval.
+//! Bounds bursts to `10 * d` before the first RTT sample, and afterwards to
+//! `clamp(max(t(2 ms), min(10 * d, t(10 ms))), d, 256 * d)` where
+//! `t(x) = window * x / smoothed`, refilling at `5/4 * window / smoothed`.
+//! Below a 2 ms RTT, pacing falls back to burst limiting with a 1 ms wakeup
+//! interval.
 
 use core::time::Duration;
 
 use crate::time::Time;
 
+use super::INITIAL_RTT;
+
 #[cfg(feature = "simulation")]
 use crate::simulation::Hasher;
 
-/// Burst horizon (10 ms in nanoseconds).
-const BURST_HORIZON_NS: u128 = 10_000_000;
+/// High-rate burst horizon (2 ms in nanoseconds).
+const SHORT_HORIZON_NS: u128 = 2_000_000;
+
+/// Low-rate burst cap horizon (10 ms in nanoseconds).
+const LONG_HORIZON_NS: u128 = 10_000_000;
 
 /// Minimum RTT below which the driver clock is too coarse for inter-burst
 /// scheduling (2 ms).
@@ -21,8 +28,8 @@ const MIN_PACE_RTT: Duration = Duration::from_millis(2);
 /// Wakeup interval used when RTT is below 2 ms (1 ms).
 const COARSE_WAKE: Duration = Duration::from_millis(1);
 
-/// Minimum bucket capacity in datagrams.
-const MIN_BURST_DATAGRAMS: u64 = 10;
+/// Initial and low-rate ceiling burst in datagrams.
+const INITIAL_BURST_DATAGRAMS: u64 = 10;
 
 /// Maximum bucket capacity in datagrams.
 const MAX_BURST_DATAGRAMS: u64 = 256;
@@ -39,7 +46,7 @@ impl Pacer {
   #[inline]
   pub(crate) const fn new(datagram: u64) -> Self {
     Self {
-      tokens: datagram.saturating_mul(MIN_BURST_DATAGRAMS),
+      tokens: datagram.saturating_mul(INITIAL_BURST_DATAGRAMS),
       prev: None,
     }
   }
@@ -47,7 +54,7 @@ impl Pacer {
   /// Resets the bucket for a new path or after Retry.
   #[inline]
   pub(crate) const fn reset(&mut self, datagram: u64) {
-    self.tokens = datagram.saturating_mul(MIN_BURST_DATAGRAMS);
+    self.tokens = datagram.saturating_mul(INITIAL_BURST_DATAGRAMS);
     self.prev = None;
   }
 
@@ -57,28 +64,63 @@ impl Pacer {
     self.tokens
   }
 
-  /// Computes the bucket capacity in octets for `window`, `smoothed`, and `datagram`.
+  /// Computes the bucket capacity in octets for `window`, optional `smoothed`
+  /// RTT, and `datagram`.
+  ///
+  /// Before the first RTT sample (`smoothed == None`), the bucket holds ten
+  /// datagrams. Once a sample exists, with `t(x) = window * x / smoothed`,
+  /// capacity is `clamp(max(t(2 ms), min(10 * d, t(10 ms))), d, 256 * d)`.
   #[inline]
-  pub(crate) fn cap(window: u64, smoothed: Duration, datagram: u64) -> u64 {
-    let min_cap = datagram.saturating_mul(MIN_BURST_DATAGRAMS);
-    let max_cap = datagram.saturating_mul(MAX_BURST_DATAGRAMS);
-    let smoothed_ns = smoothed.as_nanos();
-    let raw = if smoothed_ns == 0 {
-      max_cap
-    } else {
-      let scaled = u128::from(window)
-        .saturating_mul(BURST_HORIZON_NS)
-        .checked_div(smoothed_ns)
-        .unwrap_or(u128::from(max_cap));
-      u64::try_from(scaled).unwrap_or(max_cap)
+  pub(crate) fn cap(window: u64, smoothed: Option<Duration>, datagram: u64) -> u64 {
+    let ten_d = datagram.saturating_mul(INITIAL_BURST_DATAGRAMS);
+    let Some(srtt) = smoothed else {
+      return ten_d;
     };
-    clamp_u64(raw, min_cap, max_cap)
+    let max_cap = datagram.saturating_mul(MAX_BURST_DATAGRAMS);
+    let srtt_ns = srtt.as_nanos();
+    if srtt_ns == 0 {
+      return max_cap;
+    }
+    if let Ok(srtt_u64) = u64::try_from(srtt_ns) {
+      let s = u128::from(srtt_u64);
+      let a_short = u128::from(window).saturating_mul(SHORT_HORIZON_NS);
+      let ten_d_s = u128::from(ten_d).saturating_mul(s);
+      if a_short >= ten_d_s {
+        if a_short >= u128::from(max_cap).saturating_mul(s) {
+          return max_cap;
+        }
+        let q = div_u128_by_u64(a_short, srtt_u64, max_cap);
+        return clamp_u64(q, datagram, max_cap);
+      }
+      let a_long = u128::from(window).saturating_mul(LONG_HORIZON_NS);
+      if a_long >= ten_d_s {
+        return ten_d;
+      }
+      if a_long <= u128::from(datagram).saturating_mul(s) {
+        return datagram;
+      }
+      let q = div_u128_by_u64(a_long, srtt_u64, max_cap);
+      return clamp_u64(q, datagram, max_cap);
+    }
+    let w = u128::from(window);
+    let t_short = w
+      .saturating_mul(SHORT_HORIZON_NS)
+      .checked_div(srtt_ns)
+      .unwrap_or(u128::from(max_cap));
+    let t_long = w
+      .saturating_mul(LONG_HORIZON_NS)
+      .checked_div(srtt_ns)
+      .unwrap_or(u128::from(max_cap));
+    let short_u64 = u64::try_from(t_short).unwrap_or(max_cap);
+    let long_u64 = u64::try_from(t_long).unwrap_or(max_cap);
+    let raw = short_u64.max(ten_d.min(long_u64));
+    clamp_u64(raw, datagram, max_cap)
   }
 
   /// Refills tokens up to the current capacity based on elapsed time since
   /// `prev`. Advances `prev` only by the time taken by the whole octets added
   /// (rounded up) so sub-octet credit accumulates across rapid calls.
-  fn refill(&mut self, now: Time, window: u64, smoothed: Duration, datagram: u64) -> u64 {
+  fn refill(&mut self, now: Time, window: u64, smoothed: Option<Duration>, datagram: u64) -> u64 {
     let cap = Self::cap(window, smoothed, datagram);
     let Some(prev) = self.prev else {
       self.prev = Some(now);
@@ -94,7 +136,7 @@ impl Pacer {
     if dt_ns == 0 {
       return cap;
     }
-    let smoothed_ns = smoothed.as_nanos();
+    let smoothed_ns = smoothed.unwrap_or(INITIAL_RTT).as_nanos();
     if smoothed_ns == 0 {
       self.tokens = cap;
       self.prev = Some(now);
@@ -103,10 +145,13 @@ impl Pacer {
     let denom = smoothed_ns.saturating_mul(4);
     let rate_num = u128::from(window).saturating_mul(5);
     let added = match dt_ns.checked_mul(rate_num) {
-      Some(num) => {
-        let q = num.checked_div(denom).unwrap_or(u128::from(cap));
-        u64::try_from(q).unwrap_or(cap)
-      }
+      Some(num) => match (u64::try_from(num), u64::try_from(denom)) {
+        (Ok(n), Ok(d)) => n.checked_div(d).unwrap_or(cap),
+        _ => num
+          .checked_div(denom)
+          .and_then(|q| u64::try_from(q).ok())
+          .unwrap_or(cap),
+      },
       None => cap,
     };
     if added > 0 {
@@ -119,7 +164,10 @@ impl Pacer {
         let used_ns = u128::from(added)
           .checked_mul(denom)
           .and_then(|num| num.checked_add(rate_num.saturating_sub(1)))
-          .and_then(|num| num.checked_div(rate_num))
+          .and_then(|num| match (u64::try_from(num), u64::try_from(rate_num)) {
+            (Ok(n), Ok(r)) => n.checked_div(r).map(u128::from),
+            _ => num.checked_div(rate_num),
+          })
           .unwrap_or(dt_ns)
           .min(dt_ns);
         self.prev = Some(prev.saturating_add(duration_from_ns(used_ns)).min(now));
@@ -137,14 +185,15 @@ impl Pacer {
     &mut self,
     now: Time,
     window: u64,
-    smoothed: Duration,
+    smoothed: Option<Duration>,
     datagram: u64,
   ) -> Result<u64, Time> {
     let cap = self.refill(now, window, smoothed, datagram);
     if self.tokens >= datagram {
       return Ok(self.tokens);
     }
-    if smoothed < MIN_PACE_RTT {
+    let rtt = smoothed.unwrap_or(INITIAL_RTT);
+    if rtt < MIN_PACE_RTT {
       return Err(now.saturating_add(COARSE_WAKE));
     }
     let need = cap.saturating_sub(self.tokens);
@@ -154,7 +203,7 @@ impl Pacer {
     } else {
       let num = u128::from(need)
         .saturating_mul(4)
-        .saturating_mul(smoothed.as_nanos());
+        .saturating_mul(rtt.as_nanos());
       // Round up so refilling at `until` reaches `cap`.
       num
         .saturating_add(denom.saturating_sub(1))
@@ -173,7 +222,7 @@ impl Pacer {
     now: Time,
     size: u64,
     window: u64,
-    smoothed: Duration,
+    smoothed: Option<Duration>,
     datagram: u64,
   ) {
     let _ = self.refill(now, window, smoothed, datagram);
@@ -201,10 +250,25 @@ pub(crate) const fn clamp_u64(val: u64, lo: u64, hi: u64) -> u64 {
   }
 }
 
+/// Divides `num` by `den`, using a 64-bit division when `num` fits in `u64`.
+#[inline]
+fn div_u128_by_u64(num: u128, den: u64, fallback: u64) -> u64 {
+  if let Ok(num_u64) = u64::try_from(num) {
+    return num_u64.checked_div(den).unwrap_or(fallback);
+  }
+  num
+    .checked_div(u128::from(den))
+    .and_then(|q| u64::try_from(q).ok())
+    .unwrap_or(fallback)
+}
+
 /// Converts a nanosecond count in `u128` into a [`Duration`] without panic or
 /// integer-division lints.
 #[inline]
 pub(crate) fn duration_from_ns(ns: u128) -> Duration {
+  if let Ok(ns_u64) = u64::try_from(ns) {
+    return Duration::from_nanos(ns_u64);
+  }
   let secs_u128 = ns.checked_div(1_000_000_000).unwrap_or(0);
   let sub_u128 = ns.checked_rem(1_000_000_000).unwrap_or(0);
   match (u64::try_from(secs_u128), u64::try_from(sub_u128)) {

@@ -304,6 +304,7 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
     pos
   }
 
+  #[inline]
   fn pick_unsent_slices(
     &mut self,
     cur: &mut u32,

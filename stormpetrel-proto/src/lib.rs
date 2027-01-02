@@ -69,12 +69,16 @@ pub use limits::{
 #[allow(dead_code)]
 pub(crate) mod stream;
 pub use stream::{Held, Rank, SendRoom, StreamId, WhenFull};
+cfg_heap! {
+  pub use stream::types::{CryptoError, CryptoPiece, Piece, StreamEvent};
+}
 
 #[allow(dead_code)]
 pub(crate) mod fate;
 
 #[allow(dead_code)]
 pub(crate) mod received;
+pub use received::{EcnCodepoint, Space as Level};
 
 #[cfg(any(feature = "alloc", feature = "std"))]
 #[allow(dead_code)]
@@ -82,9 +86,16 @@ pub(crate) mod recovery;
 
 #[allow(dead_code)]
 pub(crate) mod connection;
+pub use connection::{
+  Arrival, Client, EarlyData, Handled, Path, Role, Server, Target, Transmit, end::Reason,
+};
+cfg_heap! {
+  pub use connection::{Connection, Event, config::Config, item::Lent};
+}
 
 #[allow(dead_code)]
 pub(crate) mod endpoint;
+pub use endpoint::Accepted;
 
 /// Packet protection, key updates, address tokens and stateless resets, over a cryptographic
 /// library that the caller brings (RFC 9001 §5 and §6; RFC 9000 §8.1 and §10.3).

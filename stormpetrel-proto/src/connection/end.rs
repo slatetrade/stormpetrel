@@ -713,4 +713,22 @@ impl End {
     self.marks_bits = 0;
     u128::from(bits) << MARK_END_SHIFT
   }
+
+  /// Returns `true` if [`completed`](Self::completed) has been recorded.
+  #[inline]
+  pub(crate) const fn is_completed(&self) -> bool {
+    self.flag(FLAG_COMPLETED)
+  }
+
+  /// Returns `true` if [`confirmed`](Self::confirmed) has been recorded.
+  #[inline]
+  pub(crate) const fn is_confirmed(&self) -> bool {
+    self.flag(FLAG_CONFIRMED)
+  }
+
+  /// Returns the fixed handshake timeout timestamp (`began + handshake_most`).
+  #[inline]
+  pub(crate) const fn handshake_at(&self) -> Time {
+    self.handshake_at
+  }
 }

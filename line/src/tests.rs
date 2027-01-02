@@ -232,3 +232,31 @@ fn reorder_fallback_across_directions_is_deterministic() {
     assert_eq!(fp, expected_fp);
   }
 }
+
+#[test]
+fn reorder_with_jitter_advances_every_fallback_without_stalling() {
+  let a = addr("192.0.2.1:1000");
+  let b = addr("192.0.2.2:2000");
+  let mut line = Line::new(16);
+  line.set_plan(
+    Plan::new()
+      .with_delay(Duration::from_millis(18)..Duration::from_millis(47))
+      .with_reorder(Some(Reorder::new(2, 3))),
+  );
+  for i in 0u8..12 {
+    line.send(a, b, 0, None, &[i; 16]);
+  }
+  let mut delivered = 0usize;
+  let mut steps = 0usize;
+  while let Some(at) = line.next() {
+    steps += 1;
+    assert!(
+      steps < 100,
+      "Line::advance stalled at {at:?} with {} packets still in flight",
+      line.in_flight()
+    );
+    delivered += line.advance(at).len();
+  }
+  assert_eq!(delivered, 12);
+  assert_eq!(line.in_flight(), 0);
+}

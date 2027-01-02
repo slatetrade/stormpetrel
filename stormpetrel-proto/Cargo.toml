@@ -42,6 +42,7 @@ thiserror.workspace = true
 derive_more.workspace = true
 
 [dev-dependencies]
+line = { path = "../line" }
 proptest = "1"
 
 [[test]]

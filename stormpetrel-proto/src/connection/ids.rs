@@ -377,6 +377,9 @@ impl Ids {
 
   /// Updates the peer's sequence number `0` connection ID (from a Retry or the
   /// first Initial packet that opened), clearing any prior reset token.
+  ///
+  /// Must be called in front of the peer's transport parameters, since it
+  /// clears the token.
   pub(crate) fn set_first(&mut self, id: ConnectionId) {
     debug_assert!(self.only_first_peer_in_use());
     self.peer_empty = id.is_empty();
@@ -1142,6 +1145,50 @@ impl Ids {
     let bits = self.marks_bits;
     self.marks_bits = 0;
     u128::from(bits) << MARK_IDS_SHIFT
+  }
+
+  /// Returns `true` if peer CID sequence `number` is currently in use
+  /// (`InUse` or `AskedBack`).
+  pub(crate) fn is_peer_in_use(&self, number: u64) -> bool {
+    for slot in &self.theirs {
+      if matches!(slot.state, PeerState::InUse | PeerState::AskedBack) && slot.number == number {
+        return true;
+      }
+    }
+    false
+  }
+
+  /// Visits every peer CID sequence number currently in use (`InUse` or `AskedBack`).
+  pub(crate) fn for_each_peer_in_use(&self, mut f: impl FnMut(u64)) {
+    for slot in &self.theirs {
+      if matches!(slot.state, PeerState::InUse | PeerState::AskedBack) {
+        f(slot.number);
+      }
+    }
+  }
+
+  /// Returns `true` if a `NEW_CONNECTION_ID` item for `number` may legally
+  /// remain in flight (`Sent`, or already retired by the peer before the ACK
+  /// for the packet carrying `NEW_CONNECTION_ID` arrived).
+  pub(crate) fn may_have_new_id_in_flight(&self, number: u64) -> bool {
+    for slot in &self.ours {
+      if slot.state != OurState::Empty && slot.number == number {
+        return slot.state == OurState::Sent;
+      }
+    }
+    number > 0 && number < self.next_our_number
+  }
+
+  /// Returns `true` if a `RETIRE_CONNECTION_ID` for `number` is currently in flight (`Sent`).
+  pub(crate) fn is_retire_sent(&self, number: u64) -> bool {
+    for idx in 0..RETIRED_MOST {
+      if self.retire_states.get(idx) == Some(&RetireState::Sent)
+        && self.retire_numbers.get(idx) == Some(&number)
+      {
+        return true;
+      }
+    }
+    false
   }
 }
 

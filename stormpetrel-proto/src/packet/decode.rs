@@ -28,11 +28,23 @@ pub fn decode_packet(
   input: &[u8],
   local_cid_len: usize,
 ) -> Result<(usize, ProtectedPacket<'_>), PacketError> {
+  decode_packet_for_version(input, local_cid_len, VERSION_1)
+}
+
+/// Step-1 decoder recognizing long headers of `spoken_version` (using the QUIC
+/// version 1 long-header layout) while still classifying version `0` as Version
+/// Negotiation and any other version as `UnknownVersion`.
+#[inline]
+pub(crate) fn decode_packet_for_version(
+  input: &[u8],
+  local_cid_len: usize,
+  spoken_version: u32,
+) -> Result<(usize, ProtectedPacket<'_>), PacketError> {
   let &first_byte = input.first().ok_or(TruncatedDetail::new(1))?;
   if (first_byte & 0x80) == 0 {
     return decode_short_packet(input, local_cid_len);
   }
-  decode_long_packet(input)
+  decode_long_packet(input, spoken_version)
 }
 
 /// Returns an iterator over coalesced QUIC packets in a single UDP datagram
@@ -176,8 +188,11 @@ fn decode_short_packet(
 }
 
 #[inline(never)]
-fn decode_long_packet(input: &[u8]) -> Result<(usize, ProtectedPacket<'_>), PacketError> {
-  let (packet, tail) = decode_long(input)?;
+fn decode_long_packet(
+  input: &[u8],
+  spoken_version: u32,
+) -> Result<(usize, ProtectedPacket<'_>), PacketError> {
+  let (packet, tail) = decode_long(input, spoken_version)?;
   Ok((input.len().saturating_sub(tail.len()), packet))
 }
 
@@ -190,7 +205,7 @@ fn decode_packet_split(
   if (first_byte & 0x80) == 0 {
     return decode_short(input, local_cid_len);
   }
-  decode_long(input)
+  decode_long(input, VERSION_1)
 }
 
 #[inline]
@@ -218,7 +233,10 @@ fn decode_short(
 }
 
 #[inline]
-fn decode_long(input: &[u8]) -> Result<(ProtectedPacket<'_>, &[u8]), PacketError> {
+fn decode_long(
+  input: &[u8],
+  spoken_version: u32,
+) -> Result<(ProtectedPacket<'_>, &[u8]), PacketError> {
   // Byte 0 (1) + Version (4) + DCID Len (1) = 6 bytes minimum before DCID.
   let Some((&[first_byte, v0, v1, v2, v3, dcid_len_u8], after_head)) =
     input.split_first_chunk::<6>()
@@ -226,7 +244,7 @@ fn decode_long(input: &[u8]) -> Result<(ProtectedPacket<'_>, &[u8]), PacketError
     return Err(truncated_long_head(input.len()));
   };
   let version = u32::from_be_bytes([v0, v1, v2, v3]);
-  if version != VERSION_1 {
+  if version == VERSION_NEGOTIATION || version != spoken_version {
     return decode_other_version(input, version, dcid_len_u8, after_head);
   }
 

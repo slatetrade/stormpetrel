@@ -24,8 +24,12 @@
 //! - `quic_recovery_full_ring_1000`: packet ring held at its `8_192` bound while
 //!   `n` rounds (500 at `lo`, 1,000 at `hi`) each acknowledge two packets, send
 //!   two replacements, and query `room` against the full ring.
+//! - `quic_recovery_new_path`: `n` calls to `Recovery::new_path` while the
+//!   packet ring sits at its `8_192` bound.
 //! - `quic_received_in_order`: `n` pairs of in-order eliciting packets received,
 //!   each followed by encoding an `ACK` for two and pruning the range.
+//! - `quic_received_encoded_len`: `n` calls to `Received::encoded_len` over a
+//!   four-range received tracker.
 //! - `quic_stream_in_order_take`: `n` contiguous 1 KiB `STREAM` pieces received
 //!   in order and taken immediately.
 //! - `quic_stream_gap_64k`: `n` rounds buffering 64 KiB behind a 1 KiB gap then
@@ -43,8 +47,10 @@ use std::hint::black_box;
 
 use stormpetrel_proto::{
   __bench::{
-    BenchAttempts, BenchEnd, BenchFullRing, BenchIds, BenchKeys, BenchMtu, BenchNobody, BenchPaths,
-    BenchReceived, BenchRecovery, BenchStreamRecv, BenchStreamSend, BenchTable,
+    BenchAttempts, BenchConnectionIdlePoll, BenchEnd, BenchFullRing, BenchHandshakeClient,
+    BenchHandshakeServer, BenchIds, BenchKeys, BenchMtu, BenchNobody, BenchPacketAckAlone,
+    BenchPacketRecv, BenchPacketSend, BenchPaths, BenchReceived, BenchRecovery, BenchStreamRecv,
+    BenchStreamSend, BenchTable,
   },
   AckRange, ConnectionId, EncodedPacketNumber, EndpointRole, Frame, InitialHeader, LongHeader,
   LongHeaderKind, PacketNumberLen, ShortHeader, StreamFrame, TransportParameters,
@@ -437,6 +443,15 @@ pub(super) fn recovery_full_ring_1000(n: usize, region: &mut Region<'_>) {
   });
 }
 
+pub(super) fn recovery_new_path(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchFullRing::new().expect("reserve full-ring recovery");
+  assert!(bench.run_new_path(1) > 0);
+
+  region(&mut || {
+    black_box(bench.run_new_path(black_box(n)));
+  });
+}
+
 pub(super) fn received_in_order(n: usize, region: &mut Region<'_>) {
   let mut bench = BenchReceived::new();
   let mut out = [0u8; 64];
@@ -448,6 +463,21 @@ pub(super) fn received_in_order(n: usize, region: &mut Region<'_>) {
     for _ in 0..n {
       now_ns = now_ns.wrapping_add(1_000_000);
       acc = acc.wrapping_add(bench.run_in_order_pair(black_box(now_ns), black_box(&mut out)));
+    }
+    black_box(acc);
+  });
+}
+
+pub(super) fn received_encoded_len(n: usize, region: &mut Region<'_>) {
+  let bench = BenchReceived::with_four_ranges();
+  assert!(bench.run_encoded_len(10_000_000, 256) > 0);
+
+  let mut now_ns = 10_000_000u64;
+  region(&mut || {
+    let mut acc = 0usize;
+    for _ in 0..n {
+      now_ns = now_ns.wrapping_add(250_000);
+      acc = acc.wrapping_add(bench.run_encoded_len(black_box(now_ns), black_box(256)));
     }
     black_box(acc);
   });
@@ -604,5 +634,68 @@ pub(super) fn destination_1000(n: usize, region: &mut Region<'_>) {
 
   region(&mut || {
     black_box(bench.run_destination(black_box(n)));
+  });
+}
+
+pub(super) fn packet_send_1000(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchPacketSend::new(1_452).expect("reserve packet send");
+  assert!(bench.run_send_stream(1) > 1_400);
+
+  region(&mut || {
+    black_box(bench.run_send_stream(black_box(n)));
+  });
+}
+
+pub(super) fn packet_receive_1000(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchPacketRecv::new().expect("reserve packet recv");
+  assert_eq!(bench.run_receive(1), 1_452 - 23 - 16);
+
+  region(&mut || {
+    black_box(bench.run_receive(black_box(n)));
+  });
+}
+
+pub(super) fn packet_ack_alone_1000(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchPacketAckAlone::new().expect("reserve packet ack alone");
+  assert!(bench.run_ack_alone(1) >= 30);
+
+  region(&mut || {
+    black_box(bench.run_ack_alone(black_box(n)));
+  });
+}
+
+pub(super) fn packet_small_frames_1000(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchPacketSend::new(1_200).expect("reserve packet small frames");
+  assert!(bench.run_small_frames(1) > 100);
+
+  region(&mut || {
+    black_box(bench.run_small_frames(black_box(n)));
+  });
+}
+
+pub(super) fn handshake_client(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchHandshakeClient::new().expect("record client handshake");
+  assert_eq!(bench.run_handshakes(1), 1);
+
+  region(&mut || {
+    black_box(bench.run_handshakes(black_box(n)));
+  });
+}
+
+pub(super) fn handshake_server(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchHandshakeServer::new().expect("record server handshake");
+  assert_eq!(bench.run_handshakes(1), 1);
+
+  region(&mut || {
+    black_box(bench.run_handshakes(black_box(n)));
+  });
+}
+
+pub(super) fn connection_idle_poll(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchConnectionIdlePoll::new().expect("build confirmed idle connection");
+  assert!(bench.run_idle_polls(1) > 0);
+
+  region(&mut || {
+    black_box(bench.run_idle_polls(black_box(n)));
   });
 }

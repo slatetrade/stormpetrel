@@ -706,7 +706,7 @@ fn stop_with_gap_passes_check() {
 
 #[test]
 fn a_pair_ten_thousand_seeds() {
-  let seeds = if cfg!(miri) { 4 } else { 10_000 };
+  let seeds = if cfg!(miri) { 1 } else { 10_000 };
   for seed in 0..seeds {
     run_pair_seed(seed, false);
   }

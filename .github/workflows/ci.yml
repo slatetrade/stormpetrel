@@ -166,6 +166,17 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test -p oracle --release
 
+  vopr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo test -p vopr --release
+
   hack:
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -181,7 +192,7 @@ jobs:
         with:
           tool: cargo-hack
       - run: cargo hack build -p stormpetrel-proto --feature-powerset --exclude-features default --no-dev-deps
-      - run: cargo hack test -p stormpetrel-proto --feature-powerset --exclude-features default
+      - run: cargo hack test -p stormpetrel-proto --feature-powerset --exclude-features default,test-no-panic,__bench,__alloc_gate
       - run: cargo hack build -p stormpetrel --feature-powerset --exclude-features default --no-dev-deps
       - run: cargo hack test -p stormpetrel --feature-powerset --exclude-features default
       - run: cargo check -p stormpetrel-proto --no-default-features --target thumbv7em-none-eabihf

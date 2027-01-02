@@ -530,50 +530,105 @@ impl Consumed {
 /// Contiguous inbound slice handed to the caller by `receive` or `read`.
 #[cfg(any(feature = "alloc", feature = "std"))]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) struct Piece<'a> {
+pub struct Piece<'a> {
   pub(crate) stream: StreamId,
   pub(crate) number: Option<u32>,
   pub(crate) octets: &'a [u8],
   pub(crate) end: bool,
 }
 
+#[cfg(any(feature = "alloc", feature = "std"))]
+impl<'a> Piece<'a> {
+  /// Returns the identifier of the stream that carried these octets.
+  #[inline]
+  pub const fn stream(&self) -> StreamId {
+    self.stream
+  }
+
+  /// Returns the caller-attached opaque handle for this stream, if any.
+  #[inline]
+  pub const fn number(&self) -> Option<u32> {
+    self.number
+  }
+
+  /// Returns the contiguous borrowed payload octets.
+  #[inline]
+  pub const fn octets(&self) -> &'a [u8] {
+    self.octets
+  }
+
+  /// Returns `true` if this slice reaches the final size (`FIN`) of the stream.
+  #[inline]
+  pub const fn end(&self) -> bool {
+    self.end
+  }
+}
+
 /// Contiguous inbound CRYPTO slice handed to the caller by `receive_crypto` or `read_crypto`.
 #[cfg(any(feature = "alloc", feature = "std"))]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) struct CryptoPiece<'a> {
+pub struct CryptoPiece<'a> {
   pub(crate) level: Level,
   pub(crate) octets: &'a [u8],
 }
 
-/// Events produced by `Streams::poll_event`.
+#[cfg(any(feature = "alloc", feature = "std"))]
+impl<'a> CryptoPiece<'a> {
+  /// Returns the encryption level of this `CRYPTO` slice.
+  #[inline]
+  pub const fn level(&self) -> Level {
+    self.level
+  }
+
+  /// Returns the contiguous borrowed `CRYPTO` octets.
+  #[inline]
+  pub const fn octets(&self) -> &'a [u8] {
+    self.octets
+  }
+}
+
+/// Events produced by stream and datagram processing.
 #[cfg(any(feature = "alloc", feature = "std"))]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) enum StreamEvent {
+#[non_exhaustive]
+pub enum StreamEvent {
   /// The peer opened `stream`.
   Opened {
+    /// Identifier of the newly opened peer stream.
     stream: StreamId,
+    /// Caller-attached handle, if any.
     number: Option<u32>,
   },
   /// All octets and the `FIN` of our send half were acknowledged.
   Finished {
+    /// Identifier of the finished stream.
     stream: StreamId,
+    /// Caller-attached handle, if any.
     number: Option<u32>,
   },
   /// The peer sent `STOP_SENDING(code)`; our send half was reset with `code`.
   Stopped {
+    /// Identifier of the stopped stream.
     stream: StreamId,
+    /// Caller-attached handle, if any.
     number: Option<u32>,
+    /// Application error code carried by `STOP_SENDING`.
     code: u64,
   },
   /// The peer reset its send half before all octets arrived.
   Reset {
+    /// Identifier of the reset stream.
     stream: StreamId,
+    /// Caller-attached handle, if any.
     number: Option<u32>,
+    /// Application error code carried by `RESET_STREAM`.
     code: u64,
   },
   /// A stream that previously reported `Held::Stream` now has send room again.
   StreamRoom {
+    /// Identifier of the unblocked stream.
     stream: StreamId,
+    /// Caller-attached handle, if any.
     number: Option<u32>,
   },
   /// Connection send window or local send memory opened after reporting zero room.
@@ -608,13 +663,16 @@ pub(crate) enum SendError {
   NoMemory,
 }
 
-/// Reason why writing outbound CRYPTO octets was refused.
+/// Reason why writing outbound `CRYPTO` octets was refused.
 #[cfg(any(feature = "alloc", feature = "std"))]
-#[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) enum CryptoError {
-  /// Keys for this encryption level were already discarded.
+#[derive(Debug, Copy, Clone, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum CryptoError {
+  /// Keys for this encryption level were already discarded or the connection is closed.
+  #[error("encryption level already discarded")]
   Discarded,
-  /// CRYPTO chunk pool reached capacity or allocator refused.
+  /// `CRYPTO` chunk pool reached capacity or the allocator refused memory.
+  #[error("out of memory for CRYPTO buffer")]
   NoMemory,
 }
 

@@ -342,4 +342,52 @@ mod tests {
     );
     assert!(res.dgram_lat_p99.unwrap() >= res.dgram_lat_p50.unwrap());
   }
+
+  #[test]
+  fn space_100_seeds_quinn_main_measurement() {
+    let line_idx = ALL_LINES
+      .iter()
+      .position(|l| l.name == "space")
+      .expect("space line");
+    let spec = &ALL_LINES[line_idx];
+    let base_seed = 0xba00_0000u64 + ((line_idx as u64) << 8);
+    let started = std::time::Instant::now();
+    let mut runs = Vec::with_capacity(100);
+    for i in 0..100u64 {
+      let seed = base_seed.wrapping_add(i);
+      let (client, server) = main_git::QuinnEnd::new_pair(EndConfig::new(seed));
+      runs.push(run_once(spec, Load::Down, seed, client, server));
+    }
+    let mut ms: Vec<f64> = runs
+      .iter()
+      .map(|r| r.elapsed.as_secs_f64() * 1_000.0)
+      .collect();
+    ms.sort_by(|a, b| a.total_cmp(b));
+    let med = (ms[49] + ms[50]) / 2.0;
+    let p25 = (ms[24] + ms[25]) / 2.0;
+    let p75 = (ms[74] + ms[75]) / 2.0;
+    let iqr = p75 - p25;
+    let ci_lo = ms[39];
+    let ci_hi = ms[60];
+    let min = ms[0];
+    let max = ms[99];
+    let mut s_lost: Vec<u64> = runs.iter().map(|r| r.server_stats.lost_packets).collect();
+    s_lost.sort_unstable();
+    let med_s_lost = (s_lost[49] + s_lost[50]) / 2;
+    let mut l_lost: Vec<u64> = runs.iter().map(|r| r.line_lost).collect();
+    l_lost.sort_unstable();
+    let med_l_lost = (l_lost[49] + l_lost[50]) / 2;
+    let mut s_dgrams: Vec<u64> = runs.iter().map(|r| r.server_stats.tx_datagrams).collect();
+    s_dgrams.sort_unstable();
+    let med_s_dgrams = (s_dgrams[49] + s_dgrams[50]) / 2;
+    let mut c_dgrams: Vec<u64> = runs.iter().map(|r| r.client_stats.tx_datagrams).collect();
+    c_dgrams.sort_unstable();
+    let med_c_dgrams = (c_dgrams[49] + c_dgrams[50]) / 2;
+    let line = format!(
+      "SPACE_100_QUINN_MAIN: n=100 med={med:.2}ms p25={p25:.2}ms p75={p75:.2}ms iqr={iqr:.2}ms ci95=[{ci_lo:.2},{ci_hi:.2}]ms min={min:.2}ms max={max:.2}ms s_lost={med_s_lost} line_lost={med_l_lost} c_dgrams={med_c_dgrams} s_dgrams={med_s_dgrams} wall={:.2}s",
+      started.elapsed().as_secs_f64()
+    );
+    eprintln!("{line}");
+    panic!("MEASUREMENT_OUTPUT: {line}");
+  }
 }

@@ -152,6 +152,11 @@ fn build_fixture(
 }
 
 impl TlsFixture {
+  /// Resets the shared deterministic RNG to `seed`.
+  pub fn reset_rng(seed: u64) {
+    SEEDED_RNG.reset(seed);
+  }
+
   /// Builds the fixture and resets the seeded RNG to `seed`.
   pub fn new(seed: u64) -> Self {
     build_fixture(seed, 0, None)

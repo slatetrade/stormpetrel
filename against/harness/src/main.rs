@@ -4,7 +4,7 @@
 
 mod codec;
 mod counting;
-#[cfg(test)]
+mod handshake_cost;
 mod our_crypto;
 #[cfg(test)]
 mod our_end;
@@ -113,6 +113,7 @@ mod v011 {
 
   include!("plain_crypto.rs");
   include!("driver_impl.rs");
+  include!("quinn_hs_bench.rs");
 
   #[cfg(test)]
   const ENGINE_NAME: &str = "quinn_0_11_19";
@@ -159,6 +160,7 @@ mod main_git {
 
   include!("plain_crypto.rs");
   include!("driver_impl.rs");
+  include!("quinn_hs_bench.rs");
 
   #[cfg(test)]
   const ENGINE_NAME: &str = "quinn_main";
@@ -299,9 +301,34 @@ fn main() {
         println!("{engine} {row} {iterations}");
       }
     }
+    [flag, engine] if flag == "--handshake-metrics" => {
+      counting::enable();
+      let metrics = match engine.as_str() {
+        "stormpetrel" => handshake_cost::run_stormpetrel_metrics("stormpetrel", false),
+        "stormpetrel_reserved" => {
+          handshake_cost::run_stormpetrel_metrics("stormpetrel_reserved", true)
+        }
+        "quinn_0_11_19" => v011::handshake_metrics("quinn_0_11_19"),
+        "quinn_main" => main_git::handshake_metrics("quinn_main"),
+        _ => panic!("unknown handshake engine: {engine}"),
+      };
+      println!("{}", metrics.to_json());
+    }
+    [flag, engine, it_flag, n_str] if flag == "--handshake-count" && it_flag == "--iterations" => {
+      let iterations: usize = n_str.parse().expect("positive integer --iterations");
+      let fp = match engine.as_str() {
+        "stormpetrel" => handshake_cost::run_stormpetrel_count(false, iterations),
+        "stormpetrel_reserved" => handshake_cost::run_stormpetrel_count(true, iterations),
+        "quinn_0_11_19" => v011::handshake_count(iterations),
+        "quinn_main" => main_git::handshake_count(iterations),
+        _ => panic!("unknown handshake engine: {engine}"),
+      };
+      black_box(fp);
+      println!("{engine} handshake_cost {iterations}");
+    }
     _ => {
       eprintln!(
-        "usage: against --list | --metrics <engine> <row> | --count <engine> <row> --iterations <n>"
+        "usage: against --list | --metrics <engine> <row> | --count <engine> <row> --iterations <n> | --handshake-metrics <engine> | --handshake-count <engine> --iterations <n>"
       );
       std::process::exit(2);
     }

@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use std::fmt;
+use std::{fmt, sync::Arc};
 
 use ring::{aead, hmac};
 use rustls::quic::{
@@ -12,6 +12,8 @@ use stormpetrel_proto::{
   ConnectionId, Crypto, EndpointRole, HeaderKeys, KeyLimits, PacketKeys, RETRY_KEY, RETRY_NONCE,
   Refused, ResetToken, TAG_LEN,
 };
+
+use crate::counting;
 
 /// Header protection key pair wrapping `rustls::quic::HeaderProtectionKey`.
 pub struct OurHeaderKeys {
@@ -157,11 +159,14 @@ pub fn from_directional_remote(keys: DirectionalKeys) -> (OurHeaderKeys, OurPack
   )
 }
 
-/// `stormpetrel_proto::Crypto` over `rustls::quic` and `ring`.
-pub struct OurCrypto {
+struct OurCryptoInner {
   retry_key: aead::LessSafeKey,
   reset_key: hmac::Key,
 }
+
+/// `stormpetrel_proto::Crypto` over `rustls::quic` and `ring`.
+#[derive(Clone)]
+pub struct OurCrypto(Arc<OurCryptoInner>);
 
 impl fmt::Debug for OurCrypto {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -175,10 +180,10 @@ impl OurCrypto {
   pub fn new(reset_secret: &[u8]) -> Self {
     let unbound =
       aead::UnboundKey::new(&aead::AES_128_GCM, &RETRY_KEY).expect("RETRY_KEY is 16 octets");
-    Self {
+    Self(Arc::new(OurCryptoInner {
       retry_key: aead::LessSafeKey::new(unbound),
       reset_key: hmac::Key::new(hmac::HMAC_SHA256, reset_secret),
-    }
+    }))
   }
 }
 
@@ -187,22 +192,25 @@ impl Crypto for OurCrypto {
   type Header = OurHeaderKeys;
 
   fn initial(&self, id: &ConnectionId, side: EndpointRole) -> (Self::Header, Self::Packet) {
-    let suite = rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
-      .tls13()
-      .expect("TLS 1.3 AES-128-GCM suite");
-    let quic = suite.quic.expect("QUIC algorithm");
-    let rside = match side {
-      EndpointRole::Client => rustls::Side::Client,
-      EndpointRole::Server => rustls::Side::Server,
-    };
-    let keys = Keys::initial(QuicVersion::V1, suite, quic, id.as_bytes(), rside);
-    from_keys(keys)
+    counting::in_tls_scope(|| {
+      let suite = rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256
+        .tls13()
+        .expect("TLS 1.3 AES-128-GCM suite");
+      let quic = suite.quic.expect("QUIC algorithm");
+      let rside = match side {
+        EndpointRole::Client => rustls::Side::Client,
+        EndpointRole::Server => rustls::Side::Server,
+      };
+      let keys = Keys::initial(QuicVersion::V1, suite, quic, id.as_bytes(), rside);
+      from_keys(keys)
+    })
   }
 
   fn retry_tag(&self, pseudo_packet: &[u8]) -> [u8; TAG_LEN] {
     let nonce = aead::Nonce::assume_unique_for_key(RETRY_NONCE);
     let mut empty = [];
     let tag = self
+      .0
       .retry_key
       .seal_in_place_separate_tag(nonce, aead::Aad::from(pseudo_packet), &mut empty)
       .expect("AES-128-GCM retry tag");
@@ -218,7 +226,7 @@ impl Crypto for OurCrypto {
   }
 
   fn reset_token(&self, id: &ConnectionId) -> ResetToken {
-    let tag = hmac::sign(&self.reset_key, id.as_bytes());
+    let tag = hmac::sign(&self.0.reset_key, id.as_bytes());
     let octets: [u8; 16] = tag.as_ref()[..16]
       .try_into()
       .expect("HMAC-SHA256 output is 32 octets");

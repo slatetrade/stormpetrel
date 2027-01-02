@@ -46,6 +46,10 @@ pub enum Bucket {
 struct BucketStats {
   live: usize,
   peak: usize,
+  total_allocs: u64,
+  total_bytes: u64,
+  tls_allocs: u64,
+  tls_bytes: u64,
   post_hs_allocs: u64,
   post_hs_bytes: u64,
 }
@@ -54,6 +58,7 @@ struct BucketStats {
 struct State {
   active: Bucket,
   post_hs_armed: bool,
+  in_tls: bool,
   buckets: [BucketStats; 4],
 }
 
@@ -62,9 +67,14 @@ impl State {
     Self {
       active: Bucket::Other,
       post_hs_armed: false,
+      in_tls: false,
       buckets: [BucketStats {
         live: 0,
         peak: 0,
+        total_allocs: 0,
+        total_bytes: 0,
+        tls_allocs: 0,
+        tls_bytes: 0,
         post_hs_allocs: 0,
         post_hs_bytes: 0,
       }; 4],
@@ -125,9 +135,17 @@ fn record_alloc(bytes: usize) {
     if b.live > b.peak {
       b.peak = b.live;
     }
-    if s.post_hs_armed && idx != Bucket::Other as usize {
-      b.post_hs_allocs = b.post_hs_allocs.saturating_add(1);
-      b.post_hs_bytes = b.post_hs_bytes.saturating_add(bytes as u64);
+    if idx != Bucket::Other as usize {
+      b.total_allocs = b.total_allocs.saturating_add(1);
+      b.total_bytes = b.total_bytes.saturating_add(bytes as u64);
+      if s.in_tls {
+        b.tls_allocs = b.tls_allocs.saturating_add(1);
+        b.tls_bytes = b.tls_bytes.saturating_add(bytes as u64);
+      }
+      if s.post_hs_armed {
+        b.post_hs_allocs = b.post_hs_allocs.saturating_add(1);
+        b.post_hs_bytes = b.post_hs_bytes.saturating_add(bytes as u64);
+      }
     }
     cell.set(s);
   });
@@ -145,9 +163,17 @@ fn record_realloc(old_size: usize, new_size: usize) {
       if b.live > b.peak {
         b.peak = b.live;
       }
-      if s.post_hs_armed && idx != Bucket::Other as usize {
-        b.post_hs_allocs = b.post_hs_allocs.saturating_add(1);
-        b.post_hs_bytes = b.post_hs_bytes.saturating_add(new_size as u64);
+      if idx != Bucket::Other as usize {
+        b.total_allocs = b.total_allocs.saturating_add(1);
+        b.total_bytes = b.total_bytes.saturating_add(new_size as u64);
+        if s.in_tls {
+          b.tls_allocs = b.tls_allocs.saturating_add(1);
+          b.tls_bytes = b.tls_bytes.saturating_add(new_size as u64);
+        }
+        if s.post_hs_armed {
+          b.post_hs_allocs = b.post_hs_allocs.saturating_add(1);
+          b.post_hs_bytes = b.post_hs_bytes.saturating_add(new_size as u64);
+        }
       }
     } else {
       b.live = b.live.saturating_sub(old_size - new_size);
@@ -175,6 +201,10 @@ static ALLOC: SideCountingAlloc = SideCountingAlloc;
 pub struct Snapshot {
   pub live: usize,
   pub peak: usize,
+  pub total_allocs: u64,
+  pub total_bytes: u64,
+  pub tls_allocs: u64,
+  pub tls_bytes: u64,
   pub post_hs_allocs: u64,
   pub post_hs_bytes: u64,
 }
@@ -247,6 +277,38 @@ pub fn in_bucket<R>(bucket: Bucket, f: impl FnOnce() -> R) -> R {
   f()
 }
 
+/// Marks allocations made inside `f` as originating from TLS/cryptography
+/// while keeping live/peak accounting on the active side bucket.
+#[inline]
+pub fn in_tls_scope<R>(f: impl FnOnce() -> R) -> R {
+  struct Guard(Option<bool>);
+  impl Drop for Guard {
+    #[inline]
+    fn drop(&mut self) {
+      if let Some(prev) = self.0 {
+        STATE.with(|cell| {
+          let mut s = cell.get();
+          s.in_tls = prev;
+          cell.set(s);
+        });
+      }
+    }
+  }
+  let prev = if is_enabled() {
+    Some(STATE.with(|cell| {
+      let mut s = cell.get();
+      let prev = s.in_tls;
+      s.in_tls = true;
+      cell.set(s);
+      prev
+    }))
+  } else {
+    None
+  };
+  let _guard = Guard(prev);
+  f()
+}
+
 /// Reads the current snapshot for `bucket`.
 pub fn snapshot(bucket: Bucket) -> Snapshot {
   if !is_enabled() {
@@ -257,6 +319,10 @@ pub fn snapshot(bucket: Bucket) -> Snapshot {
     Snapshot {
       live: b.live,
       peak: b.peak,
+      total_allocs: b.total_allocs,
+      total_bytes: b.total_bytes,
+      tls_allocs: b.tls_allocs,
+      tls_bytes: b.tls_bytes,
       post_hs_allocs: b.post_hs_allocs,
       post_hs_bytes: b.post_hs_bytes,
     }

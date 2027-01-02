@@ -11,8 +11,9 @@ use std::alloc::{Allocator, Global};
 use crate::{
   cid::ConnectionId,
   connection::{
-    Arrival, Client, Config, Connection, EarlyData, Event, Handled, Path, Server, Target,
+    Arrival, Client, Connection, EarlyData, Event, Handled, Path, Server, Target,
     build::{Ask, Why},
+    config::Config,
     item::{Control, Item as ConnItem, Lent},
     packet::{Arrived, Packets},
   },

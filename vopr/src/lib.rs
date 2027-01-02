@@ -808,7 +808,7 @@ impl<A: Allocator + Clone> Simulator<A> {
       client_digest: client.digest(),
       server_digest: server.as_ref().map_or(0, Connection::digest),
       client_marks: client.marks(),
-      server_marks: server.as_ref().map_or(0, Connection::marks),
+      server_marks: server.as_mut().map_or(0, Connection::marks),
       line_fingerprint: line.report().fingerprint(),
       elapsed: line.now(),
       steps,

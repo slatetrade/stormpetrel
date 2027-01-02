@@ -42,7 +42,7 @@ impl Broken {
 /// Index `i` in `MARKS` corresponds to bit `1u128 << i`. A simulation corpus
 /// that never sets a bit in `MARKS` has not exercised that path.
 pub const MARKS: &[&str] = &[
-  "received.range_evicted",
+  "received.below_window",
   "received.out_of_order_ack",
   "received.ecn_ce",
   "recovery.packet_threshold_loss",
@@ -175,13 +175,17 @@ pub const MARKS: &[&str] = &[
   "",
   "",
   "",
+  // 114..117: received+
+  "received.cut",
+  "received.held_back",
+  "received.passed_over",
 ];
 
-const _: () = assert!(MARKS.len() == 114);
+const _: () = assert!(MARKS.len() == 117);
 const _: () = assert!(MARKS.len() <= 128);
 
 #[allow(dead_code)]
-pub(crate) const MARK_RECEIVED_RANGE_EVICTED: u128 = 1 << 0;
+pub(crate) const MARK_RECEIVED_BELOW_WINDOW: u128 = 1 << 0;
 #[allow(dead_code)]
 pub(crate) const MARK_RECEIVED_OUT_OF_ORDER_ACK: u128 = 1 << 1;
 #[allow(dead_code)]
@@ -248,6 +252,12 @@ pub(crate) const MARK_KEYS_NEXT_MISSING: u128 = 1 << 31;
 pub(crate) const MARK_KEYS_USED_UP: u128 = 1 << 32;
 #[allow(dead_code)]
 pub(crate) const MARK_KEYS_TOO_MANY_FAILED: u128 = 1 << 33;
+#[allow(dead_code)]
+pub(crate) const MARK_RECEIVED_CUT: u128 = 1 << 114;
+#[allow(dead_code)]
+pub(crate) const MARK_RECEIVED_HELD_BACK: u128 = 1 << 115;
+#[allow(dead_code)]
+pub(crate) const MARK_RECEIVED_PASSED_OVER: u128 = 1 << 116;
 
 /// Architecture-independent 64-bit FNV-1a state digester.
 ///

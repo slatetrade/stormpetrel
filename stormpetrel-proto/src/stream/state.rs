@@ -296,7 +296,6 @@ pub(crate) struct Streams<B, A: Allocator = Global> {
   live_data_items: usize,
   open_sends: usize,
   live_end_items: u32,
-  live_conn_ctrl_items: u32,
   next_local_seq: ByDir<u64>,
   next_peer_seq: ByDir<u64>,
   peer_max_open: ByDir<u64>,
@@ -353,7 +352,6 @@ impl<B, A: Allocator + Clone> Streams<B, A> {
       live_data_items: 0,
       open_sends: 0,
       live_end_items: 0,
-      live_conn_ctrl_items: 0,
       next_local_seq: ByDir::new(0, 0),
       next_peer_seq: ByDir::new(0, 0),
       peer_max_open: peer_open,
@@ -452,9 +450,8 @@ impl<B, A: Allocator> Streams<B, A> {
 
   /// Releases backing memory of every empty non-reserved pool.
   ///
-  /// The control ring is only released when no stream lives and no
-  /// connection-level control item is in flight; each level's waiting ring is
-  /// only released when nothing for that level is in flight.
+  /// The control ring is only released when no stream lives; each level's
+  /// waiting ring is only released when nothing for that level is in flight.
   pub(crate) fn rest(&mut self) {
     let mut released = false;
     if self.chunks.rest() {
@@ -475,7 +472,7 @@ impl<B, A: Allocator> Streams<B, A> {
     {
       released = true;
     }
-    if self.live_streams() == 0 && self.live_conn_ctrl_items == 0 && self.control.rest() {
+    if self.live_streams() == 0 && self.control.rest() {
       released = true;
     }
     if self.datagrams.rest() {
@@ -791,7 +788,6 @@ impl<B, A: Allocator> Streams<B, A> {
       .saturating_add(capped)
       .min(MAX_STREAMS_LIMIT);
     if target > *self.peer_advertised_streams.get(dir) {
-      let _ = self.control.ensure_places(1);
       *self.peer_advertised_streams.get_mut(dir) = target;
       let _ = self.control.push_streams(dir);
       #[cfg(feature = "simulation")]
@@ -808,7 +804,6 @@ impl<B, A: Allocator> Streams<B, A> {
     if let Some((_, s)) = self.stores.get_mut(place) {
       s.recv_window_cap = octets.min(self.limits.stream_window());
     }
-    let _ = self.control.ensure_places(1);
     self.maybe_update_stream_window(place, true);
   }
 
@@ -892,7 +887,6 @@ impl<B, A: Allocator> Streams<B, A> {
     self.live_data_items = 0;
     self.open_sends = 0;
     self.live_end_items = 0;
-    self.live_conn_ctrl_items = 0;
     self.next_local_seq = ByDir::new(0, 0);
     self.next_peer_seq = ByDir::new(0, 0);
     self.peer_gone = ByDir::new(0, 0);
@@ -1074,7 +1068,6 @@ impl<B, A: Allocator> Streams<B, A> {
       }
       return;
     }
-    let _ = self.control.ensure_places(1);
     if let Some((_, s)) = self.stores.get_mut(place)
       && self.control.push_stream(
         &mut s.ctrl_queued,
@@ -1096,13 +1089,8 @@ impl<B, A: Allocator> Streams<B, A> {
     if self.data_blocked_at == limit {
       return;
     }
-    if self.control.is_data_blocked_queued() {
-      self.data_blocked_at = limit;
-      return;
-    }
-    let _ = self.control.ensure_places(1);
+    self.data_blocked_at = limit;
     if self.control.push_data_blocked() {
-      self.data_blocked_at = limit;
       #[cfg(feature = "simulation")]
       {
         self.marks |= MARK_STREAMS_PLUS_BLOCKED_QUEUED;
@@ -1115,13 +1103,8 @@ impl<B, A: Allocator> Streams<B, A> {
     if *self.streams_blocked_at.get(dir) == limit {
       return;
     }
-    if self.control.is_streams_blocked_queued(dir) {
-      *self.streams_blocked_at.get_mut(dir) = limit;
-      return;
-    }
-    let _ = self.control.ensure_places(1);
+    *self.streams_blocked_at.get_mut(dir) = limit;
     if self.control.push_streams_blocked(dir) {
-      *self.streams_blocked_at.get_mut(dir) = limit;
       #[cfg(feature = "simulation")]
       {
         self.marks |= MARK_STREAMS_PLUS_BLOCKED_QUEUED;
@@ -1218,7 +1201,6 @@ impl<B, A: Allocator> Streams<B, A> {
       }
       cur = next;
     }
-    let _ = self.control.ensure_places(1);
     s.refs = s.refs.saturating_sub(freed);
     if self
       .control
@@ -1239,7 +1221,6 @@ impl<B, A: Allocator> Streams<B, A> {
     let Some(place) = self.stores.find(stream, self.is_client) else {
       return false;
     };
-    let _ = self.control.ensure_places(2);
     let Some((_, s)) = self.stores.get_mut(place) else {
       return false;
     };
@@ -1346,16 +1327,11 @@ impl<B, A: Allocator> Streams<B, A> {
     if pending == 0 {
       return;
     }
-    let queued = self.control.is_window_queued()
-      || self.control.push_window()
-      || (self.control.ensure_places(1).is_ok() && self.control.push_window());
-    if queued {
-      self.conn_recv_max_data = target;
-      #[cfg(feature = "simulation")]
-      {
-        self.marks |=
-          MARK_STREAM_FLOW_WINDOW_UPDATE_QUEUED | MARK_STREAMS_PLUS_BLOCKED_FORCED_WINDOW;
-      }
+    self.conn_recv_max_data = target;
+    let _ = self.control.push_window();
+    #[cfg(feature = "simulation")]
+    {
+      self.marks |= MARK_STREAM_FLOW_WINDOW_UPDATE_QUEUED | MARK_STREAMS_PLUS_BLOCKED_FORCED_WINDOW;
     }
   }
 
@@ -1506,12 +1482,10 @@ impl<B, A: Allocator> Streams<B, A> {
         break;
       }
       let _ = self.control.pop();
-      if let Some((place, bit)) = clear {
-        if let Some((_, s)) = self.stores.get_mut(place) {
-          s.ctrl_queued &= !bit;
-        }
-      } else {
-        self.live_conn_ctrl_items = self.live_conn_ctrl_items.saturating_add(1);
+      if let Some((place, bit)) = clear
+        && let Some((_, s)) = self.stores.get_mut(place)
+      {
+        s.ctrl_queued &= !bit;
       }
       if let Some(dst) = out.get_mut(pos..)
         && let Ok(n) = frame.encode(dst)
@@ -1628,25 +1602,21 @@ impl<B, A: Allocator> Streams<B, A> {
         self.settle_stream_ctrl(p, fate, CTRL_STREAM_DATA_BLOCKED, item, false)
       }
       Item::Window => {
-        self.live_conn_ctrl_items = self.live_conn_ctrl_items.saturating_sub(1);
         if fate == Fate::Lost {
           let _ = self.control.push_window();
         }
       }
       Item::Streams(dir) => {
-        self.live_conn_ctrl_items = self.live_conn_ctrl_items.saturating_sub(1);
         if fate == Fate::Lost {
           let _ = self.control.push_streams(dir);
         }
       }
       Item::DataBlocked => {
-        self.live_conn_ctrl_items = self.live_conn_ctrl_items.saturating_sub(1);
         if fate == Fate::Lost && self.data_blocked_at == self.peer_max_data {
           let _ = self.control.push_data_blocked();
         }
       }
       Item::StreamsBlocked(dir) => {
-        self.live_conn_ctrl_items = self.live_conn_ctrl_items.saturating_sub(1);
         if fate == Fate::Lost
           && *self.streams_blocked_at.get(dir) == *self.peer_max_streams.get(dir)
         {

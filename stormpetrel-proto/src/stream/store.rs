@@ -335,7 +335,7 @@ impl<S: Copy, A: Allocator> StreamStore<S, A> {
   }
 
   /// Visits every live `(slot, StreamId, &S)` in ascending `StreamId` order.
-  #[cfg(feature = "simulation")]
+  #[cfg(any(feature = "simulation", feature = "__alloc_gate"))]
   pub(crate) fn for_each(&self, mut f: impl FnMut(u32, StreamId, &S)) {
     let list = self.list.as_slice();
     for at in self.cursor.front..self.cursor.back {

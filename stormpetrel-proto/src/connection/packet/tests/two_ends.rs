@@ -478,6 +478,7 @@ fn run_one_seed(seed: u64) -> (u128, u64) {
   let mut confirmed = false;
   let mut steps = 0usize;
   let max_steps = 2_000usize;
+  #[cfg_attr(not(feature = "simulation"), allow(unused_mut))]
   let mut marks = 0u128;
 
   while steps < max_steps {

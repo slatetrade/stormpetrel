@@ -218,7 +218,7 @@ pub const BAD_LINES: &[BadLine] = &[
     loss_per_mille: 5,
     lost_rows: None,
     reorder: None,
-    seeds: 20,
+    seeds: 100,
   },
 ];
 

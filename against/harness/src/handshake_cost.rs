@@ -513,7 +513,22 @@ impl SpClient {
           self.confirmed = true;
         }
         Event::Closed(reason) => {
-          panic!("stormpetrel client unexpectedly closed during handshake: {reason:?}");
+          let tp_info = self
+            .tls
+            .as_ref()
+            .and_then(|t| t.quic_transport_parameters())
+            .map(|tp| {
+              (
+                tp.len(),
+                stormpetrel_proto::transport_params::decode(
+                  tp,
+                  stormpetrel_proto::EndpointRole::Server,
+                ),
+              )
+            });
+          panic!(
+            "stormpetrel client unexpectedly closed during handshake: {reason:?}; peer_tp={tp_info:?}"
+          );
         }
         _ => {}
       }

@@ -238,25 +238,6 @@ impl Received {
     }
   }
 
-  /// Returns the highest received number in `low..=n`, or `None` if none is set.
-  #[inline]
-  fn next_at(&self, mut n: u64, low: u64) -> Option<u64> {
-    while n >= low {
-      let have = ((n & 63) as u32).saturating_add(1);
-      let w = self.word(n).wrapping_shl(64u32.saturating_sub(have));
-      if w != 0 {
-        let hi = n.saturating_sub(u64::from(w.leading_zeros()));
-        return (hi >= low).then_some(hi);
-      }
-      let word_start = n.saturating_add(1).saturating_sub(u64::from(have));
-      if word_start <= low {
-        return None;
-      }
-      n = word_start.saturating_sub(1);
-    }
-    None
-  }
-
   /// Returns `true` if `number` has not been received yet and is not below the
   /// duplicate-suppression window (RFC 9000 §12.3, §13.2.3).
   #[inline]
@@ -532,24 +513,78 @@ impl Received {
     if self.run <= low {
       return false;
     }
+    let Some(start_at) = self.run.checked_sub(2) else {
+      return false;
+    };
+    if start_at < low {
+      return false;
+    }
+    let low_w = low >> 6;
+    let low_mask = u64::MAX.wrapping_shl((low & 63) as u32);
+    let mut w = start_at >> 6;
+    let mut bits_left = ((start_at & 63) as u32).saturating_add(1);
+    let mut raw = self.word_at(w);
+    if w == low_w {
+      raw &= low_mask;
+    }
+    let mut rem = raw.wrapping_shl(64u32.saturating_sub(bits_left));
     let mut prev = first_start;
-    let mut at = self.run.checked_sub(2);
-    while let Some(cur_at) = at
-      && cur_at >= low
-    {
-      let Some(hi) = self.next_at(cur_at, low) else {
-        break;
+
+    loop {
+      while rem == 0 {
+        if w == low_w {
+          return false;
+        }
+        w = w.saturating_sub(1);
+        rem = self.word_at(w);
+        if w == low_w {
+          rem &= low_mask;
+        }
+        bits_left = 64;
+      }
+
+      let lz = rem.leading_zeros();
+      let hi_bit = bits_left.saturating_sub(1).saturating_sub(lz);
+      let hi = (w << 6).saturating_add(u64::from(hi_bit));
+      rem = rem.wrapping_shl(lz);
+      bits_left = bits_left.saturating_sub(lz);
+
+      let ones = rem.leading_ones();
+      let lo = if ones < bits_left {
+        let lo = hi.saturating_add(1).saturating_sub(u64::from(ones));
+        rem = rem.wrapping_shl(ones);
+        bits_left = bits_left.saturating_sub(ones);
+        lo
+      } else {
+        let mut lo = w << 6;
+        rem = 0;
+        bits_left = 0;
+        while w > low_w {
+          w = w.saturating_sub(1);
+          let mut nw = self.word_at(w);
+          if w == low_w {
+            nw &= low_mask;
+          }
+          let no = nw.leading_ones();
+          if no == 64 {
+            lo = w << 6;
+          } else {
+            lo = (w << 6).saturating_add(u64::from(64u32.saturating_sub(no)));
+            rem = nw.wrapping_shl(no);
+            bits_left = 64u32.saturating_sub(no);
+            break;
+          }
+        }
+        lo
       };
-      let lo = self.start_of(hi, low);
+
       let gap = prev.saturating_sub(hi).saturating_sub(2);
       let span = hi.saturating_sub(lo);
       if !f(gap, span) {
         return true;
       }
       prev = lo;
-      at = lo.checked_sub(2);
     }
-    false
   }
 
   /// Returns the exact number of octets that `write(now, room, 0, ..)` will

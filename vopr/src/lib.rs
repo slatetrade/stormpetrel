@@ -161,20 +161,28 @@ impl Scenario {
     }
   }
 
-  /// Generates a lossy-network handshake scenario (2% to 30% packet loss,
-  /// realistic flight lengths, no fatal faults) from `seed`.
+  /// Generates a lossy-network handshake scenario (2% to 30% packet loss for
+  /// a burst window then clean, realistic flight lengths, no fatal faults) from
+  /// `seed`.
   pub fn loss_model(seed: u64) -> Self {
+    const LOSS_LEVELS: [u16; 5] = [20, 50, 100, 200, 300];
+    const OWD_MS: [u64; 4] = [1, 10, 50, 100];
+    const JIT_MS: [u64; 3] = [0, 0, 2];
+    const FAULT_WINDOW_MS: [u64; 3] = [200, 500, 1_500];
+
     let mut rng = SplitMix64::new(seed ^ 0xa076_1d64_78bd_642f);
-    let delay_ms = 10 + rng.range_u64(41); // 20..=100 ms RTT
-    let loss_per_mille = (20 + rng.range_u64(281)) as u16; // 2%..=30%
+    let delay_ms = OWD_MS[rng.range_u64(OWD_MS.len() as u64) as usize];
+    let jitter_ms = JIT_MS[rng.range_u64(JIT_MS.len() as u64) as usize];
+    let loss_per_mille = LOSS_LEVELS[rng.range_u64(LOSS_LEVELS.len() as u64) as usize];
+    let fault_window_ms = FAULT_WINDOW_MS[rng.range_u64(FAULT_WINDOW_MS.len() as u64) as usize];
     let client_hello_len = 300 + rng.range_u64(1_501) as usize;
-    let server_init_len = 120 + rng.range_u64(281) as usize;
+    let server_init_len = 120 + rng.range_u64(1_281) as usize;
     let server_hs_len = 800 + rng.range_u64(5_201) as usize;
-    let client_fin_len = 48 + rng.range_u64(129) as usize;
+    let client_fin_len = 48 + rng.range_u64(1_753) as usize;
 
     Self {
       delay_min: Duration::from_millis(delay_ms),
-      delay_max: Duration::from_millis(delay_ms + rng.range_u64(10)),
+      delay_max: Duration::from_millis(delay_ms + jitter_ms),
       loss_per_mille,
       copies_per_mille: 0,
       flipped_bits_per_mille: 0,
@@ -187,7 +195,7 @@ impl Scenario {
       server_init_len,
       server_hs_len,
       client_fin_len,
-      fault_window: Duration::from_secs(6),
+      fault_window: Duration::from_millis(fault_window_ms),
       handshake_most: Duration::from_secs(30),
       idle: Duration::from_secs(30),
     }

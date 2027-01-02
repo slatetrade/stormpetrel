@@ -340,7 +340,7 @@ impl SpClient {
     if let Some(tp) = self
       .tls
       .as_ref()
-      .and_then(ClientConnection::quic_transport_parameters)
+      .and_then(|t| t.quic_transport_parameters())
     {
       self.peer_params_delivered = true;
       self.conn.peer_parameters(now, tp, EarlyData::NotSent);
@@ -692,7 +692,7 @@ impl SpServer {
     if let Some(tp) = self
       .tls
       .as_ref()
-      .and_then(ServerConnection::quic_transport_parameters)
+      .and_then(|t| t.quic_transport_parameters())
     {
       self.peer_params_delivered = true;
       self.conn.peer_parameters(now, tp, EarlyData::NotSent);

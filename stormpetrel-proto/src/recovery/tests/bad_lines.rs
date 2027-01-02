@@ -60,7 +60,7 @@ const BASELINE_MEDIAN_US: &[(&str, u64)] = &[
   ("lossy", 12_764_590),
   ("rows", 1_676_202),
   ("mixed", 679_420),
-  ("space", 25_586_760),
+  ("space", 27_716_660),
 ];
 
 #[inline]

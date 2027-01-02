@@ -503,13 +503,12 @@ impl Control for GateControl {
   fn packet(&mut self, _packet: Settled) {}
 }
 
-/// Exercises `Receipts`'s on-demand early `Block<Received>` lifecycle using the
+/// Exercises `Receipts`'s inline Initial/Handshake/Data lifecycle using the
 /// global allocator so a counting global allocator can verify that:
-/// 1. Construction allocates 0 bytes for early `Received`.
-/// 2. The first Initial/Handshake packet allocates the 2-slot early block.
-/// 3. `end_level(Handshake)` frees the entire early block back to 0 live bytes.
-/// 4. Post-handshake queries (`ack_deadline`, `should_ack`, `rides`, `build`)
-///    stay at 0 bytes and never re-allocate it.
+/// 1. Construction, Initial/Handshake packets, and `end_level` allocate 0 bytes.
+/// 2. `end_level(Initial)` and `end_level(Handshake)` reset their trackers cleanly.
+/// 3. Post-handshake queries (`ack_deadline`, `should_ack`, `rides`, `build`)
+///    stay at 0 bytes and emit no ACK for discarded spaces.
 pub fn exercise_no_received_behind_the_handshake(
   mut observe: impl FnMut(&'static str),
 ) -> Result<(), &'static str> {
@@ -518,7 +517,7 @@ pub fn exercise_no_received_behind_the_handshake(
     Packets::new_in(true, limits, VERSION_1, 8, None, std::alloc::Global);
   observe("after_new");
 
-  // Read and note one Initial PING packet -> allocates the 2-slot early block.
+  // Read and note one Initial PING packet (uses inline Initial tracker).
   let init_reading = p
     .read(PacketType::Initial, &[0x01])
     .map_err(|_| "initial read failed")?;
@@ -540,7 +539,7 @@ pub fn exercise_no_received_behind_the_handshake(
   );
   observe("after_initial");
 
-  // Read and note one Handshake PING packet -> reuses existing 2-slot early block.
+  // Read and note one Handshake PING packet (uses inline Handshake tracker).
   let hs_reading = p
     .read(PacketType::Handshake, &[0x01])
     .map_err(|_| "handshake read failed")?;

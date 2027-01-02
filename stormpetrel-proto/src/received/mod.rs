@@ -121,13 +121,6 @@ pub(crate) struct Received {
 #[cfg(not(feature = "simulation"))]
 const _: () = assert!(core::mem::size_of::<Received>() <= 256);
 
-impl Default for Received {
-  #[inline]
-  fn default() -> Self {
-    Self::new(Space::Initial)
-  }
-}
-
 #[inline]
 const fn word_index(n: u64) -> usize {
   ((n >> 6) & WORD_MASK) as usize

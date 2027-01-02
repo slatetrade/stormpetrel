@@ -27,10 +27,6 @@ use crate::simulation::{
   MARK_PACKET_PING_WITH_ACK,
 };
 
-/// Maximum octets reserved ahead of frames for an ACK when other frames wait
-/// (32 ranges up to 8 octets each, leaving four fifths of a 1,200-octet packet).
-pub(crate) const ACK_ROOM: usize = 256;
-
 /// Minimum wire length overhead above our local CID length so a packet cannot
 /// be confused with a stateless reset (RFC 9000 §10.3).
 const MIN_PACKET_OVERHEAD: usize = 22;
@@ -702,12 +698,7 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
     // Step 3: reserve room for the ACK (written last in Step 6).
     let rem_now = payload_limit.saturating_sub(draft.end);
     let ack_reserve = if want_ack {
-      let r = if waits_before && !ack_only_forced {
-        ACK_ROOM.min(rem_now)
-      } else {
-        rem_now
-      };
-      self.received.encoded_len(space, now, r)
+      self.received.encoded_len(space, now, rem_now)
     } else {
       0
     };
@@ -796,7 +787,9 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
       let dst = out.get_mut(draft.end..payload_limit).unwrap_or(&mut []);
       if let Some((written, largest)) = self.received.write(space, now, ack_room, least, dst) {
         draft.end = draft.end.saturating_add(written);
-        if draft.asks {
+        if draft.asks
+          && let Some(largest) = largest
+        {
           let _ = self.recovery.item(space, Item::Ack { space, largest });
         }
       }

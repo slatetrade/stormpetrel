@@ -22,7 +22,7 @@ use crate::{
 };
 
 #[cfg(feature = "simulation")]
-use crate::simulation::{Broken, Hasher, MARK_PACKET_NO_KEYS_KEPT};
+use crate::simulation::{Broken, Hasher, MARK_PACKET_NO_KEYS_KEPT, MARK_RECEIVED_BELOW_WINDOW};
 
 /// Initial gap before the first skipped packet number in Application Data
 /// (RFC 9000 §21.4).
@@ -127,7 +127,7 @@ pub(super) enum Front {
 pub(crate) struct Packets<C: Crypto, B: AsRef<[u8]>, A: Allocator = Global> {
   pub(super) levels: Levels<C>,
   pub(super) recovery: Recovery<Item, A>,
-  pub(super) received: Receipts<A>,
+  pub(super) received: Receipts,
   pub(super) streams: Streams<B, A>,
   pub(super) our_id_len: u8,
   pub(super) version: u32,
@@ -157,7 +157,7 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator + Clone> Packets<C, B, A> {
     Self {
       levels: Levels::new(),
       recovery: Recovery::new_in(is_client, limits, alloc.clone()),
-      received: Receipts::new_in(alloc.clone()),
+      received: Receipts::new(),
       streams: Streams::new_in(is_client, limits, alloc),
       our_id_len,
       version,
@@ -175,8 +175,8 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator + Clone> Packets<C, B, A> {
     }
   }
 
-  /// Creates packet-layer state with all rings, pools, and early `Receipts`
-  /// pre-reserved from `alloc`.
+  /// Creates packet-layer state with all rings and pools pre-reserved from
+  /// `alloc`.
   pub(crate) fn with_reserved(
     is_client: bool,
     limits: Limits,
@@ -186,12 +186,11 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator + Clone> Packets<C, B, A> {
     alloc: A,
   ) -> Result<Self, NoMemory> {
     let recovery = Recovery::with_reserved(is_client, limits, alloc.clone())?;
-    let received = Receipts::with_reserved(alloc.clone())?;
     let streams = Streams::with_reserved(is_client, limits, alloc)?;
     Ok(Self {
       levels: Levels::new(),
       recovery,
-      received,
+      received: Receipts::new(),
       streams,
       our_id_len,
       version,
@@ -303,7 +302,7 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
     feature = "__alloc_gate"
   ))]
   #[inline]
-  pub(crate) const fn received(&self) -> &Receipts<A> {
+  pub(crate) const fn received(&self) -> &Receipts {
     &self.received
   }
 
@@ -315,7 +314,7 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
     feature = "__alloc_gate"
   ))]
   #[inline]
-  pub(crate) const fn received_mut(&mut self) -> &mut Receipts<A> {
+  pub(crate) const fn received_mut(&mut self) -> &mut Receipts {
     &mut self.received
   }
 
@@ -439,6 +438,10 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
     match res {
       Ok(opened) => {
         if !self.received.is_new(space, opened.number()) {
+          #[cfg(feature = "simulation")]
+          if opened.number() < self.received.get(space).floor() {
+            self.marks |= MARK_RECEIVED_BELOW_WINDOW;
+          }
           return Opening::Again;
         }
         Opening::Open {
@@ -455,7 +458,7 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
 
   /// Pass 1 over a decrypted `payload`: validates every frame's syntax and
   /// packet-type allowance (RFC 9000 §12.4 Table 3) and pre-reserves all memory
-  /// needed by `Receipts` and `Streams` without mutating protocol state.
+  /// needed by `Streams` without mutating protocol state.
   pub(crate) fn read(&mut self, kind: PacketType, payload: &[u8]) -> Result<Reading, Fault> {
     let mut reading = Reading {
       asks: false,
@@ -556,10 +559,6 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
         }
         _ => {}
       }
-    }
-
-    if matches!(kind, PacketType::Initial | PacketType::Handshake) {
-      self.received.ensure_early().map_err(|_| Fault::NoMemory)?;
     }
 
     Ok(reading)
@@ -719,8 +718,8 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
   }
 
   /// Discards encryption level `kind` in the required order: `recovery` first,
-  /// then `streams`, then `levels` (and releases the early `Receipts` block
-  /// behind Handshake).
+  /// then `streams`, then `levels`, and replaces the space's tracker in
+  /// `Receipts` with a fresh empty one.
   pub(crate) fn end_level<K: Control>(&mut self, kind: PacketType, control: &mut K) {
     match kind {
       PacketType::Initial | PacketType::Handshake => {
@@ -733,11 +732,7 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
         self.recovery.discard(space, back);
         self.streams.discard(space);
         self.levels.forget(kind);
-        if kind == PacketType::Initial {
-          self.received.clear_initial();
-        } else {
-          self.received.release_early();
-        }
+        self.received.forget(space);
       }
       PacketType::ZeroRtt => {
         self.levels.forget(PacketType::ZeroRtt);

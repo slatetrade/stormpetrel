@@ -90,9 +90,10 @@ fn row_new_initial_validation_and_amplification_budget() {
   assert_eq!(su.allows(Spot::InUse), 2_400);
   su.went(Spot::InUse, 5_000); // saturates at 0
   assert_eq!(su.allows(Spot::InUse), 0);
-  // Saturation at u64::MAX without overflow.
+  // Counted in 64 bits on every target, and saturating there without overflow.
   su.came(&path, usize::MAX);
-  assert_eq!(su.allows(Spot::InUse), u64::MAX - 6_200);
+  let came = 1_200u64.saturating_add(u64::try_from(usize::MAX).unwrap_or(u64::MAX));
+  assert_eq!(su.allows(Spot::InUse), came.saturating_mul(3) - 6_200);
   su.validated();
   assert_eq!(su.allows(Spot::InUse), u64::MAX);
   check_ok(&su);

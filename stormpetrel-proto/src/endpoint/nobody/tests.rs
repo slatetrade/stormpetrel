@@ -865,12 +865,15 @@ impl ModelNobody {
 
 #[test]
 fn model_matches_nobody_10000_seeds_200_steps() {
+  let seeds: u64 = if cfg!(miri) { 64 } else { 10_000 };
+  let steps: usize = if cfg!(miri) { 40 } else { 200 };
+
   let crypto = plain_crypto();
   let mut real_out = [0u8; 600];
   let mut model_out = [0u8; 600];
   let mut dgram = Vec::with_capacity(1_300);
 
-  for seed in 0..10_000u64 {
+  for seed in 0..seeds {
     let mut rng = SplitMix64::new(seed.wrapping_mul(0x9e37_79b9).wrapping_add(1));
     let mut real = Nobody::new();
     let mut model = ModelNobody::new();
@@ -880,7 +883,7 @@ fn model_matches_nobody_10000_seeds_200_steps() {
       rng.next_u64() % 100_000_000
     };
 
-    for _step in 0..200 {
+    for _step in 0..steps {
       // Advance clock by 0..=30ms (frequently hitting the 20ms boundary).
       let delta_ns = match rng.next_usize(6) {
         0 => 0,

@@ -2,7 +2,7 @@
 //! [`Packets`](crate::connection::packet::Packets).
 
 use core::time::Duration;
-use std::{alloc::Global, vec, vec::Vec};
+use std::{alloc::Global, collections::VecDeque, vec, vec::Vec};
 
 use crate::{
   cid::ConnectionId,
@@ -39,7 +39,8 @@ use crate::{
 #[cfg(feature = "simulation")]
 use crate::simulation::{
   MARK_PACKET_ACK_ROOM_RECLAIMED, MARK_PACKET_FRONT_AGAIN, MARK_PACKET_FRONT_DATAGRAM,
-  MARK_PACKET_NO_KEYS_KEPT, MARK_PACKET_PING_WITH_ACK,
+  MARK_PACKET_NO_KEYS_KEPT, MARK_PACKET_PING_WITH_ACK, MARK_RECEIVED_BELOW_WINDOW,
+  MARK_RECEIVED_CUT,
 };
 
 use super::{
@@ -220,14 +221,14 @@ fn full_datagrams_while_the_peer_only_acknowledges() {
     "lost 1,100-octet stream piece must be queued for retransmission"
   );
 
-  // Populate 32 disjoint received ranges with wide gaps (4-byte varint gaps) so
-  // the due ACK takes ~164 octets (<= ACK_ROOM, yet leaving < 1,104 octets
-  // beside it in a 1,200-octet packet so the 1,100-octet STREAM cannot fit).
-  for r in 0u64..32 {
+  // Populate 80 disjoint received ranges within the 1,024-number bitmap window
+  // so the due ACK takes ~165 octets (leaving < 1,104 octets beside it in a
+  // 1,200-octet packet so the 1,100-octet STREAM cannot fit).
+  for r in 0u64..80 {
     pair_b.client.received_mut().insert(
       Space::Data,
       t_ack,
-      r * 20_000,
+      r * 2,
       true,
       EcnCodepoint::NotEct,
     );
@@ -242,11 +243,11 @@ fn full_datagrams_while_the_peer_only_acknowledges() {
   assert!(pair_b.client.streams().has_waiting(Level::Data));
 
   // Peer triggers ANOTHER large due ACK right away!
-  for r in 32u64..64 {
+  for r in 80u64..160 {
     pair_b.client.received_mut().insert(
       Space::Data,
       t_ack,
-      r * 20_000,
+      r * 2,
       true,
       EcnCodepoint::NotEct,
     );
@@ -480,6 +481,56 @@ fn open_clears_fixed_bit_except_no_keys_and_checks_duplicates_after_aead() {
   let res_dup = deliver_datagram(&mut pair.server, &mut ctrl, t, EcnCodepoint::NotEct, &mut dup, |_| 0);
   assert_eq!(res_dup.again, 1);
   assert_eq!(dup[0] & 0x40, 0);
+
+  // Valid packet below the 1,024-number received window returns Opening::Again
+  // and sets `received.below_window`.
+  let mut old_pkt = [0u8; 64];
+  let old_hdr = ShortHeader::new(
+    pair.server_cid,
+    false,
+    false,
+    EncodedPacketNumber::new(PacketNumberLen::Two, 100),
+  )
+  .encode(&mut old_pkt)
+  .unwrap();
+  let old_payload_end = old_hdr.len() + 16;
+  old_pkt[old_hdr.len()] = 0x01; // PING
+  pair
+    .client
+    .levels_mut()
+    .seal(
+      t,
+      PacketType::OneRtt,
+      Purpose::Traffic,
+      100,
+      &old_hdr,
+      &mut old_pkt[..old_payload_end + 16],
+    )
+    .unwrap();
+  pair
+    .server
+    .received_mut()
+    .insert(Space::Data, t, 1_500, false, EcnCodepoint::NotEct);
+  assert_eq!(pair.server.received().get(Space::Data).floor(), 512);
+  #[cfg(feature = "simulation")]
+  let _ = pair.server.marks();
+  let mut old_wire = old_pkt[..old_payload_end + 16].to_vec();
+  let res_old = deliver_datagram(
+    &mut pair.server,
+    &mut ctrl,
+    t,
+    EcnCodepoint::NotEct,
+    &mut old_wire,
+    |_| 0,
+  );
+  assert_eq!(res_old.again, 1);
+  assert_eq!(old_wire[0] & 0x40, 0);
+  #[cfg(feature = "simulation")]
+  assert_ne!(
+    pair.server.marks() & MARK_RECEIVED_BELOW_WINDOW,
+    0,
+    "open below window must set received.below_window mark"
+  );
 
   // Forged packet reusing already-seen PN with bad AEAD returns Refused (NOT Again).
   let mut forged = dgram[..di.sealed_end()].to_vec();
@@ -1255,4 +1306,281 @@ fn build_order_cancel_end_level_ack_reclaim_padding_skips_and_close() {
     in_flight_before,
     "Purpose::Close padded to 1,200 must not enter in_flight"
   );
+}
+
+#[test]
+fn an_ack_of_512_ranges() {
+  let limits = Limits::new()
+    .with_congestion(CongestionAlgorithm::NewReno)
+    .with_max_packets_in_flight(64)
+    .with_max_items(128)
+    .with_max_chunks(64)
+    .with_connection_window(1 << 24)
+    .with_stream_window(1 << 22);
+  let mut pair = PlainPair::new(limits, Some(1_200), u64::MAX);
+  let mut ctrl = VecControl::new();
+  let mut s_ctrl = VecControl::new();
+  let mut out = [0u8; 1_200];
+  let t0 = Time::from_nanos(10 * MS);
+  let ask = ask_for(PacketType::OneRtt, pair.server_cid, pair.client_cid, Why::Room);
+
+  // Send a 1,100-octet stream piece in packet 0, then lose it via packets 1..=3.
+  let sid = pair.client.streams_mut().open(StreamDir::Bidi).unwrap();
+  pair
+    .client
+    .streams_mut()
+    .send(sid, vec![0xab; 1_100])
+    .unwrap();
+  let d0 = build_and_seal_one(&mut pair.client, &mut ctrl, t0, &ask, &mut out).unwrap();
+  assert!(d0.sealed_len() >= 1_100);
+
+  for k in 1u64..=3 {
+    ctrl.push(Item::Ping(k as u32), OwnedFrame::Ping);
+    let tk = Time::from_nanos((10 + k) * MS);
+    let _ = build_and_seal_one(&mut pair.client, &mut ctrl, tk, &ask, &mut out).unwrap();
+  }
+  let mut ack_raw = [0u8; 32];
+  let alen = encode_ack(0, &[AckRange::new(1, 3).unwrap()], None, &mut ack_raw).unwrap();
+  let (_, Frame::Ack(ack_1_3)) = crate::frame::decode_frame(&ack_raw[..alen]).unwrap() else {
+    panic!("expected ACK");
+  };
+  let t_ack = Time::from_nanos(30 * MS);
+  pair
+    .client
+    .act_ack(
+      &Arrived {
+        at: t_ack,
+        now: t_ack,
+        kind: PacketType::OneRtt,
+        number: 0,
+        generation: 0,
+        is_confirmed: true,
+      },
+      &ack_1_3,
+      &mut ctrl,
+    )
+    .unwrap();
+  assert!(pair.client.streams().has_waiting(Level::Data));
+
+  // Peer leaves out every second packet number across the 1,024-number window.
+  for i in 0u64..512 {
+    assert!(pair.client.received_mut().insert(
+      Space::Data,
+      t_ack,
+      i * 2,
+      true,
+      EcnCodepoint::NotEct,
+    ));
+  }
+  assert_eq!(pair.client.received().open_ranges(Space::Data), 512);
+  assert!(pair.client.received().should_ack(Space::Data, t_ack));
+  assert_eq!(pair.client.received().encoded_len(Space::Data, t_ack, 1_159), 1_029);
+
+  // Packet 1 begins with the whole 512-range ACK (1,029 octets) and queues Front::Again.
+  let d1 = pair.client.build(t_ack, &ask, &mut ctrl, &mut out, 0).unwrap();
+  let mut saw_512 = false;
+  for item in decode_payload(&out[d1.at + d1.header.len()..d1.end]).unwrap() {
+    if let Frame::Ack(ack) = item.unwrap() {
+      assert_eq!(ack.range_count(), 512);
+      assert_eq!(ack.largest_acked(), 1_022);
+      saw_512 = true;
+    }
+  }
+  assert!(saw_512, "packet 1 must carry the whole 512-range ACK");
+  pair.client.seal(t_ack, &d1, false, &mut ctrl, &mut out).unwrap();
+  assert!(!pair.client.received().should_ack(Space::Data, t_ack));
+  assert_eq!(pair.client.front, Front::Again);
+  assert!(pair.client.streams().has_waiting(Level::Data));
+
+  // Packet 2 delivers the lost 1,100-octet stream piece immediately.
+  let d2 = build_and_seal_one(&mut pair.client, &mut ctrl, t_ack, &ask, &mut out).unwrap();
+  assert!(d2.sealed_len() >= 1_100);
+  assert!(!pair.client.streams().has_waiting(Level::Data));
+  assert_eq!(pair.client.front, Front::Usual);
+
+  let mut pkt2 = out[..d2.sealed_end()].to_vec();
+  let mut got_stream = 0usize;
+  let deliv = deliver_datagram(
+    &mut pair.server,
+    &mut s_ctrl,
+    t_ack,
+    EcnCodepoint::NotEct,
+    &mut pkt2,
+    |l| match l {
+      Lent::Stream(p) => {
+        got_stream += p.octets.len();
+        p.octets.len()
+      }
+      _ => 0,
+    },
+  );
+  assert_eq!(deliv.opened, 1);
+  assert_eq!(got_stream, 1_100);
+  #[cfg(feature = "simulation")]
+  {
+    pair.client.check().unwrap();
+    pair.server.check().unwrap();
+  }
+}
+
+#[test]
+fn a_long_ack_beside_datagrams_gets_short_again() {
+  // Under Miri, run 390 ticks (RTT 50, 90-tick 50%-loss burst, 2-RTT tail) exercising
+  // cut ACK frames behind 1,100-octet datagrams, PING-aided whole ACKs, and recovery.
+  let (ticks, rtt_ticks, burst_start, burst_end, tail_start) = if cfg!(miri) {
+    (390usize, 50usize, 150usize, 240usize, 290usize)
+  } else {
+    (6_000usize, 50usize, 1_000usize, 1_300usize, 4_500usize)
+  };
+
+  let limits = Limits::new()
+    .with_congestion(CongestionAlgorithm::NewReno)
+    .with_max_packets_in_flight(128)
+    .with_max_items(256)
+    .with_max_chunks(64)
+    .with_max_datagrams(8)
+    .with_connection_window(1 << 24)
+    .with_stream_window(1 << 22);
+  let client_cid = ConnectionId::from_slice(&[0x11; 20]).unwrap();
+  let server_cid = ConnectionId::from_slice(&[0x22; 20]).unwrap();
+  let mut pair = PlainPair::with_cids(limits, VERSION_1, client_cid, server_cid, Some(1_200), u64::MAX);
+  let mut ctrl = VecControl::new();
+  let mut out = [0u8; 1_200];
+  let mut ack_wire = [0u8; 32];
+
+  let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+  let next_u64 = |state: &mut u64| -> u64 {
+    *state = state
+      .wrapping_mul(6_364_136_223_846_793_005)
+      .wrapping_add(1_442_695_040_888_963_407);
+    *state
+  };
+
+  let mut peer_pn = 0u64;
+  let mut flying: VecDeque<(usize, u64)> = VecDeque::new();
+  let mut largest_acked_by_peer: Option<u64> = None;
+  let tail_rtts = (ticks - tail_start) / rtt_ticks;
+  let mut rtt_settles = vec![0usize; tail_rtts];
+  let mut tail_ack_octets = 0usize;
+  let mut tail_ack_frames = 0usize;
+  #[cfg(feature = "simulation")]
+  let mut saw_marks = 0u128;
+
+  for t in 0..ticks {
+    let now = Time::from_nanos(((t as u64) + 1) * 400_000);
+
+    // Incoming peer traffic: 5% loss normally, 50% loss during the burst.
+    let drop_pct = if (burst_start..burst_end).contains(&t) {
+      50u64
+    } else {
+      5u64
+    };
+    while (next_u64(&mut rng) >> 16) % 100 < drop_pct {
+      peer_pn += 1;
+    }
+    assert!(pair.client.received_mut().insert(
+      Space::Data,
+      now,
+      peer_pn,
+      true,
+      EcnCodepoint::NotEct,
+    ));
+    peer_pn += 1;
+
+    // Peer acknowledges our ack-eliciting packets one RTT later.
+    let settled_before = pair.client.received().get(Space::Data).settled();
+    while let Some(&(at_t, sent_pn)) = flying.front() {
+      if at_t > t {
+        break;
+      }
+      let _ = flying.pop_front();
+      let new_largest = largest_acked_by_peer.map_or(sent_pn, |prev| prev.max(sent_pn));
+      largest_acked_by_peer = Some(new_largest);
+      let alen = encode_ack(
+        0,
+        &[AckRange::new(0, new_largest).unwrap()],
+        None,
+        &mut ack_wire,
+      )
+      .unwrap();
+      let (_, Frame::Ack(ack)) = crate::frame::decode_frame(&ack_wire[..alen]).unwrap() else {
+        panic!("expected ACK");
+      };
+      pair
+        .client
+        .act_ack(
+          &Arrived {
+            at: now,
+            now,
+            kind: PacketType::OneRtt,
+            number: peer_pn,
+            generation: 0,
+            is_confirmed: true,
+          },
+          &ack,
+          &mut ctrl,
+        )
+        .unwrap();
+    }
+    let settled_after = pair.client.received().get(Space::Data).settled();
+    if t >= tail_start && settled_after > settled_before {
+      let bucket = (t - tail_start) / rtt_ticks;
+      if let Some(slot) = rtt_settles.get_mut(bucket) {
+        *slot += 1;
+      }
+    }
+
+    // Queue a 1,100-octet datagram and transmit one packet.
+    if !pair.client.streams().has_datagrams() {
+      pair
+        .client
+        .streams_mut()
+        .send_datagram(vec![0x5a; 1_100], 1_200)
+        .unwrap();
+    }
+    let ask = ask_for(PacketType::OneRtt, pair.server_cid, pair.client_cid, Why::Room);
+    if let Some(draft) = pair.client.build(now, &ask, &mut ctrl, &mut out, 0) {
+      for item in decode_payload(&out[draft.at + draft.header.len()..draft.end]).unwrap() {
+        if let Frame::Ack(ack) = item.unwrap() {
+          let ack_len = Frame::Ack(ack).encoded_len().unwrap();
+          if t >= tail_start {
+            tail_ack_octets += ack_len;
+            tail_ack_frames += 1;
+          }
+        }
+      }
+      pair.client.seal(now, &draft, false, &mut ctrl, &mut out).unwrap();
+      if draft.asks {
+        flying.push_back((t + rtt_ticks, draft.number));
+      }
+    }
+
+    #[cfg(feature = "simulation")]
+    {
+      saw_marks |= pair.client.marks();
+    }
+  }
+
+  assert!(tail_ack_frames > 0, "expected ACK frames in the tail");
+  assert!(
+    tail_ack_octets <= tail_ack_frames * 20,
+    "mean ACK length in tail exceeded 20 octets: {tail_ack_octets} / {tail_ack_frames}"
+  );
+  for (idx, &count) in rtt_settles.iter().enumerate() {
+    assert!(count > 0, "tail RTT {idx} settled nothing");
+  }
+  #[cfg(feature = "simulation")]
+  {
+    assert_ne!(
+      saw_marks & MARK_RECEIVED_CUT,
+      0,
+      "burst must exercise cut ACK frames beside 1,100-octet datagrams"
+    );
+    assert_ne!(
+      saw_marks & MARK_PACKET_PING_WITH_ACK,
+      0,
+      "recovery from long ACK must exercise PING beside due ACK"
+    );
+    pair.client.check().unwrap();
+  }
 }

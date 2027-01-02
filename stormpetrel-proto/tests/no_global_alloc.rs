@@ -281,22 +281,25 @@ mod gate {
     TRACK_LIVE_THIS_THREAD.with(|c| c.set(false));
 
     res.expect("no_received_behind_the_handshake lifecycle succeeded");
-    assert_eq!(after_new, 0, "new_in must not allocate early Receipts");
-    assert!(
-      after_initial >= 1_000,
-      "first Initial packet must allocate 2-slot early Receipts block, saw {after_initial} B"
+    assert_eq!(
+      after_new, 0,
+      "new_in must allocate 0 bytes for inline Receipts"
     );
     assert_eq!(
-      after_handshake, after_initial,
-      "Handshake must reuse already-allocated early Receipts block"
+      after_initial, 0,
+      "first Initial packet must allocate 0 bytes for inline Receipts, saw {after_initial} B"
     );
     assert_eq!(
-      after_end_initial, after_initial,
-      "ending Initial keeps early block alive for Handshake"
+      after_handshake, 0,
+      "first Handshake packet must allocate 0 bytes for inline Receipts, saw {after_handshake} B"
+    );
+    assert_eq!(
+      after_end_initial, 0,
+      "ending Initial must allocate 0 bytes, saw {after_end_initial} B"
     );
     assert_eq!(
       after_end_handshake, 0,
-      "ending Handshake must release early Receipts block back to 0 live bytes, saw {after_end_handshake} B"
+      "ending Handshake must allocate 0 bytes, saw {after_end_handshake} B"
     );
     assert_eq!(
       after_queries, 0,

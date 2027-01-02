@@ -869,7 +869,7 @@ fn run_bar_transfer(
   packets: u32,
   seed: u64,
   receiver: BarReceiver,
-) -> (u64, u64, u64) {
+) -> (u64, u64, u64, u64) {
   let client_addr: SocketAddr = "192.0.2.1:4430".parse().unwrap();
   let server_addr: SocketAddr = "192.0.2.2:443".parse().unwrap();
 
@@ -899,8 +899,9 @@ fn run_bar_transfer(
   let mut acked_items = vec![false; packets as usize];
   let mut acked_count = 0u32;
   let mut total_sent = 0u64;
+  let mut refused = 0u64;
   let mut pace_at: Option<Time> = None;
-  let mut ack_buf = [0u8; 256];
+  let mut ack_buf = [0u8; 1_159];
   let mut data_buf = [0u8; 1_450];
 
   while acked_count < packets {
@@ -962,7 +963,9 @@ fn run_bar_transfer(
             net.send(server_addr, client_addr, 0, None, &ack_vec);
           }
           BarReceiver::Real => {
-            rx_real.insert(cur, pn, true, EcnCodepoint::NotEct);
+            if !rx_real.insert(cur, pn, true, EcnCodepoint::NotEct) {
+              refused += 1;
+            }
             if rx_real.should_ack(cur)
               && let Some((len, _)) = rx_real.write(cur, ack_buf.len(), 0, &mut ack_buf)
             {
@@ -1032,7 +1035,7 @@ fn run_bar_transfer(
   }
   assert_eq!(acked_count, packets);
   let elapsed_ms = (net.now().as_nanos() / 1_000_000) as u64;
-  (elapsed_ms, total_sent, net.report().lost())
+  (elapsed_ms, total_sent, net.report().lost(), refused)
 }
 
 #[test]
@@ -1078,14 +1081,15 @@ fn undo_and_time_meet_reordering_bar() {
         .with_rate(rate)
         .with_delay(owd..owd)
         .with_loss(loss_pm);
-      let (ms_o, _, _) = run_bar_transfer(plan_ord, owd, packets, 500 + s, BarReceiver::Uncapped);
+      let (ms_o, _, _, _) =
+        run_bar_transfer(plan_ord, owd, packets, 500 + s, BarReceiver::Uncapped);
       ord_sum += ms_o;
 
       let plan_jit = line::Plan::new()
         .with_rate(rate)
         .with_delay(owd..owd + jit)
         .with_loss(loss_pm);
-      let (ms_j, sent_j, lost_j) =
+      let (ms_j, sent_j, lost_j, _) =
         run_bar_transfer(plan_jit, owd, packets, 1_000 + s, BarReceiver::Uncapped);
       jit_sum += ms_j;
       jit_wasted += sent_j.saturating_sub(u64::from(packets).saturating_add(lost_j));
@@ -1095,7 +1099,7 @@ fn undo_and_time_meet_reordering_bar() {
         .with_delay(owd..owd)
         .with_late_bursts(32, 100, jit)
         .with_loss(loss_pm);
-      let (ms_b, sent_b, lost_b) =
+      let (ms_b, sent_b, lost_b, _) =
         run_bar_transfer(plan_burst, owd, packets, 2_000 + s, BarReceiver::Uncapped);
       burst_sum += ms_b;
       burst_wasted += sent_b.saturating_sub(u64::from(packets).saturating_add(lost_b));
@@ -1133,36 +1137,61 @@ fn undo_and_time_meet_reordering_bar() {
     }
   }
 
-  // Informational comparison with production `Received` on the two high-disorder
-  // lines whose active disjoint ranges exceed 32 (not asserted as a bar).
+  // Reordering bar over production `Received` on the two highest-disorder lines
+  // (0% loss <= 1.15x, 0.1% loss <= 1.40x, zero packets refused).
   if !cfg!(miri) {
-    let real_lines: &[(&str, u64, u64, u64)] = &[
-      ("928M_10ms_0", 116_000_000, 5, 2),
-      ("232M_50ms_0", 29_000_000, 25, 10),
+    let real_lines: &[(&str, u64, u64, u64, u16, u64)] = &[
+      ("928M_10ms_0", 116_000_000, 5, 2, 0, 115),
+      ("232M_50ms_0", 29_000_000, 25, 10, 0, 115),
+      ("928M_10ms_0.1", 116_000_000, 5, 2, 1, 140),
+      ("232M_50ms_0.1", 29_000_000, 25, 10, 1, 140),
     ];
-    for &(name, rate, owd_ms, jit_ms) in real_lines {
+    for &(name, rate, owd_ms, jit_ms, loss_pm, max_ratio_pct) in real_lines {
       let owd = Duration::from_millis(owd_ms);
       let jit = Duration::from_millis(jit_ms);
       let mut ord_sum = 0u64;
       let mut jit_sum = 0u64;
       let mut jit_wasted = 0u64;
+      let mut total_refused = 0u64;
       for s in 0..seeds {
-        let plan_ord = line::Plan::new().with_rate(rate).with_delay(owd..owd);
-        let (ms_o, _, _) = run_bar_transfer(plan_ord, owd, packets, 500 + s, BarReceiver::Real);
+        let plan_ord = line::Plan::new()
+          .with_rate(rate)
+          .with_delay(owd..owd)
+          .with_loss(loss_pm);
+        let (ms_o, _, _, ref_o) =
+          run_bar_transfer(plan_ord, owd, packets, 500 + s, BarReceiver::Real);
         ord_sum += ms_o;
+        total_refused += ref_o;
 
-        let plan_jit = line::Plan::new().with_rate(rate).with_delay(owd..owd + jit);
-        let (ms_j, sent_j, lost_j) =
+        let plan_jit = line::Plan::new()
+          .with_rate(rate)
+          .with_delay(owd..owd + jit)
+          .with_loss(loss_pm);
+        let (ms_j, sent_j, lost_j, ref_j) =
           run_bar_transfer(plan_jit, owd, packets, 1_000 + s, BarReceiver::Real);
         jit_sum += ms_j;
         jit_wasted += sent_j.saturating_sub(u64::from(packets).saturating_add(lost_j));
+        total_refused += ref_j;
       }
       let avg_ord = (ord_sum / seeds).max(1);
       let avg_jit = jit_sum / seeds;
+      let max_wasted = u64::from(packets) * seeds / 100;
       std::eprintln!(
-        "UNDO_TIME_REAL_RECEIVED {name}: ord={avg_ord}ms jit={avg_jit}ms ({:.3}x, wasted={jit_wasted}/{}) -- informational only: awaits a bitmap-backed Received without the current 32-range cap",
+        "UNDO_TIME_REAL_RECEIVED {name}: ord={avg_ord}ms jit={avg_jit}ms ({:.3}x, wasted={jit_wasted}/{}, refused={total_refused})",
         avg_jit as f64 / avg_ord as f64,
         u64::from(packets) * seeds,
+      );
+      assert_eq!(
+        total_refused, 0,
+        "{name}: real Received refused {total_refused} good packets"
+      );
+      assert!(
+        avg_jit * 100 <= avg_ord * max_ratio_pct,
+        "{name}: real Received jitter {avg_jit} ms exceeds {max_ratio_pct}% of in-order {avg_ord} ms"
+      );
+      assert!(
+        jit_wasted <= max_wasted,
+        "{name}: real Received jitter wasted {jit_wasted} packets (> 1% limit {max_wasted})"
       );
     }
   }

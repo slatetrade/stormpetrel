@@ -784,6 +784,17 @@ fn recovery_and_received_are_panic_free() {
       black_box(tiny.as_mut_slice()),
     ) < usize::MAX
   );
+  assert!(
+    shim_received_insert_and_write(
+      black_box(2),
+      black_box(10_000_000),
+      black_box(10),
+      black_box(2),
+      black_box(0b01_000_001),
+      black_box(6),
+      black_box(out.as_mut_slice()),
+    ) > 0
+  );
 
   let limits = Limits::new()
     .with_max_packets_in_flight(32)

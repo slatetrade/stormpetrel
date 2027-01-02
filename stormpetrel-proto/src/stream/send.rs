@@ -228,6 +228,7 @@ impl<B, A: Allocator> ChunkPool<B, A> {
   }
 
   /// Ensures at least one slot is allocated in both `meta` and `bufs`.
+  #[inline]
   fn ensure_one_slot(&mut self) -> Result<(), NoMemory> {
     if self.free_head != NONE {
       return Ok(());
@@ -245,6 +246,7 @@ impl<B, A: Allocator> ChunkPool<B, A> {
   }
 
   /// Allocates a new chunk for either a regular stream or a CRYPTO stream.
+  #[inline]
   pub(crate) fn alloc(
     &mut self,
     stream: u32,
@@ -330,6 +332,7 @@ impl<B, A: Allocator> ChunkPool<B, A> {
 
   /// Frees chunk `idx`, dropping its buffer `B` and updating accounting.
   /// Returns the freed metadata when the chunk was alive.
+  #[inline]
   pub(crate) fn free(&mut self, idx: u32) -> Option<ChunkMeta> {
     let i = usize::try_from(idx).ok()?;
     let m = self.meta.as_mut().get_mut(i)?;
@@ -597,6 +600,7 @@ pub(crate) const fn crypto_frame_len(offset: u64, data_len: usize) -> usize {
 
 /// Writes an explicit-length `STREAM` frame header (`0x08 | OFF | LEN | FIN`)
 /// followed by zero or more payload slices directly into `out`.
+#[inline]
 pub(crate) fn encode_stream_frame_slices<B: AsRef<[u8]>, A: Allocator>(
   stream_id: u64,
   offset: u64,

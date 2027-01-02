@@ -140,11 +140,11 @@ pub const MARKS: &[&str] = &[
   "attempts.retry_validated",
   "attempts.forgotten",
   // 84..89: packet
-  "",
-  "",
-  "",
-  "",
-  "",
+  "packet.no_keys_kept",
+  "packet.front_again",
+  "packet.front_datagram",
+  "packet.ack_room_reclaimed",
+  "packet.ping_with_ack",
   // 89..94: handshake
   "",
   "",
@@ -289,26 +289,6 @@ pub(crate) const MARK_PATHS_PROBED_KEPT_UNDER_FLOOD: u128 = 1 << 62;
 #[allow(dead_code)]
 pub(crate) const MARK_PATHS_CLIENT_PACKET_TO_OLD_LOCAL: u128 = 1 << 63;
 #[allow(dead_code)]
-pub(crate) const MARK_TABLE_FULL_OPEN_REJECTED: u128 = 1 << 69;
-#[allow(dead_code)]
-pub(crate) const MARK_TABLE_STALE_HANDLE_REJECTED: u128 = 1 << 70;
-#[allow(dead_code)]
-pub(crate) const MARK_TABLE_BACKWARD_SHIFT_MOVED: u128 = 1 << 71;
-#[allow(dead_code)]
-pub(crate) const MARK_TABLE_FIRST_REPLACED: u128 = 1 << 72;
-#[allow(dead_code)]
-pub(crate) const MARK_TABLE_PROBE_COLLISION_STEP: u128 = 1 << 73;
-#[allow(dead_code)]
-pub(crate) const MARK_ATTEMPTS_REJECTED_NO_ROOM: u128 = 1 << 79;
-#[allow(dead_code)]
-pub(crate) const MARK_ATTEMPTS_MORE_REJECTED: u128 = 1 << 80;
-#[allow(dead_code)]
-pub(crate) const MARK_ATTEMPTS_EXPIRED: u128 = 1 << 81;
-#[allow(dead_code)]
-pub(crate) const MARK_ATTEMPTS_RETRY_VALIDATED: u128 = 1 << 82;
-#[allow(dead_code)]
-pub(crate) const MARK_ATTEMPTS_FORGOTTEN: u128 = 1 << 83;
-#[allow(dead_code)]
 pub(crate) const MARK_MTU_GROWN: u128 = 1 << 64;
 #[allow(dead_code)]
 pub(crate) const MARK_MTU_FALLEN: u128 = 1 << 65;
@@ -318,6 +298,16 @@ pub(crate) const MARK_MTU_PROBE_RETRIED: u128 = 1 << 66;
 pub(crate) const MARK_MTU_REPROBE_AFTER_AGAIN: u128 = 1 << 67;
 #[allow(dead_code)]
 pub(crate) const MARK_MTU_PROBE_ORPHANED_CLEARED: u128 = 1 << 68;
+#[allow(dead_code)]
+pub(crate) const MARK_TABLE_FULL_OPEN_REJECTED: u128 = 1 << 69;
+#[allow(dead_code)]
+pub(crate) const MARK_TABLE_STALE_HANDLE_REJECTED: u128 = 1 << 70;
+#[allow(dead_code)]
+pub(crate) const MARK_TABLE_BACKWARD_SHIFT_MOVED: u128 = 1 << 71;
+#[allow(dead_code)]
+pub(crate) const MARK_TABLE_FIRST_REPLACED: u128 = 1 << 72;
+#[allow(dead_code)]
+pub(crate) const MARK_TABLE_PROBE_COLLISION_STEP: u128 = 1 << 73;
 #[allow(dead_code)]
 pub(crate) const MARK_NOBODY_SHIFT: u32 = 74;
 #[allow(dead_code)]
@@ -330,6 +320,26 @@ pub(crate) const MARK_NOBODY_SHORT_VN_DROPPED: u8 = 1 << 2;
 pub(crate) const MARK_NOBODY_RESET_RATE_LIMITED: u8 = 1 << 3;
 #[allow(dead_code)]
 pub(crate) const MARK_NOBODY_RESET_UNWRITABLE: u8 = 1 << 4;
+#[allow(dead_code)]
+pub(crate) const MARK_ATTEMPTS_REJECTED_NO_ROOM: u128 = 1 << 79;
+#[allow(dead_code)]
+pub(crate) const MARK_ATTEMPTS_MORE_REJECTED: u128 = 1 << 80;
+#[allow(dead_code)]
+pub(crate) const MARK_ATTEMPTS_EXPIRED: u128 = 1 << 81;
+#[allow(dead_code)]
+pub(crate) const MARK_ATTEMPTS_RETRY_VALIDATED: u128 = 1 << 82;
+#[allow(dead_code)]
+pub(crate) const MARK_ATTEMPTS_FORGOTTEN: u128 = 1 << 83;
+#[allow(dead_code)]
+pub(crate) const MARK_PACKET_NO_KEYS_KEPT: u128 = 1 << 84;
+#[allow(dead_code)]
+pub(crate) const MARK_PACKET_FRONT_AGAIN: u128 = 1 << 85;
+#[allow(dead_code)]
+pub(crate) const MARK_PACKET_FRONT_DATAGRAM: u128 = 1 << 86;
+#[allow(dead_code)]
+pub(crate) const MARK_PACKET_ACK_ROOM_RECLAIMED: u128 = 1 << 87;
+#[allow(dead_code)]
+pub(crate) const MARK_PACKET_PING_WITH_ACK: u128 = 1 << 88;
 
 /// Architecture-independent 64-bit FNV-1a state digester.
 ///

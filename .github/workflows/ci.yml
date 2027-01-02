@@ -181,7 +181,7 @@ jobs:
         with:
           tool: cargo-hack
       - run: cargo hack build -p stormpetrel-proto --feature-powerset --exclude-features default --no-dev-deps
-      - run: cargo hack test -p stormpetrel-proto --feature-powerset --exclude-features default
+      - run: cargo hack test -p stormpetrel-proto --feature-powerset --exclude-features default,test-no-panic,__bench,__alloc_gate
       - run: cargo hack build -p stormpetrel --feature-powerset --exclude-features default --no-dev-deps
       - run: cargo hack test -p stormpetrel --feature-powerset --exclude-features default
       - run: cargo check -p stormpetrel-proto --no-default-features --target thumbv7em-none-eabihf

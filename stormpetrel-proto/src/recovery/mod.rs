@@ -54,7 +54,6 @@ const FLAG_ELICITING: u8 = 1 << 0;
 const FLAG_IN_FLIGHT: u8 = 1 << 1;
 const FLAG_ECN: u8 = 1 << 2;
 const FLAG_PATH_PROBE: u8 = 1 << 3;
-const FLAG_CURRENT_PATH: u8 = 1 << 4;
 const FLAG_SETTLED: u8 = 1 << 5;
 const FLAG_JUST_ACKED: u8 = 1 << 6;
 const FLAG_JUST_LOST: u8 = 1 << 7;
@@ -80,6 +79,70 @@ impl Packet {
 }
 
 pub(crate) use crate::fate::Fate;
+
+/// Outcome of one tracked packet, delivered once after its items by
+/// [`Recovery::handle_ack`] and [`Recovery::handle_deadline`], and for an
+/// evicted path probe by [`Recovery::probe`] and [`Recovery::give_way`].
+#[derive(Debug, Copy, Clone, Eq, PartialEq)]
+pub(crate) struct Settled {
+  /// Packet number space of the resolved packet.
+  pub(crate) space: Space,
+  /// Packet number of the resolved packet.
+  pub(crate) number: u64,
+  /// Timestamp at which the packet was sent.
+  pub(crate) at: Time,
+  /// Protected QUIC packet length in octets.
+  pub(crate) size: u16,
+  /// Whether the packet was marked as a path / MTU probe.
+  pub(crate) path_probe: bool,
+  /// Final fate of the packet.
+  pub(crate) fate: Fate,
+}
+
+/// Receiver of per-item and per-packet settlement outcomes.
+pub(crate) trait Settle<T> {
+  /// Delivers the final fate of one item carried by a packet.
+  fn item(&mut self, item: T, fate: Fate);
+  /// Delivers the final outcome of a packet after all of its items.
+  fn packet(&mut self, _packet: Settled) {}
+}
+
+impl<T, F: FnMut(T, Fate)> Settle<T> for F {
+  #[inline]
+  fn item(&mut self, item: T, fate: Fate) {
+    self(item, fate);
+  }
+}
+
+/// Snapshot of per-path RTT, ECN, congestion-control, and pacing state handed
+/// out by [`Recovery::new_path`] and restored by [`Recovery::restore_path`].
+#[derive(Debug, Copy, Clone)]
+pub(crate) struct PathState {
+  has_rtt_sample: bool,
+  first_rtt_sample: Option<Time>,
+  latest_rtt: Duration,
+  min_rtt: Duration,
+  smoothed_rtt: Duration,
+  rtt_var: Duration,
+  peer_max_ack_delay: Duration,
+  ecn_capable: bool,
+  ecn_validated: bool,
+  congestion: Congestion,
+  pace: Pacer,
+}
+
+const _: () = assert!(size_of::<PathState>() <= 320);
+
+impl PathState {
+  /// Returns the base probe timeout for this saved path without backoff.
+  #[inline]
+  pub(crate) fn probe_timeout(&self) -> Duration {
+    self
+      .smoothed_rtt
+      .saturating_add(self.rtt_var.saturating_mul(4).max(GRANULARITY))
+      .saturating_add(self.peer_max_ack_delay)
+  }
+}
 
 /// Metadata for a transmitted packet recorded by [`Recovery::sent`].
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
@@ -164,6 +227,7 @@ struct InSpace<T, A: Allocator> {
   pending_first: u32,
   pending_items: u8,
   next: u64,
+  path_from: u64,
   largest_acked: Option<u64>,
   last_eliciting: Option<Time>,
   loss_at: Option<Time>,
@@ -185,6 +249,7 @@ impl<T: Copy + Default, A: Allocator> InSpace<T, A> {
       pending_first: 0,
       pending_items: 0,
       next: 0,
+      path_from: 0,
       largest_acked: None,
       last_eliciting: None,
       loss_at: None,
@@ -211,11 +276,11 @@ impl<T: Copy + Default, A: Allocator> InSpace<T, A> {
   }
 
   #[inline]
-  fn settle_packet_items(&self, pkt: Packet, fate: Fate, settle: &mut impl FnMut(T, Fate)) {
+  fn settle_packet_items(&self, pkt: Packet, fate: Fate, settle: &mut impl Settle<T>) {
     let base = pkt.first_item.wrapping_sub(self.items_head) as usize;
     for k in 0..usize::from(pkt.items) {
       if let Some(&item) = self.items.get(base.saturating_add(k)) {
-        settle(item, fate);
+        settle.item(item, fate);
       }
     }
   }
@@ -237,14 +302,14 @@ impl<T: Copy + Default, A: Allocator> InSpace<T, A> {
     self.items_head = target_head;
   }
 
-  fn clear_with_fate(&mut self, fate: Fate, settle: &mut impl FnMut(T, Fate)) -> u64 {
+  fn clear_with_fate(&mut self, fate: Fate, settle: &mut impl Settle<T>) -> u64 {
     let mut removed_in_flight = 0u64;
     for idx in 0..self.packets.len() {
       if let Some(&pkt) = self.packets.get(idx)
         && !pkt.has(FLAG_SETTLED)
       {
         self.settle_packet_items(pkt, fate, settle);
-        if pkt.has(FLAG_IN_FLIGHT) && pkt.has(FLAG_CURRENT_PATH) {
+        if pkt.has(FLAG_IN_FLIGHT) && pkt.number >= self.path_from {
           removed_in_flight = removed_in_flight.saturating_add(u64::from(pkt.size));
         }
       }
@@ -252,7 +317,7 @@ impl<T: Copy + Default, A: Allocator> InSpace<T, A> {
     let base = self.pending_first.wrapping_sub(self.items_head) as usize;
     for k in 0..usize::from(self.pending_items) {
       if let Some(&item) = self.items.get(base.saturating_add(k)) {
-        settle(item, fate);
+        settle.item(item, fate);
       }
     }
     self.pending_items = 0;
@@ -361,6 +426,10 @@ pub(crate) struct Recovery<T: Copy + Default, A: Allocator = Global> {
   prev_most_in_flight: u64,
   window_limited: bool,
   prev_window_limited: bool,
+  paced: bool,
+  prev_paced: bool,
+  dry: bool,
+  prev_dry: bool,
   has_sent: bool,
   has_rtt_sample: bool,
   first_rtt_sample: Option<Time>,
@@ -416,6 +485,10 @@ impl<T: Copy + Default, A: Allocator + Clone> Recovery<T, A> {
       prev_most_in_flight: 0,
       window_limited: false,
       prev_window_limited: false,
+      paced: false,
+      prev_paced: false,
+      dry: false,
+      prev_dry: false,
       has_sent: false,
       has_rtt_sample: false,
       first_rtt_sample: None,
@@ -482,6 +555,11 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.prev_most_in_flight = 0;
     self.window_limited = false;
     self.prev_window_limited = false;
+    self.paced = false;
+    self.prev_paced = false;
+    self.dry = false;
+    self.prev_dry = false;
+    self.has_sent = false;
     self.has_rtt_sample = false;
     self.first_rtt_sample = None;
     self.latest_rtt = Duration::ZERO;
@@ -497,6 +575,23 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.quiet_marks.clear_from(data_next);
     self.congestion.reset(self.datagram);
     self.pace.reset(self.datagram);
+  }
+
+  /// Returns the base probe timeout (`smoothed + max(4 * variance, 1 ms) +
+  /// peer_max_ack_delay`) without `pto_count` backoff (`1,024 ms` before the
+  /// first RTT sample under default transport parameters).
+  #[inline]
+  pub(crate) fn probe_timeout(&self) -> Duration {
+    self.base_pto().saturating_add(self.peer_max_ack_delay)
+  }
+
+  /// Releases the Application Data packet and item rings when both are empty.
+  pub(crate) fn rest(&mut self) {
+    let data = self.space_mut(Space::Data);
+    if data.packets.is_empty() && data.items.is_empty() && data.pending_items == 0 {
+      data.packets.release();
+      data.items.release();
+    }
   }
 
   /// Returns the current smoothed RTT estimate.
@@ -596,7 +691,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
         if let Some(&pkt) = sp.packets.get(idx)
           && !pkt.has(FLAG_SETTLED)
           && pkt.has(FLAG_IN_FLIGHT)
-          && pkt.has(FLAG_CURRENT_PATH)
+          && pkt.number >= sp.path_from
         {
           sum = sum.saturating_add(u64::from(pkt.size));
         }
@@ -655,7 +750,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
   /// Returns every item reserved by [`item`](Self::item) for an unsent packet
   /// in `space` as [`Fate::Lost`], restoring the item ring to its state before
   /// those reservations.
-  pub(crate) fn cancel_pending(&mut self, space: Space, mut settle: impl FnMut(T, Fate)) {
+  pub(crate) fn cancel_pending(&mut self, space: Space, mut settle: impl Settle<T>) {
     let sp = self.space_mut(space);
     let count = usize::from(sp.pending_items);
     if count == 0 {
@@ -664,7 +759,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     let base = sp.pending_first.wrapping_sub(sp.items_head) as usize;
     for k in 0..count {
       if let Some(&item) = sp.items.get(base.saturating_add(k)) {
-        settle(item, Fate::Lost);
+        settle.item(item, Fate::Lost);
       }
     }
     for _ in 0..count {
@@ -680,7 +775,6 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.has_sent = true;
 
     let in_flight = info.eliciting || info.padded;
-    let spacing = duration_from_ns(self.latest_rtt.max(self.smoothed_rtt).as_nanos() >> 3);
     if info.ecn {
       self.ecn_marked_on_path = true;
     }
@@ -695,6 +789,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     if !in_flight && pending_count == 0 {
       sp.quiet = Some((number, now, info.ecn));
       if space == Space::Data {
+        let spacing = duration_from_ns(self.latest_rtt.max(self.smoothed_rtt).as_nanos() >> 3);
         self.quiet_marks.note(number, now, spacing);
       }
       return number;
@@ -705,8 +800,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     } else {
       sp.items_tail
     };
-    let flags = FLAG_CURRENT_PATH
-      | if info.eliciting { FLAG_ELICITING } else { 0 }
+    let flags = if info.eliciting { FLAG_ELICITING } else { 0 }
       | if in_flight { FLAG_IN_FLIGHT } else { 0 }
       | if info.ecn { FLAG_ECN } else { 0 }
       | if info.path_probe { FLAG_PATH_PROBE } else { 0 };
@@ -741,15 +835,20 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
           self.most_in_flight = 0;
           self.prev_window_limited = self.window_limited;
           self.window_limited = false;
+          self.prev_paced = self.paced;
+          self.paced = false;
+          self.prev_dry = self.dry;
+          self.dry = false;
         }
         self.most_in_flight = self.most_in_flight.max(self.in_flight);
         let window = self.congestion.window();
         if self.in_flight.saturating_add(self.datagram) > window {
           self.window_limited = true;
         }
+        let smoothed = self.has_rtt_sample.then_some(self.smoothed_rtt);
         self
           .pace
-          .on_sent(now, size, window, self.smoothed_rtt, self.datagram);
+          .on_sent(now, size, window, smoothed, self.datagram);
       }
     }
     number
@@ -760,6 +859,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.record_now(now);
     let sp = self.space_mut(space);
     if !sp.packets.has_places(1) || !sp.items.has_places(MIN_ITEM_ROOM) {
+      self.dry = true;
       self.congestion.set_idle(Some(now));
       return Room::Full;
     }
@@ -773,16 +873,15 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       self.congestion.clear_idle();
       return Room::Window;
     }
-    let bucket = match self
-      .pace
-      .check(now, base_window, self.smoothed_rtt, self.datagram)
-    {
+    let smoothed = self.has_rtt_sample.then_some(self.smoothed_rtt);
+    let bucket = match self.pace.check(now, base_window, smoothed, self.datagram) {
       Ok(tokens) => tokens,
       Err(until) => {
         #[cfg(feature = "simulation")]
         {
           self.marks |= MARK_RECOVERY_PACER_THROTTLED;
         }
+        self.paced = true;
         self.congestion.clear_idle();
         return Room::Pace(until);
       }
@@ -794,7 +893,51 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
   /// Marks the sender as idle (had room to send, but no data available).
   #[inline]
   pub(crate) fn idle(&mut self) {
+    self.dry = true;
     self.congestion.set_idle(self.last_now);
+  }
+
+  /// Evicts oldest records belonging to a retired path until `space` has room
+  /// for what [`room`](Self::room) asks for, returning `true` when that room is
+  /// available. Never evicts a record of the path in use.
+  #[must_use]
+  pub(crate) fn give_way(&mut self, space: Space, mut settle: impl Settle<T>) -> bool {
+    loop {
+      let sp = self.space_mut(space);
+      if sp.packets.has_places(1) && sp.items.has_places(MIN_ITEM_ROOM) {
+        return true;
+      }
+      let Some(&front) = sp.packets.get(0) else {
+        return false;
+      };
+      if front.number >= sp.path_from {
+        return false;
+      }
+      if !front.has(FLAG_SETTLED) {
+        sp.settle_packet_items(front, Fate::Lost, &mut settle);
+        if front.has(FLAG_PATH_PROBE) {
+          settle.packet(Settled {
+            space,
+            number: front.number,
+            at: front.at,
+            size: front.size,
+            path_probe: true,
+            fate: Fate::Lost,
+          });
+        }
+        if let Some(slot) = sp.packets.get_mut(0) {
+          slot.items = 0;
+          slot.flags |= FLAG_SETTLED;
+        }
+        if front.has(FLAG_ELICITING) {
+          sp.eliciting = sp.eliciting.saturating_sub(1);
+        }
+      }
+      sp.drain_settled();
+      if sp.packets.is_empty() {
+        sp.loss_at = None;
+      }
+    }
   }
 
   /// Prepares `space` before sending an owed PTO probe.
@@ -803,12 +946,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
   /// one item, or `false` if the ring is empty and the allocator refused to
   /// grow it (in which case the caller must not send a probe in `space`).
   #[must_use]
-  pub(crate) fn probe(
-    &mut self,
-    space: Space,
-    waits: bool,
-    mut settle: impl FnMut(T, Fate),
-  ) -> bool {
+  pub(crate) fn probe(&mut self, space: Space, waits: bool, mut settle: impl Settle<T>) -> bool {
     let mut has_room = false;
     loop {
       let sp = self.space_mut(space);
@@ -819,8 +957,19 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       let Some(&front) = sp.packets.get(0) else {
         break;
       };
+      let path_from = sp.path_from;
       if !front.has(FLAG_SETTLED) {
         sp.settle_packet_items(front, Fate::Lost, &mut settle);
+        if front.has(FLAG_PATH_PROBE) {
+          settle.packet(Settled {
+            space,
+            number: front.number,
+            at: front.at,
+            size: front.size,
+            path_probe: true,
+            fate: Fate::Lost,
+          });
+        }
         if let Some(slot) = sp.packets.get_mut(0) {
           slot.items = 0;
           slot.flags |= FLAG_SETTLED;
@@ -832,11 +981,15 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
         {
           self.marks |= MARK_RECOVERY_PROBE_EVICTED_OLDEST;
         }
-        if front.has(FLAG_IN_FLIGHT) && front.has(FLAG_CURRENT_PATH) {
+        if front.has(FLAG_IN_FLIGHT) && front.number >= path_from {
           self.in_flight = self.in_flight.saturating_sub(u64::from(front.size));
         }
       }
       self.space_mut(space).drain_settled();
+      let sp = self.space_mut(space);
+      if sp.packets.is_empty() {
+        sp.loss_at = None;
+      }
     }
     if !has_room {
       return false;
@@ -888,6 +1041,10 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
 
   /// Processes an incoming `ACK` frame in `space` (RFC 9002 Appendix A.7,
   /// RFC 9000 §13.4.2).
+  ///
+  /// `now` may be older than the largest timestamp seen (for a buffered packet
+  /// processed later): the RTT sample uses `now` and is skipped if `now <= sent_at`,
+  /// while loss detection, ECN, and congestion control use the largest timestamp seen.
   pub(crate) fn handle_ack(
     &mut self,
     now: Time,
@@ -895,9 +1052,13 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     ack: &AckFrame<'_>,
     delay: Duration,
     confirmed: bool,
-    mut settle: impl FnMut(T, Fate),
+    mut settle: impl Settle<T>,
   ) -> Result<(), TransportError> {
+    if self.space(space).discarded {
+      return Ok(());
+    }
     self.record_now(now);
+    let eff_now = self.last_now.unwrap_or(now);
 
     // 1. Validate before any state mutation.
     let ack_largest = ack.largest_acked();
@@ -940,6 +1101,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
 
     let end_idx = {
       let sp = self.space_mut(space);
+      let path_from = sp.path_from;
       let end = sp.upper_bound(new_largest);
       let quiet = sp.quiet;
       let mut ranges = ack.ranges();
@@ -975,18 +1137,16 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
           if pkt.has(FLAG_ELICITING) {
             any_eliciting_acked = true;
           }
-          if pkt.has(FLAG_ECN) && pkt.has(FLAG_CURRENT_PATH) {
+          let on_current = pkt.number >= path_from;
+          if pkt.has(FLAG_ECN) && on_current {
             newly_acked_marked = newly_acked_marked.saturating_add(1);
           }
-          if pkt.has(FLAG_CURRENT_PATH) {
+          if on_current {
             newest_acked_current_path =
               Some(newest_acked_current_path.map_or(pkt.at, |prev| prev.max(pkt.at)));
           }
           if pkt.number == ack_largest {
-            largest_newly_acked_at = Some((
-              pkt.at,
-              pkt.has(FLAG_CURRENT_PATH) && !pkt.has(FLAG_PATH_PROBE),
-            ));
+            largest_newly_acked_at = Some((pkt.at, on_current && !pkt.has(FLAG_PATH_PROBE)));
           }
         } else if new_largest >= pkt.number.saturating_add(PACKET_THRESHOLD) {
           if let Some(slot) = sp.packets.get_mut(idx) {
@@ -1045,8 +1205,9 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     if let Some((sent_at, current_path)) = largest_newly_acked_at
       && current_path
       && any_eliciting_acked
+      && now > sent_at
     {
-      self.update_rtt(now, space, now.since(sent_at), delay, confirmed);
+      self.update_rtt(eff_now, space, now.since(sent_at), delay, confirmed);
     }
 
     // 4. ECN validation (RFC 9000 §13.4.2), only when largest_acked rose.
@@ -1057,7 +1218,10 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
         (None, Some((b, true))) => Some(b),
         (None, _) => None,
       };
-      self.process_ecn(now, space, ack.ecn(), newly_acked_marked, ecn_sent_at);
+      self.process_ecn(eff_now, space, ack.ecn(), newly_acked_marked, ecn_sent_at);
+    }
+    if self.ecn_capable && newly_acked_marked > 0 {
+      self.ecn_pto_count = 0;
     }
 
     // 5. Time-threshold losses (with the updated RTT), congestion event, then
@@ -1072,10 +1236,11 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     let loss_delay = self.loss_delay();
     {
       let sp = self.space_mut(space);
+      let path_from = sp.path_from;
       sp.loss_at = None;
       for &pkt_idx in waiting.get(..waiting_len).unwrap_or(&[]) {
         if let Some(&pkt) = sp.packets.get(pkt_idx) {
-          if is_late(pkt, now, loss_delay) {
+          if is_late(pkt, path_from, eff_now, loss_delay) {
             if let Some(slot) = sp.packets.get_mut(pkt_idx) {
               slot.flags |= FLAG_JUST_LOST;
             }
@@ -1095,11 +1260,18 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     #[cfg(not(feature = "simulation"))]
     let _ = time_threshold_lost;
     if any_lost {
-      self.settle_lost(now, space, end_idx, Some((ack, prev_largest)), &mut settle);
+      self.settle_lost(
+        eff_now,
+        space,
+        end_idx,
+        Some((ack, prev_largest)),
+        &mut settle,
+      );
     }
 
     // 6. Settle newly acknowledged records and grow the congestion window.
     if any_record_acked {
+      let path_from = self.space(space).path_from;
       for idx in 0..end_idx {
         let Some(&pkt) = self.space(space).packets.get(idx) else {
           break;
@@ -1108,6 +1280,14 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
           {
             let sp = self.space_mut(space);
             sp.settle_packet_items(pkt, Fate::Acked, &mut settle);
+            settle.packet(Settled {
+              space,
+              number: pkt.number,
+              at: pkt.at,
+              size: pkt.size,
+              path_probe: pkt.has(FLAG_PATH_PROBE),
+              fate: Fate::Acked,
+            });
             if let Some(slot) = sp.packets.get_mut(idx) {
               slot.items = 0;
               slot.flags = (slot.flags & !FLAG_JUST_ACKED) | FLAG_SETTLED;
@@ -1116,20 +1296,24 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
               sp.eliciting = sp.eliciting.saturating_sub(1);
             }
           }
-          if pkt.has(FLAG_IN_FLIGHT) && pkt.has(FLAG_CURRENT_PATH) {
+          if pkt.has(FLAG_IN_FLIGHT) && pkt.number >= path_from {
             let size = u64::from(pkt.size);
             self.in_flight = self.in_flight.saturating_sub(size);
             let used = self.most_in_flight.max(self.prev_most_in_flight);
             let window = self.congestion.window();
-            let underused = if window < self.congestion.ssthresh() {
-              window >= used.saturating_mul(2)
-            } else {
-              !(self.window_limited || self.prev_window_limited)
-            };
+            let paced_used = (self.paced || self.prev_paced) && !(self.dry || self.prev_dry);
+            let underused = !paced_used
+              && if window < self.congestion.ssthresh() {
+                window >= used.saturating_mul(2)
+              } else {
+                !(self.window_limited || self.prev_window_limited)
+              };
             if underused {
-              self.congestion.on_unused_ack(now);
+              self.congestion.on_unused_ack(eff_now);
             } else {
-              self.congestion.on_ack(size, pkt.at, now, self.smoothed_rtt);
+              self
+                .congestion
+                .on_ack(size, pkt.at, eff_now, self.smoothed_rtt);
             }
           }
         }
@@ -1289,8 +1473,9 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     space: Space,
     end_idx: usize,
     persistent_ack: Option<(&AckFrame<'_>, Option<u64>)>,
-    settle: &mut impl FnMut(T, Fate),
+    settle: &mut impl Settle<T>,
   ) {
+    let path_from = self.space(space).path_from;
     let mut persistent = false;
     if let (Some((ack, prev_largest)), Some(first_sample)) = (persistent_ack, self.first_rtt_sample)
     {
@@ -1320,7 +1505,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
         }
         if pkt.has(FLAG_JUST_LOST) {
           if pkt.has(FLAG_ELICITING)
-            && pkt.has(FLAG_CURRENT_PATH)
+            && pkt.number >= path_from
             && !pkt.has(FLAG_PATH_PROBE)
             && pkt.at > first_sample
           {
@@ -1355,6 +1540,14 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
         {
           let sp = self.space_mut(space);
           sp.settle_packet_items(pkt, Fate::Lost, settle);
+          settle.packet(Settled {
+            space,
+            number: pkt.number,
+            at: pkt.at,
+            size: pkt.size,
+            path_probe: pkt.has(FLAG_PATH_PROBE),
+            fate: Fate::Lost,
+          });
           if let Some(slot) = sp.packets.get_mut(idx) {
             slot.items = 0;
             slot.flags = (slot.flags & !FLAG_JUST_LOST) | FLAG_SETTLED;
@@ -1363,7 +1556,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
             sp.eliciting = sp.eliciting.saturating_sub(1);
           }
         }
-        if pkt.has(FLAG_IN_FLIGHT) && pkt.has(FLAG_CURRENT_PATH) {
+        if pkt.has(FLAG_IN_FLIGHT) && pkt.number >= path_from {
           self.in_flight = self.in_flight.saturating_sub(u64::from(pkt.size));
           if !pkt.has(FLAG_PATH_PROBE) {
             newest_lost_for_cc = Some(newest_lost_for_cc.map_or(pkt.at, |prev| prev.max(pkt.at)));
@@ -1466,7 +1659,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     &mut self,
     now: Time,
     view: &View,
-    mut settle: impl FnMut(T, Fate),
+    mut settle: impl Settle<T>,
   ) -> Owed {
     self.record_now(now);
     if let Some((due, space)) = self.earliest_loss() {
@@ -1488,7 +1681,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     {
       self.marks |= MARK_RECOVERY_PTO_FIRED;
     }
-    if self.ecn_capable && !self.ecn_validated && self.ecn_marked_on_path {
+    if self.ecn_capable && self.ecn_marked_on_path {
       self.ecn_pto_count = self.ecn_pto_count.saturating_add(1);
       if self.ecn_pto_count >= ECN_MAX_PTOS_WITHOUT_ACK {
         self.ecn_capable = false;
@@ -1521,7 +1714,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     }
   }
 
-  fn expire_loss_timer(&mut self, now: Time, space: Space, settle: &mut impl FnMut(T, Fate)) {
+  fn expire_loss_timer(&mut self, now: Time, space: Space, settle: &mut impl Settle<T>) {
     let Some(largest) = self.space(space).largest_acked else {
       self.space_mut(space).loss_at = None;
       return;
@@ -1532,6 +1725,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     let mut time_threshold_lost = false;
     let end_idx = {
       let sp = self.space_mut(space);
+      let path_from = sp.path_from;
       sp.loss_at = None;
       let end = sp.upper_bound(largest);
       for idx in 0..end {
@@ -1540,7 +1734,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
         };
         if !pkt.has(FLAG_SETTLED) {
           let by_pkt = largest >= pkt.number.saturating_add(PACKET_THRESHOLD);
-          let by_time = is_late(pkt, now, loss_delay);
+          let by_time = is_late(pkt, path_from, now, loss_delay);
           if by_pkt || by_time {
             if let Some(slot) = sp.packets.get_mut(idx) {
               slot.flags |= FLAG_JUST_LOST;
@@ -1574,7 +1768,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
   }
 
   /// Discards all in-flight state in `space`, settling items as [`Fate::Acked`].
-  pub(crate) fn discard(&mut self, space: Space, mut settle: impl FnMut(T, Fate)) {
+  pub(crate) fn discard(&mut self, space: Space, mut settle: impl Settle<T>) {
     let removed = self
       .space_mut(space)
       .clear_with_fate(Fate::Acked, &mut settle);
@@ -1597,7 +1791,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
   }
 
   /// Resets recovery state upon receiving a `Retry` packet (RFC 9002 §6.3).
-  pub(crate) fn retry(&mut self, mut settle: impl FnMut(T, Fate)) {
+  pub(crate) fn retry(&mut self, mut settle: impl Settle<T>) {
     #[cfg(feature = "simulation")]
     {
       self.marks |= MARK_RECOVERY_RETRY_RESET;
@@ -1605,6 +1799,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     for space in Space::ALL {
       let sp = self.space_mut(space);
       let _ = sp.clear_with_fate(Fate::Lost, &mut settle);
+      sp.path_from = sp.next;
       sp.largest_acked = None;
       sp.discarded = false;
     }
@@ -1613,31 +1808,89 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     self.reset_path_state();
   }
 
-  /// Starts a new network path while retaining older records for item
-  /// settlement only.
-  pub(crate) fn new_path(&mut self) {
+  fn retire_current_path(&mut self) {
     #[cfg(feature = "simulation")]
     {
       self.marks |= MARK_RECOVERY_NEW_PATH_RESET;
+      self.marks |= self.congestion.take_marks();
     }
-    let old_pto = self.base_pto().saturating_add(self.peer_max_ack_delay);
+    let old_pto = self.probe_timeout();
     let until = self
       .last_now
       .unwrap_or(Time::from_nanos(0))
       .saturating_add(old_pto.saturating_mul(3));
     self.old_path_until = Some(self.old_path_until.map_or(until, |prev| prev.max(until)));
     for sp in &mut self.spaces {
-      for idx in 0..sp.packets.len() {
-        if let Some(slot) = sp.packets.get_mut(idx) {
-          slot.flags &= !FLAG_CURRENT_PATH;
-        }
-      }
+      sp.path_from = sp.next;
       sp.quiet = None;
       if sp.loss_at.is_some() {
         sp.loss_at = self.last_now;
       }
     }
+  }
+
+  /// Starts a new network path while retaining older records for item
+  /// settlement only, returning the saved [`PathState`] of the path being left.
+  pub(crate) fn new_path(&mut self) -> PathState {
+    #[cfg(feature = "simulation")]
+    let mut saved_congestion = self.congestion;
+    #[cfg(feature = "simulation")]
+    let _ = saved_congestion.take_marks();
+    #[cfg(not(feature = "simulation"))]
+    let saved_congestion = self.congestion;
+
+    let saved = PathState {
+      has_rtt_sample: self.has_rtt_sample,
+      first_rtt_sample: self.first_rtt_sample,
+      latest_rtt: self.latest_rtt,
+      min_rtt: self.min_rtt,
+      smoothed_rtt: self.smoothed_rtt,
+      rtt_var: self.rtt_var,
+      peer_max_ack_delay: self.peer_max_ack_delay,
+      ecn_capable: self.ecn_capable,
+      ecn_validated: self.ecn_validated,
+      congestion: saved_congestion,
+      pace: self.pace,
+    };
+    self.retire_current_path();
     self.reset_path_state();
+    saved
+  }
+
+  /// Switches back to a previously saved [`PathState`], retiring all in-flight
+  /// records of the path being left and keeping the current datagram size until
+  /// [`set_datagram`](Self::set_datagram) updates it.
+  pub(crate) fn restore_path(&mut self, now: Time, state: PathState) {
+    self.record_now(now);
+    self.retire_current_path();
+    self.in_flight = 0;
+    self.round_start = None;
+    self.most_in_flight = 0;
+    self.prev_most_in_flight = 0;
+    self.window_limited = false;
+    self.prev_window_limited = false;
+    self.paced = false;
+    self.prev_paced = false;
+    self.dry = false;
+    self.prev_dry = false;
+    self.has_sent = true;
+    self.pto_count = 0;
+    let data_next = self.space(Space::Data).next;
+    self.quiet_marks.clear_from(data_next);
+
+    self.has_rtt_sample = state.has_rtt_sample;
+    self.first_rtt_sample = state.first_rtt_sample;
+    self.latest_rtt = state.latest_rtt;
+    self.min_rtt = state.min_rtt;
+    self.smoothed_rtt = state.smoothed_rtt;
+    self.rtt_var = state.rtt_var;
+    self.ecn_capable = state.ecn_capable;
+    self.ecn_validated = state.ecn_validated;
+    self.ecn_marked_on_path = false;
+    self.ecn_pto_count = 0;
+    self.congestion = state.congestion;
+    self.congestion.set_datagram(self.datagram, false);
+    self.pace = state.pace;
   }
 
   /// Verifies all internal invariants of `Recovery` against live state.
@@ -1687,6 +1940,11 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
           "recovery: pending_items exceeds item ring length",
         ));
       }
+      if sp.path_from > sp.next {
+        return Err(Broken::new(
+          "recovery: path_from exceeds next packet number",
+        ));
+      }
       if sp.largest_acked.is_some_and(|la| la >= sp.next) {
         return Err(Broken::new("recovery: largest_acked >= next packet number"));
       }
@@ -1714,7 +1972,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
           if pkt.has(FLAG_ELICITING) {
             computed_eliciting = computed_eliciting.saturating_add(1);
           }
-          if pkt.has(FLAG_IN_FLIGHT) && pkt.has(FLAG_CURRENT_PATH) {
+          if pkt.has(FLAG_IN_FLIGHT) && pkt.number >= sp.path_from {
             computed_in_flight = computed_in_flight.saturating_add(u64::from(pkt.size));
           }
           if pkt.items > 0 {
@@ -1761,6 +2019,10 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     h.write_u64(self.prev_most_in_flight);
     h.write_bool(self.window_limited);
     h.write_bool(self.prev_window_limited);
+    h.write_bool(self.paced);
+    h.write_bool(self.prev_paced);
+    h.write_bool(self.dry);
+    h.write_bool(self.prev_dry);
     h.write_bool(self.has_sent);
     h.write_bool(self.has_rtt_sample);
     h.write_opt_time(self.first_rtt_sample);
@@ -1812,6 +2074,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       h.write_u32(sp.pending_first);
       h.write_u8(sp.pending_items);
       h.write_u64(sp.next);
+      h.write_u64(sp.path_from);
       h.write_opt_u64(sp.largest_acked);
       h.write_opt_time(sp.last_eliciting);
       h.write_opt_time(sp.loss_at);
@@ -1855,6 +2118,7 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
       sp.pending_first = 0;
       sp.pending_items = 0;
       sp.next = 0;
+      sp.path_from = 0;
       sp.largest_acked = None;
       sp.last_eliciting = None;
       sp.loss_at = None;
@@ -1875,13 +2139,28 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     }
     self.reset_path_state();
   }
+
+  /// Advances `space`'s starting packet number (and optional `largest_acked`)
+  /// on an idle tracker so benchmark loops never cross varint or packet-number
+  /// width boundaries mid-run.
+  #[cfg(feature = "__bench")]
+  pub(crate) fn set_next_pn_for_bench(
+    &mut self,
+    space: Space,
+    next: u64,
+    largest_acked: Option<u64>,
+  ) {
+    let sp = self.space_mut(space);
+    sp.next = next;
+    sp.largest_acked = largest_acked.filter(|&la| la < next);
+  }
 }
 
 /// A packet of a path that was left is not waited for: the round trip of this path says nothing
 /// about it.
 #[inline]
-fn is_late(pkt: Packet, now: Time, loss_delay: Duration) -> bool {
-  !pkt.has(FLAG_CURRENT_PATH) || now.since(pkt.at) >= loss_delay
+fn is_late(pkt: Packet, path_from: u64, now: Time, loss_delay: Duration) -> bool {
+  pkt.number < path_from || now.since(pkt.at) >= loss_delay
 }
 
 #[inline]

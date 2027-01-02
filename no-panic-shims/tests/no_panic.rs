@@ -42,14 +42,16 @@ use stormpetrel_proto::{
   TransportParameters, TruncatedDetail, VERSION_1, VersionNegotiationHeader,
   frame::{ack_encoded_len, decode_frame, decode_payload, encode_ack},
   no_panic_internals::{
-    NoPanicAttempts, NoPanicEnd, NoPanicIds, NoPanicKeys, NoPanicMtu, NoPanicNobody, NoPanicPaths,
-    NoPanicRecovery, NoPanicStreams, NoPanicTable, NoPanicTwoPeriods, RESET_CHANCE,
-    attempts_judge_and_refuse, attempts_packet_ops, end_packet_ops, ids_packet_ops, keys_move_on,
-    keys_open, keys_seal, mtu_packet_ops, nobody_answer, nobody_destination, params_config_keeps,
-    params_peers, params_remembered, paths_packet_ops, received_insert_and_write,
-    recovery_handle_ack, recovery_handle_deadline, recovery_lifecycle_ops, recovery_sent,
-    reset_write_and_find, retry_write_and_check, streams_receive, streams_settle,
-    streams_write_control, streams_write_octets, table_packet_ops, token_read, token_write,
+    NoPanicAttempts, NoPanicEnd, NoPanicIds, NoPanicKeys, NoPanicMtu, NoPanicNobody,
+    NoPanicPackets, NoPanicPaths, NoPanicRecovery, NoPanicStreams, NoPanicTable, NoPanicTwoPeriods,
+    RESET_CHANCE, attempts_judge_and_refuse, attempts_packet_ops, end_packet_ops, ids_packet_ops,
+    keys_move_on, keys_open, keys_seal, mtu_packet_ops, nobody_answer, nobody_destination,
+    packets_act_ack, packets_act_frame, packets_build_and_seal, packets_next, packets_note,
+    packets_open, params_config_keeps, params_peers, params_remembered, paths_packet_ops,
+    received_insert_and_write, recovery_handle_ack, recovery_handle_deadline,
+    recovery_lifecycle_ops, recovery_restore_path, recovery_sent, reset_write_and_find,
+    retry_write_and_check, streams_receive, streams_settle, streams_write_control,
+    streams_write_octets, table_packet_ops, token_read, token_write,
   },
   packet::{decode_datagram, decode_packet, decode_unprotected_long, decode_unprotected_short},
   packet_number, transport_params, varint,
@@ -748,6 +750,13 @@ no_panic_shim! {
   }
 }
 
+no_panic_shim! {
+  /// Shim over `Recovery::new_path`, `PathState::probe_timeout`, and `Recovery::restore_path`.
+  fn shim_recovery_restore_path(rec: &mut NoPanicRecovery, now_ns: u64) -> u64 {
+    recovery_restore_path(rec, now_ns)
+  }
+}
+
 #[test]
 fn recovery_and_received_are_panic_free() {
   assert!(
@@ -768,7 +777,7 @@ fn recovery_and_received_are_panic_free() {
       black_box(10_000_000),
       black_box(0),
       black_box(1),
-      black_box(0b011),
+      black_box(0b01_101_011),
       black_box(64),
       black_box(out.as_mut_slice()),
     ) > 0
@@ -834,15 +843,18 @@ fn recovery_and_received_are_panic_free() {
       black_box(true),
     ) > 0
   );
-  assert!(
-    shim_recovery_lifecycle(
-      black_box(&mut rec),
-      black_box(2),
-      black_box(1_452),
-      black_box(25),
-      black_box(0),
-    ) > 0
-  );
+  for mode in [0u8, 3] {
+    assert!(
+      shim_recovery_lifecycle(
+        black_box(&mut rec),
+        black_box(2),
+        black_box(1_452),
+        black_box(25),
+        black_box(mode),
+      ) > 0
+    );
+  }
+  assert!(shim_recovery_restore_path(black_box(&mut rec), black_box(50_000_000)) > 0);
 }
 
 // ── streams, flow control & datagrams ────────────────────────────────────────
@@ -1618,6 +1630,138 @@ fn nobody_is_panic_free() {
       black_box([].as_mut_slice()),
     ),
     0
+  );
+}
+
+no_panic_shim! {
+  /// Shim over non-allocating `Packets::{begin, pad, seal}` and setters.
+  fn shim_packets_build_and_seal(
+    p: &mut NoPanicPackets,
+    now_ns: u64,
+    mode: u8,
+    out: &mut [u8],
+  ) -> usize {
+    packets_build_and_seal(p, now_ns, mode, out)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Packets::next`.
+  fn shim_packets_next(p: &NoPanicPackets, rest: &[u8]) -> usize {
+    packets_next(p, rest)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Packets::open`.
+  fn shim_packets_open(
+    p: &mut NoPanicPackets,
+    now_ns: u64,
+    kind_bits: u8,
+    number_at: usize,
+    packet: &mut [u8],
+  ) -> usize {
+    packets_open(p, now_ns, kind_bits, number_at, packet)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Packets::act_ack`.
+  fn shim_packets_act_ack(
+    p: &mut NoPanicPackets,
+    now_ns: u64,
+    kind_bits: u8,
+    number: u64,
+    generation: u64,
+    frame_bytes: &[u8],
+  ) -> usize {
+    packets_act_ack(p, now_ns, kind_bits, number, generation, frame_bytes)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Packets::act_frame`.
+  fn shim_packets_act_frame(
+    p: &mut NoPanicPackets,
+    now_ns: u64,
+    kind_bits: u8,
+    number: u64,
+    generation: u64,
+    frame_bytes: &[u8],
+  ) -> usize {
+    packets_act_frame(p, now_ns, kind_bits, number, generation, frame_bytes)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Packets::note`.
+  fn shim_packets_note(
+    p: &mut NoPanicPackets,
+    now_ns: u64,
+    kind_bits: u8,
+    number: u64,
+    asks: bool,
+    ecn_bits: u8,
+  ) -> usize {
+    packets_note(p, now_ns, kind_bits, number, asks, ecn_bits)
+  }
+}
+
+#[test]
+fn packets_hot_paths_are_panic_free() {
+  let mut p = NoPanicPackets::new(true).expect("pre-reserved NoPanicPackets");
+  let mut out = [0u8; 1_200];
+  assert!(
+    shim_packets_build_and_seal(
+      black_box(&mut p),
+      black_box(1_000_000),
+      black_box(0x23),
+      black_box(out.as_mut_slice()),
+    ) > 0
+  );
+  assert!(shim_packets_next(black_box(&p), black_box(out.as_slice())) > 0);
+  assert!(
+    shim_packets_open(
+      black_box(&mut p),
+      black_box(2_000_000),
+      black_box(3),
+      black_box(9),
+      black_box(out.as_mut_slice()),
+    ) > 0
+  );
+  let ack_wire: &[u8] = &[0x02, 0x00, 0x00, 0x00, 0x00];
+  assert!(
+    shim_packets_act_ack(
+      black_box(&mut p),
+      black_box(2_000_000),
+      black_box(7),
+      black_box(0),
+      black_box(0),
+      black_box(ack_wire),
+    ) > 0
+  );
+  let mut sf_buf = [0u8; 64];
+  let sf = Frame::Stream(StreamFrame::new(1, 0, b"hi", false).expect("stream frame"));
+  let sf_len = sf.encode(&mut sf_buf).expect("encode stream frame");
+  assert!(
+    shim_packets_act_frame(
+      black_box(&mut p),
+      black_box(2_000_000),
+      black_box(7),
+      black_box(0),
+      black_box(0),
+      black_box(&sf_buf[..sf_len]),
+    ) > 0
+  );
+  assert!(
+    shim_packets_note(
+      black_box(&mut p),
+      black_box(2_000_000),
+      black_box(3),
+      black_box(0),
+      black_box(true),
+      black_box(0),
+    ) > 0
   );
 }
 

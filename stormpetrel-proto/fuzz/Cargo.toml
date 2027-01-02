@@ -74,5 +74,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "packet"
+path = "fuzz_targets/packet.rs"
+test = false
+doc = false
+bench = false
+
 # Standalone: not a member of the stormpetrel workspace.
 [workspace]

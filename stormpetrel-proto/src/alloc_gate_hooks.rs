@@ -10,6 +10,11 @@ use std::alloc::{Allocator, Global};
 
 use crate::{
   cid::ConnectionId,
+  connection::{
+    build::{Ask, Why},
+    item::{Control, Item as ConnItem},
+    packet::{Arrived, Packets},
+  },
   error::TransportError,
   frame::{
     AckRange, CryptoFrame, EcnCounts, Frame, ResetStreamFrame, StreamDir, StreamFrame,
@@ -26,10 +31,10 @@ use crate::{
     write_token,
   },
   limits::{CongestionAlgorithm, Limits},
-  packet::{PacketType, ProtectedPacket, ShortHeader, decode_packet},
+  packet::{PacketType, ProtectedPacket, ShortHeader, VERSION_1, decode_packet},
   packet_number,
   received::{EcnCodepoint, Received, Space},
-  recovery::{Fate, Recovery, Sent, View},
+  recovery::{Fate, Recovery, Sent, Settled, View},
   stream::{
     Needed, Streams,
     types::{Item, Level, PeerLimits, StreamId, WhenFull},
@@ -77,7 +82,7 @@ pub fn exercise_q2_in<A: Allocator + Clone>(alloc: A) -> Result<usize, &'static 
       return Err("Received::check failed during arena gate");
     }
     if rx.should_ack(t)
-      && let Some((written, largest)) = rx.write(t, ack_buf.len(), &mut ack_buf)
+      && let Some((written, largest)) = rx.write(t, ack_buf.len(), 0, &mut ack_buf)
     {
       if written == 0 {
         return Err("Received::write wrote 0 bytes");
@@ -92,6 +97,77 @@ pub fn exercise_q2_in<A: Allocator + Clone>(alloc: A) -> Result<usize, &'static 
   }
 
   Ok(bound)
+}
+
+/// Exercises full 16-octet-item recovery rings across all three spaces over
+/// `alloc`, returning `(recovery_bound_16, recovery_bound_12, max_memory)`.
+pub fn exercise_16b_full_rings_in<A: Allocator + Clone>(
+  alloc: A,
+) -> Result<(usize, usize, usize), &'static str> {
+  let limits = Limits::new()
+    .with_max_packets_in_flight(64)
+    .with_max_items(256);
+  let bound_16 = limits.recovery_memory::<[u8; 16]>().octets();
+  let bound_12 = limits.recovery_memory::<Item>().octets();
+  let max_mem = limits.max_memory::<[usize; 4]>().octets();
+
+  let mut rec = Recovery::<[u8; 16], A>::with_reserved(true, limits, alloc)
+    .map_err(|_| "with_reserved failed for 16-octet item rings")?;
+
+  for space in Space::ALL {
+    let pkt_cap = if space == Space::Data {
+      limits.max_packets_in_flight()
+    } else {
+      limits.handshake_packet_cap()
+    };
+    let item_cap = if space == Space::Data {
+      limits.data_item_cap()
+    } else {
+      limits.handshake_item_cap()
+    };
+    let per_pkt = (item_cap.checked_div(pkt_cap).unwrap_or(1)).min(255);
+    for idx in 0..pkt_cap {
+      for k in 0..per_pkt {
+        let payload = [
+          (idx & 0xff) as u8,
+          (k & 0xff) as u8,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+        ];
+        if !rec.item(space, payload) {
+          return Err("full-ring item reservation failed unexpectedly");
+        }
+      }
+      let _ = rec.sent(
+        Time::from_nanos((idx as u64).saturating_mul(MS)),
+        space,
+        Sent {
+          size: 1_200,
+          eliciting: true,
+          padded: false,
+          ecn: false,
+          path_probe: false,
+        },
+      );
+    }
+  }
+  #[cfg(feature = "simulation")]
+  if rec.check().is_err() {
+    return Err("Recovery::check failed on full 16-octet item rings");
+  }
+  Ok((bound_16, bound_12, max_mem))
 }
 
 /// Runs a full Q3 stream, CRYPTO, flow-control, retransmission, and datagram
@@ -693,5 +769,115 @@ pub fn exercise_streams_rest_lifecycle(mut sample: impl FnMut(usize)) -> Result<
   sample(6);
   drop(reserved);
   sample(7);
+  Ok(())
+}
+
+struct GateControl;
+
+impl Control for GateControl {
+  fn front(&self, _kind: PacketType, _room: usize) -> Option<(ConnItem, Frame<'_>)> {
+    None
+  }
+
+  fn written(&mut self, _kind: PacketType) {}
+
+  fn settled(&mut self, _item: ConnItem, _fate: Fate) {}
+
+  fn packet(&mut self, _packet: Settled) {}
+}
+
+/// Exercises `Receipts`'s on-demand early `Block<Received>` lifecycle using the
+/// global allocator so a counting global allocator can verify that:
+/// 1. Construction allocates 0 bytes for early `Received`.
+/// 2. The first Initial/Handshake packet allocates the 2-slot early block.
+/// 3. `end_level(Handshake)` frees the entire early block back to 0 live bytes.
+/// 4. Post-handshake queries (`ack_deadline`, `should_ack`, `rides`, `build`)
+///    stay at 0 bytes and never re-allocate it.
+pub fn exercise_no_received_behind_the_handshake(
+  mut observe: impl FnMut(&'static str),
+) -> Result<(), &'static str> {
+  let limits = Limits::new();
+  let mut p: Packets<Hollow, &'static [u8]> =
+    Packets::new_in(true, limits, VERSION_1, 8, None, std::alloc::Global);
+  observe("after_new");
+
+  // Read and note one Initial PING packet -> allocates the 2-slot early block.
+  let init_reading = p
+    .read(PacketType::Initial, &[0x01])
+    .map_err(|_| "initial read failed")?;
+  if !init_reading.asks {
+    return Err("PING must be ack-eliciting");
+  }
+  let t1 = Time::from_nanos(MS);
+  p.note(
+    &Arrived {
+      at: t1,
+      now: t1,
+      kind: PacketType::Initial,
+      number: 0,
+      generation: 0,
+      is_confirmed: false,
+    },
+    true,
+    EcnCodepoint::NotEct,
+  );
+  observe("after_initial");
+
+  // Read and note one Handshake PING packet -> reuses existing 2-slot early block.
+  let hs_reading = p
+    .read(PacketType::Handshake, &[0x01])
+    .map_err(|_| "handshake read failed")?;
+  if !hs_reading.asks {
+    return Err("handshake PING must be ack-eliciting");
+  }
+  let t2 = Time::from_nanos(TWO_MS);
+  p.note(
+    &Arrived {
+      at: t2,
+      now: t2,
+      kind: PacketType::Handshake,
+      number: 0,
+      generation: 0,
+      is_confirmed: false,
+    },
+    true,
+    EcnCodepoint::NotEct,
+  );
+  observe("after_handshake");
+
+  let mut ctrl = GateControl;
+  p.end_level(PacketType::Initial, &mut ctrl);
+  observe("after_end_initial");
+
+  p.end_level(PacketType::Handshake, &mut ctrl);
+  observe("after_end_handshake");
+
+  // Queries on discarded early spaces must answer cleanly with 0 allocations.
+  if p.received().should_ack(Space::Initial, t2)
+    || p.received().should_ack(Space::Handshake, t2)
+    || p.received().rides(Space::Initial)
+    || p.received().rides(Space::Handshake)
+    || p.received().ack_deadline(Space::Initial).is_some()
+    || p.received().ack_deadline(Space::Handshake).is_some()
+  {
+    return Err("early space still active after end_level(Handshake)");
+  }
+  let ask = Ask {
+    kind: PacketType::Handshake,
+    to: ConnectionId::EMPTY,
+    from: ConnectionId::EMPTY,
+    token: &[],
+    why: Why::AckAlone,
+    purpose: Purpose::Traffic,
+    path_probe: false,
+    is_confirmed: true,
+    spin: false,
+    must_pad: false,
+  };
+  let mut out = [0u8; 256];
+  if p.build(t2, &ask, &mut ctrl, &mut out, 0).is_some() {
+    return Err("discarded handshake space should not emit an ACK");
+  }
+  observe("after_queries");
   Ok(())
 }

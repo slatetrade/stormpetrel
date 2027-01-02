@@ -271,7 +271,7 @@ impl Sim {
     let ack = if side.rx[sp.index()].should_ack(now) {
       let mut buf = [0u8; 256];
       side.rx[sp.index()]
-        .write(now, 256, &mut buf)
+        .write(now, 256, 0, &mut buf)
         .map(|(len, _)| buf[..len].to_vec())
     } else {
       None

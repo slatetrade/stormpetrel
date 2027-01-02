@@ -6,11 +6,12 @@
 //! | Family | Rows | What one region does |
 //! |---|---|---|
 //! | wire | `quic_long_header`, `quic_short_header`, `quic_coalesced_3`, `quic_packet_read`, `quic_packet_write`, `quic_params_read`, `quic_params_write`, `quic_stream_frame`, `quic_ack_1`, `quic_ack_8`, `quic_ack_64` | packet header, coalesced datagram, full packet, transport parameter, STREAM, and ACK hot paths |
-//! | recovery | `quic_recovery_ack_1000`, `quic_recovery_full_ring_1000`, `quic_received_in_order` | 1,000-packet ACK/loss sweep, full-ring churn at bound, and in-order ACK generation |
+//! | recovery | `quic_recovery_ack_1000`, `quic_recovery_full_ring_1000`, `quic_recovery_new_path`, `quic_received_in_order`, `quic_received_encoded_len` | 1,000-packet ACK/loss sweep, full-ring churn at bound, full-ring path move, in-order ACK generation, and ACK length sizing |
 //! | streams | `quic_stream_in_order_take`, `quic_stream_gap_64k`, `quic_stream_send_1m_in_order`, `quic_stream_send_1m_reverse_ack` | stream reassembly and 1 MiB chunked send/ack hot paths |
 //! | keys | `quic_seal_1200`, `quic_open_1200` | 1-RTT packets of 1,200 octets sealed and opened, without the cryptography |
-//! | connection | `quic_ids_rotate_1000` | connection ID issuance, peer rotation, and retirement |
-//! | connection | `quic_end_opened_sent_1000` | connection end opened/sent/deadline updates |
+//! | connection | `quic_ids_rotate_1000`, `quic_end_opened_sent_1000`, `quic_paths_came_1000`, `quic_mtu_acked_1000` | connection ID rotation, end updates, path lookup, and MTU ACK accounting |
+//! | endpoint | `quic_table_find_1000`, `quic_table_open_close_1000`, `quic_attempt_begin_take_1000`, `quic_nobody_reset_1000`, `quic_destination_1000` | endpoint lookup, attempts, and stranger handling |
+//! | packet | `quic_packet_send_1000`, `quic_packet_receive_1000`, `quic_packet_ack_alone_1000`, `quic_packet_small_frames_1000` | full packet assembly, receive, ACK-only, and multi-frame packet hot paths |
 
 #![allow(dead_code)]
 
@@ -34,14 +35,10 @@ pub enum Family {
   Keys,
   /// Connection state machine hot paths.
   Connection,
-  /// Endpoint lookup and admission state machines.
-  Endpoint,
-  /// Endpoint lookup and admission state machines.
-  Endpoint,
-  /// Connection state machines.
-  Connection,
   /// Endpoint lookup, stranger handling, and admission state machines.
   Endpoint,
+  /// Single-packet assembly and receive coordination across levels, recovery, receipts, and streams.
+  Packet,
 }
 
 impl Family {
@@ -54,9 +51,7 @@ impl Family {
       Self::Keys => "keys",
       Self::Connection => "connection",
       Self::Endpoint => "endpoint",
-      Self::Endpoint => "endpoint",
-      Self::Connection => "connection",
-      Self::Endpoint => "endpoint",
+      Self::Packet => "packet",
     }
   }
 }
@@ -164,11 +159,25 @@ pub const WORKLOADS: &[Workload] = &[
     run: quic::recovery_full_ring_1000,
   },
   Workload {
+    name: "quic_recovery_new_path",
+    family: Family::Recovery,
+    lo: 32,
+    hi: 64,
+    run: quic::recovery_new_path,
+  },
+  Workload {
     name: "quic_received_in_order",
     family: Family::Recovery,
     lo: 32,
     hi: 64,
     run: quic::received_in_order,
+  },
+  Workload {
+    name: "quic_received_encoded_len",
+    family: Family::Recovery,
+    lo: 32,
+    hi: 64,
+    run: quic::received_encoded_len,
   },
   Workload {
     name: "quic_stream_in_order_take",
@@ -274,6 +283,34 @@ pub const WORKLOADS: &[Workload] = &[
     lo: 500,
     hi: 1_000,
     run: quic::destination_1000,
+  },
+  Workload {
+    name: "quic_packet_send_1000",
+    family: Family::Packet,
+    lo: 500,
+    hi: 1_000,
+    run: quic::packet_send_1000,
+  },
+  Workload {
+    name: "quic_packet_receive_1000",
+    family: Family::Packet,
+    lo: 500,
+    hi: 1_000,
+    run: quic::packet_receive_1000,
+  },
+  Workload {
+    name: "quic_packet_ack_alone_1000",
+    family: Family::Packet,
+    lo: 500,
+    hi: 1_000,
+    run: quic::packet_ack_alone_1000,
+  },
+  Workload {
+    name: "quic_packet_small_frames_1000",
+    family: Family::Packet,
+    lo: 500,
+    hi: 1_000,
+    run: quic::packet_small_frames_1000,
   },
 ];
 

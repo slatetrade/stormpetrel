@@ -8,7 +8,10 @@ pub(crate) mod mtu;
 pub(crate) mod paths;
 
 cfg_heap! {
+  pub(crate) mod build;
   pub(crate) mod config;
+  pub(crate) mod item;
+  pub(crate) mod packet;
   pub(crate) mod parameters;
 }
 

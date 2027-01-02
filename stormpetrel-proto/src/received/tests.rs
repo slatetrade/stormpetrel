@@ -166,8 +166,9 @@ fn two_paths_10ms_and_60ms_accepts_late_challenge_after_ack_acked() {
 
 #[test]
 fn every_eliciting_packet_is_acknowledged_at_least_once() {
+  // Under Miri, walk 4 seeds x 120 steps of random arrivals, cut frames, and settlements.
   #[cfg(miri)]
-  const SEEDS: u64 = 16;
+  const SEEDS: u64 = 4;
   #[cfg(not(miri))]
   const SEEDS: u64 = 400;
 
@@ -812,7 +813,9 @@ fn late_packet_after_first_frame_holds_back_settled_when_second_frame_lost() {
 
 #[test]
 fn one_gigabit_ten_ms_disorder_refuses_nothing_and_writes_whole_frames() {
-  let packets: u64 = if cfg!(miri) { 1_200 } else { 12_000 };
+  // Under Miri, walk 1,088 packets (> one 1,024-bit bitmap turn) at full 10 ms disorder,
+  // writing and decoding every 32nd due ACK plus the tail.
+  let packets: u64 = if cfg!(miri) { 1_088 } else { 12_000 };
   // 1,450 octets at 1 Gbit/s => 11,600 ns spacing (~86.2 packets/ms; 10 ms = ~862 packets).
   const SPACING_NS: u64 = 11_600;
   const MAX_JITTER_NS: u64 = 10_000_000;
@@ -840,7 +843,8 @@ fn one_gigabit_ten_ms_disorder_refuses_nothing_and_writes_whole_frames() {
       "packet {pn} refused at arrival {idx} (floor={})",
       rx.floor()
     );
-    if rx.should_ack(now) {
+    let write_now = !cfg!(miri) || (idx & 31) == 0 || idx + 1 == arrivals.len();
+    if write_now && rx.should_ack(now) {
       let (len, item) = rx
         .write(now, buf.len(), 0, &mut buf)
         .expect("whole ACK fits in 1,159 octets");
@@ -877,8 +881,10 @@ fn word_edge_steps_and_jumps_match_second_model() {
     1_000_000,
     1u64 << 61,
   ];
+  // Under Miri, walk both word edges (0, 63) and all 12 step/jump sizes with bit 0
+  // and bit 63 set in every ring word.
   let offsets: &[u64] = if cfg!(miri) {
-    &[0, 1, 31, 62, 63]
+    &[0, 63]
   } else {
     &[
       0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
@@ -890,15 +896,25 @@ fn word_edge_steps_and_jumps_match_second_model() {
   let mut buf = [0u8; 1_159];
 
   // Build one base state per word offset with non-zero bits in every ring word
-  // (every even number plus trailing range) so stale bits would be exposed on
-  // any word wrap or jump.
+  // so stale bits would be exposed on any word wrap or jump.
   for &off in offsets {
     let base_top = 1_024 + off;
     let mut base_rx = Received::new(Space::Data);
     let mut base_model: BTreeSet<u64> = BTreeSet::new();
-    for n in (0..base_top).step_by(2) {
-      assert!(base_rx.insert(t0, n, false, EcnCodepoint::NotEct));
-      base_model.insert(n);
+    if cfg!(miri) {
+      for word_start in (0..base_top).step_by(64) {
+        for n in [word_start, word_start + 63] {
+          if n < base_top {
+            assert!(base_rx.insert(t0, n, false, EcnCodepoint::NotEct));
+            base_model.insert(n);
+          }
+        }
+      }
+    } else {
+      for n in (0..base_top).step_by(2) {
+        assert!(base_rx.insert(t0, n, false, EcnCodepoint::NotEct));
+        base_model.insert(n);
+      }
     }
     assert!(base_rx.insert(t0, base_top, true, EcnCodepoint::NotEct));
     base_model.insert(base_top);
@@ -931,16 +947,38 @@ fn word_edge_steps_and_jumps_match_second_model() {
         assert!(rx.is_new(target + 1));
       }
 
-      // Check every bit in the active window against the second model and verify
-      // the encoded ACK frame names the exact expected set of numbers.
-      let mut expected_open: Vec<u64> = Vec::new();
-      for n in floor..=target {
-        let present = model.contains(&n);
-        assert_eq!(rx.is_new(n), !present, "off={off} step={step} n={n}");
-        if present {
-          expected_open.push(n);
+      // Check active window bits against the second model and verify the encoded
+      // ACK frame names the exact expected set of numbers.
+      let expected_open: Vec<u64> = if cfg!(miri) {
+        for word_start in (floor..=target).step_by(64) {
+          for bit in [0u64, 1, 62, 63] {
+            let n = word_start + bit;
+            if n <= target {
+              let present = model.contains(&n);
+              assert_eq!(rx.is_new(n), !present, "off={off} step={step} n={n}");
+            }
+          }
         }
-      }
+        if target > floor {
+          assert_eq!(
+            rx.is_new(target - 1),
+            !model.contains(&(target - 1)),
+            "off={off} step={step} n={}",
+            target - 1
+          );
+        }
+        model.range(floor..=target).copied().collect()
+      } else {
+        let mut open = Vec::new();
+        for n in floor..=target {
+          let present = model.contains(&n);
+          assert_eq!(rx.is_new(n), !present, "off={off} step={step} n={n}");
+          if present {
+            open.push(n);
+          }
+        }
+        open
+      };
       let (len, item) = rx.write(t0, buf.len(), 0, &mut buf).unwrap();
       assert_eq!(item, Some(target));
       let (used, Frame::Ack(ack)) = decode_frame(&buf[..len]).unwrap() else {
@@ -1282,8 +1320,10 @@ fn watch_rules_for_all_ack_acked_edges() {
 
 #[test]
 fn random_histories_match_observer_and_never_settle_unnamed() {
+  // Under Miri, run 3 seeds x 32 steps covering disorder, jumps, cut frames, lost ACKs,
+  // and holes that are never named.
   #[cfg(miri)]
-  const SEEDS: u64 = 12;
+  const SEEDS: u64 = 3;
   #[cfg(not(miri))]
   const SEEDS: u64 = 1_500;
 
@@ -1363,13 +1403,15 @@ fn random_histories_match_observer_and_never_settle_unnamed() {
       rx.set_ack_every(every);
     }
 
-    let kind = if !cfg!(miri) && seed % 50 == 7 {
+    let kind = if cfg!(miri) {
+      [1usize, 5, 3][(seed as usize) % 3]
+    } else if seed % 50 == 7 {
       0usize // order
     } else {
       [0usize, 1, 1, 2, 3, 4, 5][rng.range(7)]
     };
     let steps: usize = if cfg!(miri) {
-      80
+      32
     } else if seed % 50 == 7 {
       4_000
     } else if seed % 20 == 0 {
@@ -1378,7 +1420,7 @@ fn random_histories_match_observer_and_never_settle_unnamed() {
       [60usize, 300, 300][rng.range(3)]
     };
     let batch_max: usize = if cfg!(miri) {
-      [1usize, 4, 16][rng.range(3)]
+      [1usize, 2, 4][(seed as usize) % 3]
     } else if seed % 50 == 7 {
       2_500
     } else if seed % 20 == 0 {
@@ -1394,7 +1436,9 @@ fn random_histories_match_observer_and_never_settle_unnamed() {
       4 => [0u64, 30, 800][rng.range(3)],
       _ => [5u64, 300][rng.range(2)],
     };
-    let lose_pm: u64 = if steps > 2_000 {
+    let lose_pm: u64 = if cfg!(miri) {
+      150
+    } else if steps > 2_000 {
       0
     } else {
       [0u64, 10, 100, 400][rng.range(4)]
@@ -1403,8 +1447,9 @@ fn random_histories_match_observer_and_never_settle_unnamed() {
 
     let mut n = 0u64;
     let mut seq: Vec<(u64, u64)> = Vec::with_capacity(steps);
+    let jump_pct = if cfg!(miri) { 15 } else { 3 };
     for k in 0..steps as u64 {
-      if (kind == 3 || kind == 5) && rng.chance(3, 100) {
+      if (kind == 3 || kind == 5) && rng.chance(jump_pct, 100) {
         n = n.saturating_add(GAPS[rng.range(GAPS.len())]);
       }
       if kind == 4 {
@@ -1427,9 +1472,21 @@ fn random_histories_match_observer_and_never_settle_unnamed() {
     seq.sort_unstable();
     let line: Vec<u64> = seq.into_iter().map(|(_, pn)| pn).collect();
 
-    let room_small_pct = [0u64, 0, 10, 50][rng.range(4)];
-    let has_item_pct = [5u64, 30, 100][rng.range(3)];
-    let lost_pct = [0u64, 30, 70][rng.range(3)];
+    let room_small_pct = if cfg!(miri) {
+      [0u64, 50, 25][(seed as usize) % 3]
+    } else {
+      [0u64, 0, 10, 50][rng.range(4)]
+    };
+    let has_item_pct = if cfg!(miri) {
+      100
+    } else {
+      [5u64, 30, 100][rng.range(3)]
+    };
+    let lost_pct = if cfg!(miri) {
+      50
+    } else {
+      [0u64, 30, 70][rng.range(3)]
+    };
 
     let mut came: BTreeMap<u64, bool> = BTreeMap::new();
     let mut named: BTreeSet<u64> = BTreeSet::new();

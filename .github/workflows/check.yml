@@ -10,6 +10,7 @@ name: Check
 #     gh workflow run check.yml -f ref=<branch> -f test=stormpetrel-proto -f os=windows-latest
 #
 # With `tiers=stormpetrel-proto` it checks and tests without features and with `alloc` alone.
+# With `against=true` it runs the single-threaded release tests in `against/`.
 # With `fuzz=all` or target names (e.g. `fuzz='datagram payload'`) it runs cargo-fuzz.
 on:
   workflow_dispatch:
@@ -23,6 +24,11 @@ on:
         required: false
         default: ''
         type: string
+      against:
+        description: Run the single-threaded release tests in against/ in place of the check
+        required: false
+        default: false
+        type: boolean
       os:
         description: Runner operating system for the check job
         required: false
@@ -57,12 +63,12 @@ env:
   RUSTFLAGS: -Dwarnings
 
 concurrency:
-  group: check-${{ inputs.os }}-${{ inputs.ref }}-${{ inputs.test }}-${{ inputs.tiers }}-${{ inputs.fuzz }}-${{ inputs.fuzz_seconds }}
+  group: check-${{ inputs.os }}-${{ inputs.ref }}-${{ inputs.test }}-${{ inputs.against }}-${{ inputs.tiers }}-${{ inputs.fuzz }}-${{ inputs.fuzz_seconds }}
   cancel-in-progress: true
 
 jobs:
   check:
-    name: check ${{ inputs.os }} ${{ inputs.ref }} ${{ inputs.test }}${{ inputs.tiers && ' tiers of ' }}${{ inputs.tiers }}
+    name: check ${{ inputs.os }} ${{ inputs.ref }} ${{ inputs.test }}${{ inputs.against && ' against' }}${{ inputs.tiers && ' tiers of ' }}${{ inputs.tiers }}
     if: ${{ !inputs.fuzz }}
     runs-on: ${{ inputs.os }}
     timeout-minutes: 45
@@ -77,12 +83,13 @@ jobs:
           targets: ${{ inputs.tiers && 'thumbv6m-none-eabi' }}
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: check${{ inputs.test && '-test' }}${{ inputs.tiers && '-tiers' }}
+          shared-key: check${{ inputs.test && '-test' }}${{ inputs.against && '-against' }}${{ inputs.tiers && '-tiers' }}
+          workspaces: ${{ inputs.against && 'against' || '.' }}
       - name: The workspace with every feature
-        if: ${{ !inputs.test && !inputs.tiers }}
+        if: ${{ !inputs.test && !inputs.tiers && !inputs.against }}
         run: cargo clippy --workspace --all-features --tests --examples --keep-going -- -D warnings
       - name: The fuzz targets
-        if: ${{ !cancelled() && !inputs.test && !inputs.tiers && inputs.os == 'ubuntu-latest' }}
+        if: ${{ !cancelled() && !inputs.test && !inputs.tiers && !inputs.against && inputs.os == 'ubuntu-latest' }}
         env:
           RUSTFLAGS: -Dwarnings --cfg fuzzing
         shell: bash
@@ -125,6 +132,12 @@ jobs:
           RUSTFLAGS: ''
         shell: bash
         run: cargo test -p "$CRATE" --all-features --no-fail-fast
+      - name: The tests in against/
+        if: ${{ !cancelled() && inputs.against }}
+        env:
+          RUSTFLAGS: ''
+        shell: bash
+        run: cargo test --release --manifest-path against/Cargo.toml -- --test-threads=1 --nocapture
 
   fuzz:
     name: fuzz ${{ inputs.ref }} ${{ inputs.fuzz }}

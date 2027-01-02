@@ -4,6 +4,8 @@
 
 mod codec;
 mod counting;
+#[cfg(test)]
+mod our_crypto;
 mod tls_fixture;
 
 use std::hint::black_box;
@@ -95,6 +97,12 @@ mod v011 {
     qp::ClientConfig::new(std::sync::Arc::new(q))
   }
 
+  #[cfg(test)]
+  fn make_rustls_client_raw(cfg: std::sync::Arc<rustls::ClientConfig>) -> qp::ClientConfig {
+    let q = qp::crypto::rustls::QuicClientConfig::try_from(cfg).expect("v011 rustls client config");
+    qp::ClientConfig::new(std::sync::Arc::new(q))
+  }
+
   fn make_rustls_server(fx: &crate::tls_fixture::TlsFixture) -> qp::ServerConfig {
     let q = qp::crypto::rustls::QuicServerConfig::try_from(fx.server_tls.clone())
       .expect("v011 rustls server config");
@@ -103,6 +111,16 @@ mod v011 {
 
   include!("plain_crypto.rs");
   include!("driver_impl.rs");
+
+  #[cfg(test)]
+  const ENGINE_NAME: &str = "quinn_0_11_19";
+
+  #[cfg(test)]
+  mod meets {
+    use super::*;
+    include!("meets.rs");
+    include!("meets/tests.rs");
+  }
 }
 
 mod main_git {
@@ -125,6 +143,12 @@ mod main_git {
     qp::ClientConfig::new(std::sync::Arc::new(q))
   }
 
+  #[cfg(test)]
+  fn make_rustls_client_raw(cfg: std::sync::Arc<rustls::ClientConfig>) -> qp::ClientConfig {
+    let q = qp::crypto::rustls::QuicClientConfig::try_from(cfg).expect("main rustls client config");
+    qp::ClientConfig::new(std::sync::Arc::new(q))
+  }
+
   fn make_rustls_server(fx: &crate::tls_fixture::TlsFixture) -> qp::ServerConfig {
     let q = qp::crypto::rustls::QuicServerConfig::try_from(fx.server_tls.clone())
       .expect("main rustls server config");
@@ -133,6 +157,16 @@ mod main_git {
 
   include!("plain_crypto.rs");
   include!("driver_impl.rs");
+
+  #[cfg(test)]
+  const ENGINE_NAME: &str = "quinn_main";
+
+  #[cfg(test)]
+  mod meets {
+    use super::*;
+    include!("meets.rs");
+    include!("meets/tests.rs");
+  }
 }
 
 const CONN_ROWS: &[&str] = &[

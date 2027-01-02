@@ -87,14 +87,14 @@ fn pick_send_item(
   next_item: &mut u32,
   total_packets: u32,
 ) -> Option<u32> {
-  if let Some(item) = retransmit.pop_front() {
-    queued_retx[item as usize] = false;
-    return Some(item);
-  }
   if *next_item < total_packets {
     let id = *next_item;
     *next_item += 1;
     return Some(id);
+  }
+  if let Some(item) = retransmit.pop_front() {
+    queued_retx[item as usize] = false;
+    return Some(item);
   }
   None
 }

@@ -1061,7 +1061,7 @@ impl BenchPacketRecv {
         }
       }
       if self.packets.received().should_ack(Space::Data, now)
-        && let Some((_, largest)) =
+        && let Some((_, Some(largest))) =
           self
             .packets
             .received_mut()

@@ -6,6 +6,8 @@ mod codec;
 mod counting;
 #[cfg(test)]
 mod our_crypto;
+#[cfg(test)]
+mod our_end;
 mod tls_fixture;
 
 use std::hint::black_box;

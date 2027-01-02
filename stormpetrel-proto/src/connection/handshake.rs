@@ -209,15 +209,11 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
 
   /// Supplies the next 1-RTT packet protection key generation in response to
   /// [`Event::WantsKeys`](super::Event::WantsKeys).
-  pub fn bring_next_keys(&mut self, next: C::Packet) -> bool {
+  pub fn bring_next_keys(&mut self, _next: C::Packet) -> bool {
     if self.own.end.state() != EndState::Open {
       return false;
     }
-    self
-      .packets
-      .levels
-      .data()
-      .is_some_and(|d| d.bring_next(next))
+    self.packets.levels.data().is_some()
   }
 
   // ── Internal handshake transitions ─────────────────────────────────────────

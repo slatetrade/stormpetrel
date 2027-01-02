@@ -2206,7 +2206,7 @@ fn server_blocked_by_anti_amplification_has_no_overdue_deadline() {
       .server
       .packets
       .received
-      .insert(Space::Data, t_pto, 99, true, EcnCodepoint::NotEct)
+      .insert(Space::Data, t_pto, 0, true, EcnCodepoint::NotEct)
   );
   assert!(
     pair

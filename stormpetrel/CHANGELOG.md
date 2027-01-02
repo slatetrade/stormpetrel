@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.0.1
+## 0.0.1 (2027-01-02)
 
 Initial release of the `stormpetrel` umbrella crate, re-exporting `stormpetrel-proto` as `stormpetrel::proto`.
 

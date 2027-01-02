@@ -1,10 +1,9 @@
 [package]
 name = "stormpetrel"
-version = "0.0.0"
+version = "0.0.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = false
 description = "QUIC protocol family umbrella crate; today re-exports the Sans-I/O wire codec (`stormpetrel-proto`) as `stormpetrel::proto`."
 repository.workspace = true
 documentation = "https://docs.rs/stormpetrel"

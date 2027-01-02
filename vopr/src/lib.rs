@@ -412,13 +412,22 @@ impl<A: Allocator + Clone> Simulator<A> {
       }
       line.send(server_addr, client_addr, 0, None, &bad_retry);
 
+      // Two forged VNs: one listing VERSION_1 twice (so a single wire bit-flip
+      // cannot erase our version and turn it into a valid NoVersion), and one
+      // carrying a mismatched SCID.
       let mut bad_vn = [0u8; 128];
       if let Ok(vn_len) = VersionNegotiationHeader::new(
         client_id.as_bytes(),
         first_id.as_bytes(),
-        &[VERSION_1, 0x1a2a_3a4a],
+        &[VERSION_1, VERSION_1, 0x1a2a_3a4a],
       )
       .encode(&mut bad_vn)
+      {
+        line.send(server_addr, client_addr, 0, None, &bad_vn[..vn_len]);
+      }
+      if let Ok(vn_len) =
+        VersionNegotiationHeader::new(client_id.as_bytes(), server_id.as_bytes(), &[0x1a2a_3a4a])
+          .encode(&mut bad_vn)
       {
         line.send(server_addr, client_addr, 0, None, &bad_vn[..vn_len]);
       }

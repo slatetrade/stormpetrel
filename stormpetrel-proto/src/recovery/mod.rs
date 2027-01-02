@@ -2003,6 +2003,32 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     Ok(())
   }
 
+  /// Visits every item carried by an unsettled packet currently in flight.
+  #[cfg(feature = "simulation")]
+  pub(crate) fn for_each_in_flight_item(&self, mut f: impl FnMut(Space, T)) {
+    for (sp_idx, sp) in self.spaces.iter().enumerate() {
+      let space = match sp_idx {
+        0 => Space::Initial,
+        1 => Space::Handshake,
+        _ => Space::Data,
+      };
+      for idx in 0..sp.packets.len() {
+        let Some(&pkt) = sp.packets.get(idx) else {
+          break;
+        };
+        if pkt.has(FLAG_SETTLED) || pkt.items == 0 {
+          continue;
+        }
+        let rel_start = pkt.first_item.wrapping_sub(sp.items_head) as usize;
+        for k in 0..usize::from(pkt.items) {
+          if let Some(&item) = sp.items.get(rel_start.saturating_add(k)) {
+            f(space, item);
+          }
+        }
+      }
+    }
+  }
+
   /// Computes an architecture-independent deterministic digest of `Recovery`.
   ///
   /// Ignores allocator identity, buffer capacities, pointer addresses, and

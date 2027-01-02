@@ -146,11 +146,11 @@ pub const MARKS: &[&str] = &[
   "packet.ack_room_reclaimed",
   "packet.ping_with_ack",
   // 89..94: handshake
-  "",
-  "",
-  "",
-  "",
-  "",
+  "handshake.retry_accepted",
+  "handshake.early_packet_kept",
+  "handshake.client_confirmed_by_ack",
+  "handshake.peer_id_rotated",
+  "handshake.server_first_not_opened",
   // 94..99: data
   "",
   "",
@@ -340,6 +340,16 @@ pub(crate) const MARK_PACKET_FRONT_DATAGRAM: u128 = 1 << 86;
 pub(crate) const MARK_PACKET_ACK_ROOM_RECLAIMED: u128 = 1 << 87;
 #[allow(dead_code)]
 pub(crate) const MARK_PACKET_PING_WITH_ACK: u128 = 1 << 88;
+#[allow(dead_code)]
+pub(crate) const MARK_HANDSHAKE_RETRY_ACCEPTED: u128 = 1 << 89;
+#[allow(dead_code)]
+pub(crate) const MARK_HANDSHAKE_EARLY_PACKET_KEPT: u128 = 1 << 90;
+#[allow(dead_code)]
+pub(crate) const MARK_HANDSHAKE_CLIENT_CONFIRMED_BY_ACK: u128 = 1 << 91;
+#[allow(dead_code)]
+pub(crate) const MARK_HANDSHAKE_PEER_ID_ROTATED: u128 = 1 << 92;
+#[allow(dead_code)]
+pub(crate) const MARK_HANDSHAKE_SERVER_FIRST_NOT_OPENED: u128 = 1 << 93;
 
 /// Architecture-independent 64-bit FNV-1a state digester.
 ///

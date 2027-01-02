@@ -37,7 +37,7 @@ const DEFAULT_ACK_EVERY: u8 = 2;
 /// QUIC packet number spaces (RFC 9000 §12.3, RFC 9002 Appendix A.2).
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash)]
 #[repr(u8)]
-pub(crate) enum Space {
+pub enum Space {
   /// Initial packet number space.
   Initial = 0,
   /// Handshake packet number space.
@@ -59,7 +59,7 @@ impl Space {
 
 /// IP ECN codepoint observed on a received UDP datagram (RFC 9000 §13.4.1).
 #[derive(Debug, Copy, Clone, Eq, PartialEq, Hash, Default)]
-pub(crate) enum EcnCodepoint {
+pub enum EcnCodepoint {
   /// Not-ECT (`0b00`).
   #[default]
   NotEct,

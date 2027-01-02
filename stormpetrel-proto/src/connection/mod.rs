@@ -899,7 +899,7 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
       ],
       waiting: self.waits,
       heard: self.heard,
-      may_send: self.own.paths.allows(Spot::InUse) >= INITIAL_DATAGRAM,
+      may_send: planted_mistake() == 12 || self.own.paths.allows(Spot::InUse) >= INITIAL_DATAGRAM,
     }
   }
 

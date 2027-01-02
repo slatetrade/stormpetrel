@@ -1089,8 +1089,7 @@ fn a_client_that_is_complete_keeps_its_handshake_keys() {
     "client discards Initial keys after sending first Handshake packet"
   );
 
-  // Mistake 1 guard: a 0-RTT ACK in Data space before any 1-RTT packet MUST NOT
-  // confirm the client.
+  // A 0-RTT ACK in Data space before any 1-RTT packet must not confirm the client.
   let mut zero_rtt_ack = [0u8; 32];
   let range = AckRange::new(0, 0).expect("range");
   let alen = encode_ack(0, &[range], None, &mut zero_rtt_ack).expect("enc ack");
@@ -1299,8 +1298,8 @@ fn an_initial_ping_each_29_seconds() {
     );
   }
 
-  // Mistake 10 guard: a client that calls handshake_complete(now) WITHOUT yet being
-  // Confirmed MUST NOT time out at handshake_most!
+  // A client that has completed the handshake but is not yet confirmed must not
+  // time out at handshake_most.
   let mut pair = Pair::new(
     Config::for_client()
       .with_idle(Duration::ZERO)
@@ -2022,7 +2021,7 @@ fn state_table_four_handshake_by_four_end_states() {
   }
 }
 
-// ── Mistake-catchers & specification edge coverage ───────────────────────────
+// ── Protocol invariants & specification edge coverage ────────────────────────
 
 #[test]
 fn client_initial_keys_discarded_strictly_after_sealing_coalesced_initial_and_handshake() {
@@ -2180,17 +2179,42 @@ fn server_blocked_by_anti_amplification_has_no_overdue_deadline() {
     "server must stay within 3x anti-amplification"
   );
 
-  // Even when a pending ACK is due and allows < 128, deadline() MUST lie strictly after now!
+  // Exhaust remaining allowance to 0 (< MIN_ACK_ALLOWS and < INITIAL_DATAGRAM).
   pair.server.own.paths.went(
     Spot::InUse,
     pair.server.own.paths.allows(Spot::InUse) as usize,
   );
   assert_eq!(pair.server.own.paths.allows(Spot::InUse), 0);
 
-  let later = T0.saturating_add(Duration::from_secs(2));
-  pair.server.handle_deadline(later);
-  let _ = drain_tx(&mut pair.server, later);
-  assert_deadline_after(&pair.server, later);
+  // Recovery PTO must stay suppressed while allows < 1,200: advancing well past
+  // the initial PTO must neither arm probes nor leave an overdue deadline.
+  let t_pto = T0.saturating_add(Duration::from_secs(3));
+  pair.server.handle_deadline(t_pto);
+  assert!(drain_tx(&mut pair.server, t_pto).is_empty());
+  assert_eq!(pair.server.probes, [0, 0, 0]);
+  assert_deadline_after(&pair.server, t_pto);
+
+  // A pending ACK deadline must also stay suppressed while allows < 128 so an
+  // unvalidated blocked server never spins on an unsent ACK.
+  assert!(pair.server.packets.received.insert(
+    Space::Initial,
+    t_pto,
+    99,
+    true,
+    EcnCodepoint::NotEct
+  ));
+  assert!(
+    pair
+      .server
+      .packets
+      .received
+      .ack_deadline(Space::Initial)
+      .is_some()
+  );
+  let t_ack = t_pto.saturating_add(Duration::from_millis(100));
+  pair.server.handle_deadline(t_ack);
+  assert!(drain_tx(&mut pair.server, t_ack).is_empty());
+  assert_deadline_after(&pair.server, t_ack);
   assert_check(&pair.server);
 }
 
@@ -2800,7 +2824,7 @@ fn verify_all_ten_handshake_mistakes_and_idle_ruling_turn_red() {
     }
   }
 
-  let cases: [(u8, &str, fn()); 11] = [
+  let cases: [(u8, &str, fn()); 12] = [
     (
       1,
       "mistake 1: client confirmed by early-data ACK",
@@ -2818,7 +2842,12 @@ fn verify_all_ten_handshake_mistakes_and_idle_ruling_turn_red() {
     ),
     (
       4,
-      "mistake 4: anti-amplification server has overdue deadline",
+      "mistake 4b: anti-amplification server has overdue ACK deadline",
+      server_blocked_by_anti_amplification_has_no_overdue_deadline,
+    ),
+    (
+      12,
+      "mistake 4a: anti-amplification server fires PTO while blocked",
       server_blocked_by_anti_amplification_has_no_overdue_deadline,
     ),
     (

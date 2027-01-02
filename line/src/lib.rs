@@ -629,8 +629,7 @@ impl Line {
           dir.waiting_bytes = dir.waiting_bytes.saturating_sub(bytes);
         }
       }
-      if self.now < dir.busy_until && dir.waiting_bytes.saturating_add(wire_len) > plan.rate_buffer
-      {
+      if self.now < dir.busy_until && dir.waiting.len().saturating_add(1) > plan.rate_buffer {
         self.lost = self.lost.saturating_add(1);
         self.queue_dropped = self.queue_dropped.saturating_add(1);
         return;

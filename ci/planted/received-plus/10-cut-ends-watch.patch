@@ -1,0 +1,12 @@
+diff --git a/stormpetrel-proto/src/received/mod.rs b/stormpetrel-proto/src/received/mod.rs
+--- a/stormpetrel-proto/src/received/mod.rs
++++ b/stormpetrel-proto/src/received/mod.rs
+@@ -840,6 +840,8 @@
+       if self.should_ack(now) {
+         self.ack_due = AckDue::Delayed(now.saturating_add(self.max_ack_delay));
+       }
++      self.watched = 0;
++      self.late = u64::MAX;
+       (total, None)
+     } else {
+       self.finish_whole();

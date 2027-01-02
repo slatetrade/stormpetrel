@@ -1,0 +1,32 @@
+name: Red Check Received Plus
+
+on:
+  push:
+    branches:
+      - try/red-check-received-plus-planted
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  planted-received-plus:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: planted
+          save-if: false
+      - name: Verify all 16 received-plus planted mistakes fail
+        shell: bash
+        run: bash ci/planted/run.sh received-plus
+      - name: Print real Received UNDO disorder bar numbers
+        shell: bash
+        run: cargo test -p stormpetrel-proto --all-features --lib -- --nocapture recovery::tests::undo::undo_and_time_meet_reordering_bar

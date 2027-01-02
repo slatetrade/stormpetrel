@@ -1,0 +1,12 @@
+diff --git a/stormpetrel-proto/src/received/mod.rs b/stormpetrel-proto/src/received/mod.rs
+--- a/stormpetrel-proto/src/received/mod.rs
++++ b/stormpetrel-proto/src/received/mod.rs
+@@ -857,8 +857,6 @@
+       let reach = end.min(self.late);
+       self.settled = self.settled.max(reach);
+       if self.late < end {
+-        self.watched = 0;
+-        self.late = u64::MAX;
+         #[cfg(feature = "simulation")]
+         {
+           self.marks |= MARK_RECEIVED_HELD_BACK;

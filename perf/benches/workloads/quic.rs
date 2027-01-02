@@ -47,9 +47,10 @@ use std::hint::black_box;
 
 use stormpetrel_proto::{
   __bench::{
-    BenchAttempts, BenchEnd, BenchFullRing, BenchIds, BenchKeys, BenchMtu, BenchNobody,
-    BenchPacketAckAlone, BenchPacketRecv, BenchPacketSend, BenchPaths, BenchReceived,
-    BenchRecovery, BenchStreamRecv, BenchStreamSend, BenchTable,
+    BenchAttempts, BenchConnectionIdlePoll, BenchEnd, BenchFullRing, BenchHandshakeClient,
+    BenchHandshakeServer, BenchIds, BenchKeys, BenchMtu, BenchNobody, BenchPacketAckAlone,
+    BenchPacketRecv, BenchPacketSend, BenchPaths, BenchReceived, BenchRecovery, BenchStreamRecv,
+    BenchStreamSend, BenchTable,
   },
   AckRange, ConnectionId, EncodedPacketNumber, EndpointRole, Frame, InitialHeader, LongHeader,
   LongHeaderKind, PacketNumberLen, ShortHeader, StreamFrame, TransportParameters,
@@ -669,5 +670,32 @@ pub(super) fn packet_small_frames_1000(n: usize, region: &mut Region<'_>) {
 
   region(&mut || {
     black_box(bench.run_small_frames(black_box(n)));
+  });
+}
+
+pub(super) fn handshake_client(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchHandshakeClient::new().expect("record client handshake");
+  assert_eq!(bench.run_handshakes(1), 1);
+
+  region(&mut || {
+    black_box(bench.run_handshakes(black_box(n)));
+  });
+}
+
+pub(super) fn handshake_server(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchHandshakeServer::new().expect("record server handshake");
+  assert_eq!(bench.run_handshakes(1), 1);
+
+  region(&mut || {
+    black_box(bench.run_handshakes(black_box(n)));
+  });
+}
+
+pub(super) fn connection_idle_poll(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchConnectionIdlePoll::new().expect("build confirmed idle connection");
+  assert!(bench.run_idle_polls(1) > 0);
+
+  region(&mut || {
+    black_box(bench.run_idle_polls(black_box(n)));
   });
 }

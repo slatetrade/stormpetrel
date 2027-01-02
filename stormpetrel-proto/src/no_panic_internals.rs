@@ -7,7 +7,7 @@ use std::alloc::Global;
 use crate::{
   cid::ConnectionId,
   connection::{
-    Path,
+    Client, Connection, EarlyData, Event, Path, Target,
     build::{Ask, Why},
     config::Config,
     end::{End, Reason},
@@ -1626,4 +1626,95 @@ pub fn packets_note(
   };
   p.0.note(&arrived, asks, ecn_of(ecn_bits));
   usize::from(p.0.received().should_ack(space_of(kind_bits), now)).wrapping_add(1)
+}
+
+/// Opaque pre-reserved client [`Connection`] wrapper constructed outside
+/// `#[no_panic]` shims.
+pub struct NoPanicConnection(Connection<Client, Hollow, &'static [u8], Global>);
+
+impl NoPanicConnection {
+  /// Constructs a pre-reserved client connection over [`Hollow`] keys.
+  pub fn new(local: SocketAddr, peer: SocketAddr) -> Option<Self> {
+    let cfg = Config::for_client().with_reserves(true);
+    let our_id = ConnectionId::from_slice(&[0xc1; 8]).ok()?;
+    let first_id = ConnectionId::from_slice(&[0xf1; 8]).ok()?;
+    let target = Target::new(our_id, first_id, Path::new(local, peer), &[])?;
+    let conn =
+      Connection::connect_in(Time::from_nanos(1_000_000), &cfg, Hollow, target, Global).ok()?;
+    Some(Self(conn))
+  }
+}
+
+/// Forwards to non-allocating `Connection::{deadline, handle_deadline,
+/// poll_event, path, is_over, close}`.
+#[inline]
+pub fn connection_timers_and_events(
+  conn: &mut NoPanicConnection,
+  now_ns: u64,
+  close_code: u64,
+  do_close: bool,
+) -> u64 {
+  let now = Time::from_nanos(now_ns);
+  let mut acc = conn.0.deadline().map_or(0, Time::as_nanos);
+  conn.0.handle_deadline(now);
+  acc = acc.wrapping_add(u64::from(conn.0.path().local().port()));
+  acc = acc.wrapping_add(u64::from(conn.0.is_over()));
+  if do_close {
+    acc = acc.wrapping_add(u64::from(conn.0.close(now, close_code, b"bye")));
+  }
+  if let Some(ev) = conn.0.poll_event() {
+    let tag = match ev {
+      Event::WantsKeys => 1u64,
+      Event::Confirmed => 2,
+      Event::Ids => 3,
+      Event::Moved(_) => 4,
+      Event::PingAcked => 5,
+      Event::Stream(_) => 6,
+      Event::Closed(_) => 7,
+    };
+    acc = acc.wrapping_add(tag);
+  }
+  acc.wrapping_add(1)
+}
+
+/// Forwards to non-allocating `Connection::{local_parameters, peer_parameters,
+/// install_handshake, install_data, handshake_complete, bring_next_keys, fail}`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn connection_handshake_ops(
+  conn: &mut NoPanicConnection,
+  now_ns: u64,
+  seed: u64,
+  params_wire: &[u8],
+  op: u8,
+  alert: u8,
+  out: &mut [u8],
+) -> usize {
+  let now = Time::from_nanos(now_ns);
+  let mut acc = conn.0.local_parameters(seed, out).unwrap_or(0);
+  match op & 7 {
+    0 => {
+      let early = match (op >> 3) & 3 {
+        0 => EarlyData::NotSent,
+        1 => EarlyData::Accepted,
+        _ => EarlyData::Refused,
+      };
+      conn.0.peer_parameters(now, params_wire, early);
+    }
+    1 => conn
+      .0
+      .install_handshake(HollowKeys::new(10), HollowKeys::new(10)),
+    2 => conn.0.install_data(
+      HollowKeys::new(20),
+      HollowKeys::new(20),
+      HollowKeys::new(21),
+      seed,
+    ),
+    3 => conn.0.handshake_complete(now),
+    4 => acc = acc.wrapping_add(usize::from(conn.0.bring_next_keys(HollowKeys::new(22)))),
+    _ => conn.0.fail(now, alert),
+  }
+  acc
+    .wrapping_add(usize::from(conn.0.is_over()))
+    .wrapping_add(1)
 }

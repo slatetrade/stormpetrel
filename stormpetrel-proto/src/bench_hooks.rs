@@ -10,7 +10,7 @@ use std::{alloc::Global, vec::Vec};
 use crate::{
   cid::ConnectionId,
   connection::{
-    Path,
+    Arrival, Client, Config, Connection, EarlyData, Event, Handled, Path, Server, Target,
     build::{Ask, Why},
     end::End,
     ids::Ids,
@@ -20,7 +20,7 @@ use crate::{
     paths::{Origin, Paths},
   },
   endpoint::{
-    Handle,
+    Accepted, Handle,
     attempts::{AttemptLimits, Attempts, First, Judged},
     nobody::{Nobody, RESET_EVERY, destination},
     table::{TOKENS_EACH, Table},
@@ -1552,5 +1552,434 @@ impl BenchPacketAckAlone {
       }
     }
     total
+  }
+}
+
+static BENCH_CLIENT_HELLO: [u8; 320] = [0x11u8; 320];
+static BENCH_SERVER_HELLO: [u8; 128] = [0x22u8; 128];
+static BENCH_SERVER_FLIGHT: [u8; 960] = [0x33u8; 960];
+static BENCH_CLIENT_FINISHED: [u8; 64] = [0x44u8; 64];
+
+/// Distinct buffer wrapper so connection handshake benchmarks monomorphize
+/// independently from standalone stream and packet benchmarks.
+#[repr(transparent)]
+struct BenchConnSlice(&'static [u8]);
+
+impl AsRef<[u8]> for BenchConnSlice {
+  #[inline]
+  fn as_ref(&self) -> &[u8] {
+    self.0
+  }
+}
+
+struct RecordedHandshake {
+  client_cfg: Config,
+  server_cfg: Config,
+  client_path: Path,
+  server_path: Path,
+  client_id: ConnectionId,
+  first_id: ConnectionId,
+  server_id: ConnectionId,
+  client_params: Vec<u8>,
+  server_params: Vec<u8>,
+  client_flight_1: Vec<Vec<u8>>,
+  server_flight_1: Vec<Vec<u8>>,
+  client_flight_2: Vec<Vec<u8>>,
+}
+
+fn record_handshake() -> Option<RecordedHandshake> {
+  let client_cfg = Config::for_client();
+  let server_cfg = Config::for_server();
+  let c_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 50_000);
+  let s_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), 443);
+  let client_path = Path::new(c_addr, s_addr);
+  let server_path = Path::new(s_addr, c_addr);
+  let client_id = ConnectionId::from_slice(&[0xc1; 8]).ok()?;
+  let first_id = ConnectionId::from_slice(&[0xf1; 8]).ok()?;
+  let server_id = ConnectionId::from_slice(&[0x51; 8]).ok()?;
+  let t0 = Time::from_nanos(1_000_000);
+  let t1 = Time::from_nanos(21_000_000);
+
+  let target = Target::new(client_id, first_id, client_path, &[])?;
+  let mut client = Connection::<Client, Hollow, BenchConnSlice, Global>::connect_in(
+    t0,
+    &client_cfg,
+    Hollow,
+    target,
+    Global,
+  )
+  .ok()?;
+  let mut pbuf = [0u8; 256];
+  let cp_len = client.local_parameters(1, &mut pbuf)?;
+  let client_params = pbuf.get(..cp_len)?.to_vec();
+  client
+    .write_crypto(Level::Initial, BenchConnSlice(&BENCH_CLIENT_HELLO))
+    .ok()?;
+
+  let mut out = [0u8; 1_452];
+  let mut client_flight_1 = Vec::new();
+  while let Some(tx) = client.poll_transmit(t0, |b| b.fill(0x55), &mut out, 1) {
+    client_flight_1.push(out.get(..tx.len())?.to_vec());
+  }
+
+  let accepted = Accepted::new(server_path, first_id, client_id, t0, 1_700_000_000);
+  let mut server = Connection::<Server, Hollow, BenchConnSlice, Global>::accept_in(
+    &server_cfg,
+    Hollow,
+    accepted,
+    server_id,
+    Global,
+  )
+  .ok()?;
+  let sp_len = server.local_parameters(2, &mut pbuf)?;
+  let server_params = pbuf.get(..sp_len)?.to_vec();
+
+  for dgram in &client_flight_1 {
+    let mut scratch = dgram.clone();
+    let _ = server.handle_datagram(
+      Arrival::new(t0, server_path, EcnCodepoint::NotEct),
+      &mut scratch,
+      |_| 0,
+    );
+  }
+  server.peer_parameters(t0, &client_params, EarlyData::NotSent);
+  server
+    .write_crypto(Level::Initial, BenchConnSlice(&BENCH_SERVER_HELLO))
+    .ok()?;
+  server.install_handshake(HollowKeys::new(10), HollowKeys::new(10));
+  server
+    .write_crypto(Level::Handshake, BenchConnSlice(&BENCH_SERVER_FLIGHT))
+    .ok()?;
+  server.install_data(
+    HollowKeys::new(20),
+    HollowKeys::new(20),
+    HollowKeys::new(21),
+    500,
+  );
+  server.handshake_complete(t0);
+
+  let mut server_flight_1 = Vec::new();
+  while let Some(tx) = server.poll_transmit(t0, |b| b.fill(0x66), &mut out, 1) {
+    server_flight_1.push(out.get(..tx.len())?.to_vec());
+  }
+
+  let mut kept: Vec<Vec<u8>> = Vec::new();
+  let mut installed = false;
+  for dgram in &server_flight_1 {
+    let mut scratch = dgram.clone();
+    let arrival = Arrival::new(t1, client_path, EcnCodepoint::NotEct);
+    if let Handled::Rest(off) = client.handle_datagram(arrival, &mut scratch, |_| 0)
+      && let Some(tail) = scratch.get(off..)
+    {
+      kept.push(tail.to_vec());
+    }
+    if !installed {
+      installed = true;
+      client.install_handshake(HollowKeys::new(10), HollowKeys::new(10));
+      client.peer_parameters(t1, &server_params, EarlyData::NotSent);
+      client.install_data(
+        HollowKeys::new(20),
+        HollowKeys::new(20),
+        HollowKeys::new(21),
+        500,
+      );
+      client
+        .write_crypto(Level::Handshake, BenchConnSlice(&BENCH_CLIENT_FINISHED))
+        .ok()?;
+      client.handshake_complete(t1);
+      for mut tail in kept.drain(..) {
+        let _ = client.handle_rest(t1, arrival, &mut tail, |_| 0);
+      }
+    }
+  }
+
+  let mut client_flight_2 = Vec::new();
+  while let Some(tx) = client.poll_transmit(t1, |b| b.fill(0x77), &mut out, 1) {
+    client_flight_2.push(out.get(..tx.len())?.to_vec());
+  }
+
+  Some(RecordedHandshake {
+    client_cfg,
+    server_cfg,
+    client_path,
+    server_path,
+    client_id,
+    first_id,
+    server_id,
+    client_params,
+    server_params,
+    client_flight_1,
+    server_flight_1,
+    client_flight_2,
+  })
+}
+
+/// Client handshake benchmark harness (`quic_handshake_client`).
+pub struct BenchHandshakeClient {
+  rec: RecordedHandshake,
+  out: [u8; 1_452],
+  scratch: [u8; 1_452],
+}
+
+impl BenchHandshakeClient {
+  /// Pre-records a deterministic server handshake flight over `Hollow` keys.
+  pub fn new() -> Option<Self> {
+    Some(Self {
+      rec: record_handshake()?,
+      out: [0u8; 1_452],
+      scratch: [0u8; 1_452],
+    })
+  }
+
+  /// Runs `n` full client handshakes to `Event::Confirmed`, returning the count
+  /// confirmed.
+  pub fn run_handshakes(&mut self, n: usize) -> usize {
+    let t0 = Time::from_nanos(1_000_000);
+    let t1 = Time::from_nanos(21_000_000);
+    let mut confirmed = 0usize;
+    let mut pbuf = [0u8; 256];
+
+    for _ in 0..n {
+      let Some(target) = Target::new(
+        self.rec.client_id,
+        self.rec.first_id,
+        self.rec.client_path,
+        &[],
+      ) else {
+        break;
+      };
+      let Ok(mut client) = Connection::<Client, Hollow, BenchConnSlice, Global>::connect_in(
+        t0,
+        &self.rec.client_cfg,
+        Hollow,
+        target,
+        Global,
+      ) else {
+        break;
+      };
+      let _ = client.local_parameters(1, &mut pbuf);
+      let _ = client.write_crypto(Level::Initial, BenchConnSlice(&BENCH_CLIENT_HELLO));
+      while client
+        .poll_transmit(t0, |b| b.fill(0x55), &mut self.out, 1)
+        .is_some()
+      {}
+
+      let arrival = Arrival::new(t1, self.rec.client_path, EcnCodepoint::NotEct);
+      let mut installed = false;
+      for dgram in &self.rec.server_flight_1 {
+        let len = dgram.len();
+        let Some(dst) = self.scratch.get_mut(..len) else {
+          break;
+        };
+        dst.copy_from_slice(dgram);
+        let handled = client.handle_datagram(arrival, dst, |_| 0);
+        if !installed {
+          installed = true;
+          client.install_handshake(HollowKeys::new(10), HollowKeys::new(10));
+          client.peer_parameters(t1, &self.rec.server_params, EarlyData::NotSent);
+          client.install_data(
+            HollowKeys::new(20),
+            HollowKeys::new(20),
+            HollowKeys::new(21),
+            500,
+          );
+          let _ = client.write_crypto(Level::Handshake, BenchConnSlice(&BENCH_CLIENT_FINISHED));
+          client.handshake_complete(t1);
+          if let Handled::Rest(off) = handled
+            && let Some(tail) = self.scratch.get_mut(off..len)
+          {
+            let _ = client.handle_rest(t1, arrival, tail, |_| 0);
+          }
+        }
+      }
+      while client
+        .poll_transmit(t1, |b| b.fill(0x77), &mut self.out, 1)
+        .is_some()
+      {}
+      while let Some(ev) = client.poll_event() {
+        if ev == Event::Confirmed {
+          confirmed = confirmed.saturating_add(1);
+        }
+      }
+    }
+    confirmed
+  }
+}
+
+/// Server handshake benchmark harness (`quic_handshake_server`).
+pub struct BenchHandshakeServer {
+  rec: RecordedHandshake,
+  out: [u8; 1_452],
+  scratch: [u8; 1_452],
+}
+
+impl BenchHandshakeServer {
+  /// Pre-records deterministic client handshake flights over `Hollow` keys.
+  pub fn new() -> Option<Self> {
+    Some(Self {
+      rec: record_handshake()?,
+      out: [0u8; 1_452],
+      scratch: [0u8; 1_452],
+    })
+  }
+
+  /// Runs `n` full server handshakes through client Finished and 1-RTT ACK,
+  /// returning the count confirmed.
+  pub fn run_handshakes(&mut self, n: usize) -> usize {
+    let t0 = Time::from_nanos(1_000_000);
+    let t2 = Time::from_nanos(41_000_000);
+    let mut confirmed = 0usize;
+    let mut pbuf = [0u8; 256];
+
+    for _ in 0..n {
+      let accepted = Accepted::new(
+        self.rec.server_path,
+        self.rec.first_id,
+        self.rec.client_id,
+        t0,
+        1_700_000_000,
+      );
+      let Ok(mut server) = Connection::<Server, Hollow, BenchConnSlice, Global>::accept_in(
+        &self.rec.server_cfg,
+        Hollow,
+        accepted,
+        self.rec.server_id,
+        Global,
+      ) else {
+        break;
+      };
+      let _ = server.local_parameters(2, &mut pbuf);
+      let arr0 = Arrival::new(t0, self.rec.server_path, EcnCodepoint::NotEct);
+      for dgram in &self.rec.client_flight_1 {
+        let len = dgram.len();
+        let Some(dst) = self.scratch.get_mut(..len) else {
+          break;
+        };
+        dst.copy_from_slice(dgram);
+        let _ = server.handle_datagram(arr0, dst, |_| 0);
+      }
+      server.peer_parameters(t0, &self.rec.client_params, EarlyData::NotSent);
+      let _ = server.write_crypto(Level::Initial, BenchConnSlice(&BENCH_SERVER_HELLO));
+      server.install_handshake(HollowKeys::new(10), HollowKeys::new(10));
+      let _ = server.write_crypto(Level::Handshake, BenchConnSlice(&BENCH_SERVER_FLIGHT));
+      server.install_data(
+        HollowKeys::new(20),
+        HollowKeys::new(20),
+        HollowKeys::new(21),
+        500,
+      );
+      server.handshake_complete(t0);
+      while server
+        .poll_transmit(t0, |b| b.fill(0x66), &mut self.out, 1)
+        .is_some()
+      {}
+      let arr2 = Arrival::new(t2, self.rec.server_path, EcnCodepoint::NotEct);
+      for dgram in &self.rec.client_flight_2 {
+        let len = dgram.len();
+        let Some(dst) = self.scratch.get_mut(..len) else {
+          break;
+        };
+        dst.copy_from_slice(dgram);
+        let _ = server.handle_datagram(arr2, dst, |_| 0);
+      }
+      while server
+        .poll_transmit(t2, |b| b.fill(0x88), &mut self.out, 1)
+        .is_some()
+      {}
+      while let Some(ev) = server.poll_event() {
+        if ev == Event::Confirmed {
+          confirmed = confirmed.saturating_add(1);
+        }
+      }
+    }
+    confirmed
+  }
+}
+
+/// Zero-allocation idle connection poll benchmark (`quic_connection_idle_poll`).
+pub struct BenchConnectionIdlePoll {
+  conn: Connection<Client, Hollow, BenchConnSlice, Global>,
+  now: Time,
+  out: [u8; 1_452],
+}
+
+impl BenchConnectionIdlePoll {
+  /// Drives a client connection to `Confirmed` and drains all pending work so
+  /// subsequent polls observe an idle connection.
+  pub fn new() -> Option<Self> {
+    let rec = record_handshake()?;
+    let t0 = Time::from_nanos(1_000_000);
+    let t1 = Time::from_nanos(21_000_000);
+    let target = Target::new(rec.client_id, rec.first_id, rec.client_path, &[])?;
+    let mut conn = Connection::<Client, Hollow, BenchConnSlice, Global>::connect_in(
+      t0,
+      &rec.client_cfg,
+      Hollow,
+      target,
+      Global,
+    )
+    .ok()?;
+    conn
+      .write_crypto(Level::Initial, BenchConnSlice(&BENCH_CLIENT_HELLO))
+      .ok()?;
+    let mut out = [0u8; 1_452];
+    while conn
+      .poll_transmit(t0, |b| b.fill(0x55), &mut out, 1)
+      .is_some()
+    {}
+    let arrival = Arrival::new(t1, rec.client_path, EcnCodepoint::NotEct);
+    let mut installed = false;
+    for dgram in &rec.server_flight_1 {
+      let mut scratch = dgram.clone();
+      let handled = conn.handle_datagram(arrival, &mut scratch, |_| 0);
+      if !installed {
+        installed = true;
+        conn.install_handshake(HollowKeys::new(10), HollowKeys::new(10));
+        conn.peer_parameters(t1, &rec.server_params, EarlyData::NotSent);
+        conn.install_data(
+          HollowKeys::new(20),
+          HollowKeys::new(20),
+          HollowKeys::new(21),
+          500,
+        );
+        conn
+          .write_crypto(Level::Handshake, BenchConnSlice(&BENCH_CLIENT_FINISHED))
+          .ok()?;
+        conn.handshake_complete(t1);
+        if let Handled::Rest(off) = handled
+          && let Some(tail) = scratch.get_mut(off..)
+        {
+          let _ = conn.handle_rest(t1, arrival, tail, |_| 0);
+        }
+      }
+    }
+    while conn
+      .poll_transmit(t1, |b| b.fill(0x77), &mut out, 1)
+      .is_some()
+    {}
+    while conn.poll_event().is_some() {}
+    Some(Self {
+      conn,
+      now: Time::from_nanos(25_000_000),
+      out,
+    })
+  }
+
+  /// Executes `n` idle poll triples (`deadline`, `poll_event`, `poll_transmit`).
+  #[inline]
+  pub fn run_idle_polls(&mut self, n: usize) -> u64 {
+    let mut acc = 0u64;
+    for _ in 0..n {
+      if let Some(dl) = self.conn.deadline() {
+        acc = acc.wrapping_add(dl.as_nanos());
+      }
+      if self.conn.poll_event().is_some() {
+        acc = acc.wrapping_add(1);
+      }
+      if let Some(tx) = self.conn.poll_transmit(self.now, |_| {}, &mut self.out, 1) {
+        acc = acc.wrapping_add(tx.len() as u64);
+      }
+    }
+    acc
   }
 }

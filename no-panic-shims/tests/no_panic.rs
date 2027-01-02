@@ -42,9 +42,10 @@ use stormpetrel_proto::{
   TransportParameters, TruncatedDetail, VERSION_1, VersionNegotiationHeader,
   frame::{ack_encoded_len, decode_frame, decode_payload, encode_ack},
   no_panic_internals::{
-    NoPanicAttempts, NoPanicEnd, NoPanicIds, NoPanicKeys, NoPanicMtu, NoPanicNobody,
-    NoPanicPackets, NoPanicPaths, NoPanicRecovery, NoPanicStreams, NoPanicTable, NoPanicTwoPeriods,
-    RESET_CHANCE, attempts_judge_and_refuse, attempts_packet_ops, end_packet_ops, ids_packet_ops,
+    NoPanicAttempts, NoPanicConnection, NoPanicEnd, NoPanicIds, NoPanicKeys, NoPanicMtu,
+    NoPanicNobody, NoPanicPackets, NoPanicPaths, NoPanicRecovery, NoPanicStreams, NoPanicTable,
+    NoPanicTwoPeriods, RESET_CHANCE, attempts_judge_and_refuse, attempts_packet_ops,
+    connection_handshake_ops, connection_timers_and_events, end_packet_ops, ids_packet_ops,
     keys_move_on, keys_open, keys_seal, mtu_packet_ops, nobody_answer, nobody_destination,
     packets_act_ack, packets_act_frame, packets_build_and_seal, packets_next, packets_note,
     packets_open, params_config_keeps, params_peers, params_remembered, paths_packet_ops,
@@ -1761,6 +1762,67 @@ fn packets_hot_paths_are_panic_free() {
       black_box(0),
       black_box(true),
       black_box(0),
+    ) > 0
+  );
+}
+
+// ── Connection timers, events & handshake lifecycle ──────────────────────────
+
+no_panic_shim! {
+  /// Shim over `Connection::{deadline, handle_deadline, poll_event, path, is_over, close}`.
+  fn shim_connection_timers_and_events(
+    conn: &mut NoPanicConnection,
+    now_ns: u64,
+    close_code: u64,
+    do_close: bool,
+  ) -> u64 {
+    connection_timers_and_events(conn, now_ns, close_code, do_close)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Connection::{local_parameters, peer_parameters, install_handshake,
+  /// install_data, handshake_complete, bring_next_keys, fail}`.
+  #[allow(clippy::too_many_arguments)]
+  fn shim_connection_handshake_ops(
+    conn: &mut NoPanicConnection,
+    now_ns: u64,
+    seed: u64,
+    params_wire: &[u8],
+    op: u8,
+    alert: u8,
+    out: &mut [u8],
+  ) -> usize {
+    connection_handshake_ops(conn, now_ns, seed, params_wire, op, alert, out)
+  }
+}
+
+#[test]
+fn connection_lifecycle_is_panic_free() {
+  let local = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 50_000));
+  let peer = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 443));
+  let mut conn = NoPanicConnection::new(local, peer).expect("pre-reserved connection");
+  let mut out = [0u8; 256];
+
+  for op in 0u8..6 {
+    assert!(
+      shim_connection_handshake_ops(
+        black_box(&mut conn),
+        black_box(2_000_000),
+        black_box(42),
+        black_box([0xff, 0xff].as_slice()),
+        black_box(op),
+        black_box(0x28),
+        black_box(out.as_mut_slice()),
+      ) > 0
+    );
+  }
+  assert!(
+    shim_connection_timers_and_events(
+      black_box(&mut conn),
+      black_box(5_000_000),
+      black_box(7),
+      black_box(true),
     ) > 0
   );
 }

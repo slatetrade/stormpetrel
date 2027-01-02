@@ -440,8 +440,8 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
                 break;
               }
 
-              // Step 7: server Initial discard on first Handshake, client H5
-              // confirmation on 1-RTT ACK, idle timer refresh, and key-update event.
+              // Step 7: server Initial discard on first Handshake, client confirmation
+              // on 1-RTT ACK, idle timer refresh, and key-update event.
               if !Ro::IS_CLIENT
                 && cut.kind == PacketType::Handshake
                 && !self.flag(FLAG_SERVER_ENDED_INITIAL)

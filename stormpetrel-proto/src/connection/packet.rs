@@ -12,7 +12,7 @@ use crate::{
   frame::{AckFrame, Frame, decode_payload},
   keys::{Crypto, levels::Levels, protect::Unopened},
   limits::Limits,
-  packet::{PacketType, ProtectedPacket, decode_packet},
+  packet::{PacketType, ProtectedPacket, decode_packet_for_version},
   received::{EcnCodepoint, Space},
   recovery::{INITIAL_DATAGRAM, Recovery},
   stream::{Needed, Streams, types::StreamId},
@@ -364,7 +364,8 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
   ///
   /// Returns `None` if no decodable packet remains in `rest`.
   pub(crate) fn next(&self, rest: &[u8]) -> Option<Next> {
-    let (len, pkt) = decode_packet(rest, usize::from(self.our_id_len)).ok()?;
+    let (len, pkt) =
+      decode_packet_for_version(rest, usize::from(self.our_id_len), self.version).ok()?;
     if matches!(pkt, ProtectedPacket::VersionNegotiation(_)) {
       return Some(Next::Versions(len));
     }

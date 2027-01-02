@@ -22,6 +22,7 @@
 mod decode;
 mod encode;
 
+pub(crate) use decode::decode_packet_for_version;
 pub use decode::{
   DatagramIter, decode_datagram, decode_packet, decode_unprotected_long, decode_unprotected_short,
 };
@@ -161,7 +162,9 @@ impl<'a> ProtectedPacket<'a> {
   #[inline]
   pub const fn version(&self) -> Option<u32> {
     match self {
-      Self::Initial(_) | Self::ZeroRtt(_) | Self::Handshake(_) | Self::Retry(_) => Some(VERSION_1),
+      Self::Initial(p) => Some(p.version()),
+      Self::ZeroRtt(p) | Self::Handshake(p) => Some(p.version()),
+      Self::Retry(p) => Some(p.version()),
       Self::VersionNegotiation(_) => Some(VERSION_NEGOTIATION),
       Self::Short(_) => None,
       Self::UnknownVersion(p) => Some(p.version),
@@ -266,10 +269,10 @@ impl<'a> ProtectedInitial<'a> {
     (self.first_byte() & 0x40) != 0
   }
 
-  /// Returns the QUIC version field (`VERSION_1`).
+  /// Returns the 32-bit QUIC version field.
   #[inline]
   pub const fn version(&self) -> u32 {
-    VERSION_1
+    long_version_of(self.raw)
   }
 
   /// Returns the Destination Connection ID.
@@ -361,10 +364,10 @@ impl<'a> ProtectedLong<'a> {
     (self.first_byte() & 0x40) != 0
   }
 
-  /// Returns the QUIC version field (`VERSION_1`).
+  /// Returns the 32-bit QUIC version field.
   #[inline]
   pub const fn version(&self) -> u32 {
-    VERSION_1
+    long_version_of(self.raw)
   }
 
   /// Returns the Destination Connection ID.
@@ -537,10 +540,10 @@ impl<'a> RetryPacket<'a> {
     self.first_byte() & 0x0f
   }
 
-  /// Returns the QUIC version field (`VERSION_1`).
+  /// Returns the 32-bit QUIC version field.
   #[inline]
   pub const fn version(&self) -> u32 {
-    VERSION_1
+    long_version_of(self.raw)
   }
 
   /// Returns the Destination Connection ID.
@@ -847,6 +850,14 @@ const fn tail_from(raw: &[u8], start: usize) -> &[u8] {
   match raw.split_at_checked(start) {
     Some((_, rest)) => rest,
     None => &[],
+  }
+}
+
+#[inline]
+const fn long_version_of(raw: &[u8]) -> u32 {
+  match raw {
+    [_, v0, v1, v2, v3, ..] => u32::from_be_bytes([*v0, *v1, *v2, *v3]),
+    _ => 0,
   }
 }
 

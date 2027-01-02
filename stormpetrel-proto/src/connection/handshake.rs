@@ -17,7 +17,7 @@ use crate::{
     Crypto, ResetToken,
     retry::{RetryFault, check_retry},
   },
-  packet::{PacketType, ProtectedPacket, decode_packet},
+  packet::{PacketType, ProtectedPacket, decode_packet_for_version},
   received::Space,
   stream::types::{CryptoError, Level, PeerLimits},
   time::Time,
@@ -240,7 +240,7 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
       return;
     }
     let Ok((_, ProtectedPacket::Retry(retry))) =
-      decode_packet(raw, usize::from(self.packets.our_id_len))
+      decode_packet_for_version(raw, usize::from(self.packets.our_id_len), self.config.version())
     else {
       return;
     };
@@ -290,7 +290,7 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
       return;
     }
     let Ok((_, ProtectedPacket::VersionNegotiation(vn))) =
-      decode_packet(raw, usize::from(self.packets.our_id_len))
+      decode_packet_for_version(raw, usize::from(self.packets.our_id_len), self.config.version())
     else {
       return;
     };

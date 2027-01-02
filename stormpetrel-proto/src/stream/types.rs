@@ -447,7 +447,7 @@ impl PeerLimits {
 /// Contiguous inbound slice handed to the caller by `receive` or `read`.
 #[cfg(any(feature = "alloc", feature = "std"))]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) struct Piece<'a> {
+pub struct Piece<'a> {
   pub(crate) stream: StreamId,
   pub(crate) number: Option<u32>,
   pub(crate) octets: &'a [u8],
@@ -457,7 +457,7 @@ pub(crate) struct Piece<'a> {
 /// Contiguous inbound CRYPTO slice handed to the caller by `receive_crypto` or `read_crypto`.
 #[cfg(any(feature = "alloc", feature = "std"))]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
-pub(crate) struct CryptoPiece<'a> {
+pub struct CryptoPiece<'a> {
   pub(crate) level: Level,
   pub(crate) octets: &'a [u8],
 }

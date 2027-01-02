@@ -2146,6 +2146,21 @@ impl<T: Copy + Default, A: Allocator> Recovery<T, A> {
     }
     self.reset_path_state();
   }
+
+  /// Advances `space`'s starting packet number (and optional `largest_acked`)
+  /// on an idle tracker so benchmark loops never cross varint or packet-number
+  /// width boundaries mid-run.
+  #[cfg(feature = "__bench")]
+  pub(crate) fn set_next_pn_for_bench(
+    &mut self,
+    space: Space,
+    next: u64,
+    largest_acked: Option<u64>,
+  ) {
+    let sp = self.space_mut(space);
+    sp.next = next;
+    sp.largest_acked = largest_acked.filter(|&la| la < next);
+  }
 }
 
 /// A packet of a path that was left is not waited for: the round trip of this path says nothing

@@ -26,9 +26,9 @@ use crate::{
   },
 };
 
-use super::{EVT_OPENED, EVT_RESET, EVT_STOPPED, EVT_STREAM_ROOM, StreamEntry, Streams};
 #[cfg(test)]
-use super::{NONE, StreamSnapshot};
+use super::StreamSnapshot;
+use super::{EVT_OPENED, EVT_RESET, EVT_STOPPED, EVT_STREAM_ROOM, NONE, StreamEntry, Streams};
 #[cfg(test)]
 use crate::{frame::StreamDir, stream::types::Item};
 
@@ -132,6 +132,7 @@ impl<B, A: Allocator> Streams<B, A> {
     )
   }
 
+  #[inline]
   fn resolve_stream(
     &mut self,
     stream: StreamId,
@@ -181,6 +182,7 @@ impl<B, A: Allocator> Streams<B, A> {
 
   // ── Inbound Frames (Non-Allocating) ────────────────────────────────────────
 
+  #[inline]
   pub(crate) fn receive(
     &mut self,
     frame: &StreamFrame<'_>,
@@ -270,8 +272,10 @@ impl<B, A: Allocator> Streams<B, A> {
     let taken_u64 = taken as u64;
     s.recv.read = s.recv.read.saturating_add(taken_u64);
     s.recv.ready = s.recv.ready.saturating_add(taken_u64);
-    self.recv_pool.free_before_read(&mut s.recv, None);
     let store_rem = taken < slice.len();
+    if s.recv.stored_blocks > 0 || s.recv.row != NONE {
+      self.recv_pool.free_before_read(&mut s.recv, None);
+    }
     if store_rem {
       self.recv_pool.store_slice(
         &mut s.recv,
@@ -279,9 +283,10 @@ impl<B, A: Allocator> Streams<B, A> {
         start.saturating_add(taken_u64),
         slice.get(taken..).unwrap_or(&[]),
       );
-    } else if !piece_end {
+    } else if !piece_end && s.recv.stored_blocks > 0 {
       self.recv_pool.advance_ready(&mut s.recv, None);
     }
+    let has_stored = s.recv.stored_blocks > 0;
     self.credit_connection(taken_u64);
     self.maybe_update_stream_window(place, false);
     if store_rem {
@@ -289,6 +294,9 @@ impl<B, A: Allocator> Streams<B, A> {
     }
     if piece_end {
       self.finish_stream_recv(place);
+      return Ok(());
+    }
+    if !has_stored {
       return Ok(());
     }
     loop {
@@ -334,6 +342,7 @@ impl<B, A: Allocator> Streams<B, A> {
     }
   }
 
+  #[cold]
   fn finish_stream_recv(&mut self, place: u32) {
     if let Some((_, s)) = self.stores.get_mut(place) {
       s.recv.end_delivered = true;

@@ -1,0 +1,17 @@
+diff --git a/stormpetrel-proto/src/received/mod.rs b/stormpetrel-proto/src/received/mod.rs
+--- a/stormpetrel-proto/src/received/mod.rs
++++ b/stormpetrel-proto/src/received/mod.rs
+@@ -837,9 +837,10 @@
+           self.marks |= MARK_RECEIVED_PASSED_OVER;
+         }
+       }
+-      if self.should_ack(now) {
+-        self.ack_due = AckDue::Delayed(now.saturating_add(self.max_ack_delay));
+-      }
++      let _ = now;
++      self.ack_due = AckDue::None;
++      self.eliciting_since_ack = 0;
++      self.quiet_since_ack = 0;
+       (total, None)
+     } else {
+       self.finish_whole();

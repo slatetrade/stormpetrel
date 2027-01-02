@@ -1075,7 +1075,7 @@ fn our_client_vs_quinn_server_key_updates_over_ten_seconds() {
 
   let mut prev_q_rx_pings = s.server_slot.as_ref().unwrap().1.stats().frame_rx.ping;
   let mut prev_q_tx_pings = s.server_slot.as_ref().unwrap().1.stats().frame_tx.ping;
-  let mut prev_q_rx_acks = s.server_slot.as_ref().unwrap().1.stats().frame_rx.ack;
+  let mut prev_q_rx_acks = s.server_slot.as_ref().unwrap().1.stats().frame_rx.acks;
   let mut prev_our_rx = s.our.rx_datagrams();
 
   for step in 1u64..=3 {
@@ -1103,7 +1103,7 @@ fn our_client_vs_quinn_server_key_updates_over_ten_seconds() {
     let (_, sc) = s.server_slot.as_ref().unwrap();
     let q_rx_pings = sc.stats().frame_rx.ping;
     let q_tx_pings = sc.stats().frame_tx.ping;
-    let q_rx_acks = sc.stats().frame_rx.ack;
+    let q_rx_acks = sc.stats().frame_rx.acks;
     let our_rx = s.our.rx_datagrams();
     assert!(
       q_rx_pings > prev_q_rx_pings,
@@ -1140,7 +1140,7 @@ fn our_client_vs_quinn_server_key_updates_over_ten_seconds() {
   let (_, sc) = s.server_slot.as_ref().unwrap();
   assert!(sc.stats().frame_rx.ping > prev_q_rx_pings);
   assert!(sc.stats().frame_tx.ping > prev_q_tx_pings);
-  assert!(sc.stats().frame_rx.ack > prev_q_rx_acks);
+  assert!(sc.stats().frame_rx.acks > prev_q_rx_acks);
   assert!(s.our.rx_datagrams() > prev_our_rx);
   assert!(s.our.key_updates_supplied() >= 4);
   assert_eq!(sc.stats().path.lost_packets, 0);
@@ -1176,7 +1176,7 @@ fn quinn_client_vs_our_server_key_updates_over_ten_seconds() {
 
   let mut prev_q_rx_pings = s.client_conn.stats().frame_rx.ping;
   let mut prev_q_tx_pings = s.client_conn.stats().frame_tx.ping;
-  let mut prev_q_rx_acks = s.client_conn.stats().frame_rx.ack;
+  let mut prev_q_rx_acks = s.client_conn.stats().frame_rx.acks;
   let mut prev_our_rx = s.our.as_ref().unwrap().rx_datagrams();
 
   for step in 1u64..=3 {
@@ -1200,7 +1200,7 @@ fn quinn_client_vs_our_server_key_updates_over_ten_seconds() {
     assert_eq!(s.client_lost, None);
     let q_rx_pings = s.client_conn.stats().frame_rx.ping;
     let q_tx_pings = s.client_conn.stats().frame_tx.ping;
-    let q_rx_acks = s.client_conn.stats().frame_rx.ack;
+    let q_rx_acks = s.client_conn.stats().frame_rx.acks;
     let our_rx = server.rx_datagrams();
     assert!(
       q_rx_pings > prev_q_rx_pings,
@@ -1237,7 +1237,7 @@ fn quinn_client_vs_our_server_key_updates_over_ten_seconds() {
   assert_eq!(s.client_lost, None);
   assert!(s.client_conn.stats().frame_rx.ping > prev_q_rx_pings);
   assert!(s.client_conn.stats().frame_tx.ping > prev_q_tx_pings);
-  assert!(s.client_conn.stats().frame_rx.ack > prev_q_rx_acks);
+  assert!(s.client_conn.stats().frame_rx.acks > prev_q_rx_acks);
   assert!(server.rx_datagrams() > prev_our_rx);
   assert!(server.key_updates_supplied() >= 4);
   assert_eq!(s.client_conn.stats().path.lost_packets, 0);

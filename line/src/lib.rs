@@ -403,18 +403,20 @@ impl Line {
 
     // Release any held-for-reorder packets whose fallback deadline expired
     // because traffic stopped before `later` more packets were sent.
+    // Scan every held packet rather than stopping at `front`, because jittered
+    // delays can cause a later-held packet's fallback to expire earlier.
     let mut expired = Vec::new();
     for dir in self.reorder_state.values_mut() {
-      while let Some(front) = dir.held.front() {
-        if front.fallback_at <= self.now {
-          if let Some(mut item) = dir.held.pop_front() {
-            item.packet.arrive_at = item.packet.arrive_at.max(item.fallback_at);
-            expired.push(item.packet);
-          }
+      let mut kept = VecDeque::with_capacity(dir.held.len());
+      while let Some(mut item) = dir.held.pop_front() {
+        if item.fallback_at <= self.now {
+          item.packet.arrive_at = item.packet.arrive_at.max(item.fallback_at);
+          expired.push(item.packet);
         } else {
-          break;
+          kept.push_back(item);
         }
       }
+      dir.held = kept;
     }
     for mut pkt in expired {
       pkt.seq = self.next_seq();

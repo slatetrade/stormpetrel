@@ -1167,14 +1167,16 @@ impl Ids {
     }
   }
 
-  /// Returns `true` if our local CID sequence `number` is currently in flight (`Sent`).
-  pub(crate) fn is_our_sent(&self, number: u64) -> bool {
+  /// Returns `true` if a `NEW_CONNECTION_ID` item for `number` may legally
+  /// remain in flight (`Sent`, or already retired by the peer before the ACK
+  /// for the packet carrying `NEW_CONNECTION_ID` arrived).
+  pub(crate) fn may_have_new_id_in_flight(&self, number: u64) -> bool {
     for slot in &self.ours {
-      if slot.state == OurState::Sent && slot.number == number {
-        return true;
+      if slot.state != OurState::Empty && slot.number == number {
+        return slot.state == OurState::Sent;
       }
     }
-    false
+    number > 0 && number < self.next_our_number
   }
 
   /// Returns `true` if a `RETIRE_CONNECTION_ID` for `number` is currently in flight (`Sent`).

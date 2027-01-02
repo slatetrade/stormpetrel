@@ -234,8 +234,10 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
           offset = offset.saturating_add(len);
         }
         Next::Retry(len) => {
+          let is_first = !first_packet_seen;
           first_packet_seen = true;
           if is_datagram
+            && is_first
             && Ro::IS_CLIENT
             && self.state == Handshake::First
             && self.own.end.state() == EndState::Open
@@ -246,8 +248,10 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
           break;
         }
         Next::Versions(len) => {
+          let is_first = !first_packet_seen;
           first_packet_seen = true;
           if is_datagram
+            && is_first
             && Ro::IS_CLIENT
             && self.state == Handshake::First
             && self.own.end.state() == EndState::Open
@@ -428,10 +432,15 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
               self.packets.note(&arrived, reading.asks, arrival.ecn());
               self.heard = now;
 
-              // Step 6: apply deferred CONNECTION_CLOSE.
+              // Step 6: apply deferred CONNECTION_CLOSE (on a server's first
+              // datagram, defer termination to the silent NotOpened rule).
               if let Some(cc) = deferred_close {
                 outcome.saw_close = true;
-                self.apply_peer_close(now, &cc, on);
+                if self.flag(FLAG_SERVER_FIRST_DGRAM) {
+                  let _ = on(Lent::Reason(cc.reason()));
+                } else {
+                  self.apply_peer_close(now, &cc, on);
+                }
                 break;
               }
 
@@ -485,6 +494,7 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
       }
     }
 
+    self.clear_stale_waits();
     outcome
   }
 

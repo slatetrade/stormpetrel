@@ -97,8 +97,8 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
           }
         }
         Item::NewId(n) => {
-          if space != Space::Data || !self.own.ids.is_our_sent(n) {
-            bad_item = Some("connection: NewId item in flight not Sent in Ids");
+          if space != Space::Data || !self.own.ids.may_have_new_id_in_flight(n) {
+            bad_item = Some("connection: NewId item in flight not Sent or retired in Ids");
           }
         }
         Item::RetireId(n) => {

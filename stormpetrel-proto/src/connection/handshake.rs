@@ -223,7 +223,7 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
   // ── Internal handshake transitions ─────────────────────────────────────────
 
   pub(super) fn confirm(&mut self) {
-    if self.state == Handshake::Confirmed {
+    if self.state != Handshake::Complete {
       return;
     }
     self.state = Handshake::Confirmed;

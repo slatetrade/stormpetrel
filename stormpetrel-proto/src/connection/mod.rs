@@ -756,6 +756,8 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
         break;
       }
     }
+
+    self.clear_stale_waits();
   }
 
   /// Returns the next pending connection event in priority order, with

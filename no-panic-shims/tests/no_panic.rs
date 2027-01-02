@@ -43,8 +43,8 @@ use stormpetrel_proto::{
   frame::{ack_encoded_len, decode_frame, decode_payload, encode_ack},
   no_panic_internals::{
     NoPanicKeys, NoPanicPackets, NoPanicRecovery, NoPanicStreams, RESET_CHANCE, keys_move_on,
-    keys_open, keys_seal, packets_build_and_seal, packets_next_open_act_note,
-    received_insert_and_write, recovery_handle_ack, recovery_handle_deadline,
+    keys_open, keys_seal, packets_act, packets_build_and_seal, packets_next, packets_note,
+    packets_open, received_insert_and_write, recovery_handle_ack, recovery_handle_deadline,
     recovery_lifecycle_ops, recovery_restore_path, recovery_sent, reset_write_and_find,
     retry_write_and_check, streams_receive, streams_settle, streams_write_control,
     streams_write_octets, token_read, token_write,
@@ -1200,13 +1200,50 @@ no_panic_shim! {
 }
 
 no_panic_shim! {
-  /// Shim over non-allocating `Packets::{next, open, act, note}`.
-  fn shim_packets_next_open_act_note(
+  /// Shim over `Packets::next`.
+  fn shim_packets_next(p: &NoPanicPackets, rest: &[u8]) -> usize {
+    packets_next(p, rest)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Packets::open`.
+  fn shim_packets_open(
     p: &mut NoPanicPackets,
     now_ns: u64,
+    kind_bits: u8,
+    number_at: usize,
     packet: &mut [u8],
   ) -> usize {
-    packets_next_open_act_note(p, now_ns, packet)
+    packets_open(p, now_ns, kind_bits, number_at, packet)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Packets::act`.
+  fn shim_packets_act(
+    p: &mut NoPanicPackets,
+    now_ns: u64,
+    kind_bits: u8,
+    number: u64,
+    generation: u64,
+    frame_bytes: &[u8],
+  ) -> usize {
+    packets_act(p, now_ns, kind_bits, number, generation, frame_bytes)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Packets::note`.
+  fn shim_packets_note(
+    p: &mut NoPanicPackets,
+    now_ns: u64,
+    kind_bits: u8,
+    number: u64,
+    asks: bool,
+    ecn_bits: u8,
+  ) -> usize {
+    packets_note(p, now_ns, kind_bits, number, asks, ecn_bits)
   }
 }
 
@@ -1222,12 +1259,38 @@ fn packets_hot_paths_are_panic_free() {
       black_box(out.as_mut_slice()),
     ) > 0
   );
+  assert!(shim_packets_next(black_box(&p), black_box(out.as_slice())) > 0);
   assert!(
-    shim_packets_next_open_act_note(
+    shim_packets_open(
       black_box(&mut p),
       black_box(2_000_000),
+      black_box(3),
+      black_box(9),
       black_box(out.as_mut_slice()),
-    ) < usize::MAX
+    ) > 0
+  );
+  let mut sf_buf = [0u8; 64];
+  let sf = Frame::Stream(StreamFrame::new(1, 0, b"hi", false).expect("stream frame"));
+  let sf_len = sf.encode(&mut sf_buf).expect("encode stream frame");
+  assert!(
+    shim_packets_act(
+      black_box(&mut p),
+      black_box(2_000_000),
+      black_box(7),
+      black_box(0),
+      black_box(0),
+      black_box(&sf_buf[..sf_len]),
+    ) > 0
+  );
+  assert!(
+    shim_packets_note(
+      black_box(&mut p),
+      black_box(2_000_000),
+      black_box(3),
+      black_box(0),
+      black_box(true),
+      black_box(0),
+    ) > 0
   );
 }
 

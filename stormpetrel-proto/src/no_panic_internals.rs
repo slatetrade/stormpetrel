@@ -11,7 +11,7 @@ use crate::{
     item::{Control, Item as ConnItem, Lent},
     packet::{Arrived, Next, Opening, Packets},
   },
-  frame::{Frame, StreamDir, decode_frame, decode_payload},
+  frame::{Frame, StreamDir, decode_frame},
   keys::{
     MAX_TOKEN_LEN, Token, TokenAges, TokenFor,
     hollow::{Hollow, HollowKeys},
@@ -778,60 +778,129 @@ pub fn packets_build_and_seal(
   acc.wrapping_add(ctrl.0 as usize)
 }
 
-/// Forwards to non-allocating `Packets::{next, open, act, note}`.
+/// Forwards to `Packets::next`.
 #[inline]
-pub fn packets_next_open_act_note(p: &mut NoPanicPackets, now_ns: u64, packet: &mut [u8]) -> usize {
+pub fn packets_next(p: &NoPanicPackets, rest: &[u8]) -> usize {
+  match p.0.next(rest) {
+    Some(Next::Packet(cut)) => cut.len.wrapping_add(cut.number_at).wrapping_add(1),
+    Some(Next::Retry(n) | Next::Versions(n) | Next::Passed(n)) => n.wrapping_add(1),
+    None => 0,
+  }
+}
+
+/// Forwards to `Packets::open`.
+#[inline]
+pub fn packets_open(
+  p: &mut NoPanicPackets,
+  now_ns: u64,
+  kind_bits: u8,
+  number_at: usize,
+  packet: &mut [u8],
+) -> usize {
+  let kind = match kind_bits & 3 {
+    0 => PacketType::Initial,
+    1 => PacketType::Handshake,
+    2 => PacketType::ZeroRtt,
+    _ => PacketType::OneRtt,
+  };
+  let cut = crate::connection::packet::Cut {
+    kind,
+    len: packet.len(),
+    number_at,
+    to: ConnectionId::EMPTY,
+    from: None,
+    has_token: false,
+  };
+  match p.0.open(Time::from_nanos(now_ns), &cut, packet) {
+    Opening::Open {
+      number,
+      generation,
+      payload,
+    } => (number as usize)
+      .wrapping_add(generation as usize)
+      .wrapping_add(payload.len())
+      .wrapping_add(1),
+    Opening::Again => 2,
+    Opening::NoKeys => 3,
+    Opening::Refused => 4,
+    Opening::Broken(e) => (e.code() as usize).wrapping_add(5),
+  }
+}
+
+/// Forwards to `Packets::act` for a single decoded frame (excluding
+/// `StopSending`, whose internal `reset_place` calls `wait.push` on a
+/// lazy-growth helper verified separately).
+#[inline]
+pub fn packets_act(
+  p: &mut NoPanicPackets,
+  now_ns: u64,
+  kind_bits: u8,
+  number: u64,
+  generation: u64,
+  frame_bytes: &[u8],
+) -> usize {
+  let Ok((_, frame)) = decode_frame(frame_bytes) else {
+    return 0;
+  };
+  if matches!(frame, Frame::StopSending(_)) {
+    return 1;
+  }
+  let kind = match kind_bits & 3 {
+    0 => PacketType::Initial,
+    1 => PacketType::Handshake,
+    2 => PacketType::ZeroRtt,
+    _ => PacketType::OneRtt,
+  };
   let now = Time::from_nanos(now_ns);
+  let arrived = Arrived {
+    at: now,
+    now,
+    kind,
+    number,
+    generation,
+    is_confirmed: (kind_bits & 4) != 0,
+  };
   let mut ctrl = NoPanicControl(0);
-  let mut acc = 0usize;
-  if let Some(next) = p.0.next(packet) {
-    match next {
-      Next::Packet(cut) => {
-        if let Some(slice) = packet.get_mut(..cut.len) {
-          match p.0.open(now, &cut, slice) {
-            Opening::Open {
-              number,
-              generation,
-              payload,
-            } => {
-              let arrived = Arrived {
-                at: now,
-                now,
-                kind: cut.kind,
-                number,
-                generation,
-                is_confirmed: true,
-              };
-              if let Some(plain) = slice.get(payload)
-                && let Ok(iter) = decode_payload(plain)
-              {
-                for frame in iter.flatten() {
-                  if matches!(frame, Frame::StopSending(_)) {
-                    continue;
-                  }
-                  let handled = p
-                    .0
-                    .act(&arrived, &frame, &mut ctrl, &mut |lent| match lent {
-                      Lent::Stream(sp) => sp.octets.len(),
-                      Lent::Crypto(cp) => cp.octets.len(),
-                      Lent::Datagram(d) | Lent::Token(d) | Lent::Reason(d) => d.len(),
-                    });
-                  acc = acc.wrapping_add(usize::from(handled.is_ok()));
-                }
-              }
-              p.0.note(&arrived, true, EcnCodepoint::NotEct);
-            }
-            Opening::Again => acc = acc.wrapping_add(2),
-            Opening::NoKeys => acc = acc.wrapping_add(3),
-            Opening::Refused => acc = acc.wrapping_add(4),
-            Opening::Broken(e) => acc = acc.wrapping_add(e.code() as usize),
-          }
-        }
-      }
-      Next::Retry(n) | Next::Versions(n) | Next::Passed(n) => {
-        acc = acc.wrapping_add(n);
-      }
-    }
+  let mut acc = 1usize;
+  let handled = p
+    .0
+    .act(&arrived, &frame, &mut ctrl, &mut |lent| match lent {
+      Lent::Stream(sp) => sp.octets.len(),
+      Lent::Crypto(cp) => cp.octets.len(),
+      Lent::Datagram(d) | Lent::Token(d) | Lent::Reason(d) => d.len(),
+    });
+  match handled {
+    Ok(b) => acc = acc.wrapping_add(usize::from(b)),
+    Err(e) => acc = acc.wrapping_add(e.code() as usize),
   }
   acc.wrapping_add(ctrl.0 as usize)
+}
+
+/// Forwards to `Packets::note`.
+#[inline]
+pub fn packets_note(
+  p: &mut NoPanicPackets,
+  now_ns: u64,
+  kind_bits: u8,
+  number: u64,
+  asks: bool,
+  ecn_bits: u8,
+) -> usize {
+  let kind = match kind_bits & 3 {
+    0 => PacketType::Initial,
+    1 => PacketType::Handshake,
+    2 => PacketType::ZeroRtt,
+    _ => PacketType::OneRtt,
+  };
+  let now = Time::from_nanos(now_ns);
+  let arrived = Arrived {
+    at: now,
+    now,
+    kind,
+    number,
+    generation: 0,
+    is_confirmed: true,
+  };
+  p.0.note(&arrived, asks, ecn_of(ecn_bits));
+  usize::from(p.0.received().should_ack(space_of(kind_bits), now)).wrapping_add(1)
 }

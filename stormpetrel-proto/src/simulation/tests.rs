@@ -50,19 +50,35 @@ fn received_check_digest_and_marks() {
   let d1 = rx.digest();
   assert_ne!(d0, d1);
 
-  // Trigger 33rd disjoint range eviction mark.
-  for i in 0..33u64 {
-    let pn = 1_000 + i * 2;
-    assert!(rx.insert(
-      Time::from_nanos((20 + i) * MS),
-      pn,
-      false,
-      EcnCodepoint::NotEct
-    ));
-    rx.check().unwrap();
-  }
+  // Trigger below-window refusal mark, passed-over mark, cut mark, and held-back mark.
+  assert!(rx.insert(Time::from_nanos(20 * MS), 2_000, true, EcnCodepoint::NotEct));
+  assert!(!rx.insert(Time::from_nanos(21 * MS), 0, false, EcnCodepoint::NotEct));
+  rx.check().unwrap();
+  let mut buf = [0u8; 64];
+  // Room 10 fits only the newest range [2000..=2000] plus ECN counts when
+  // another range is open, exercising both `received.cut` and `received.passed_over`.
+  assert!(rx.insert(Time::from_nanos(22 * MS), 1_998, true, EcnCodepoint::NotEct));
+  let (_, cut_item) = rx
+    .write(Time::from_nanos(23 * MS), 10, 0, &mut buf)
+    .unwrap();
+  assert!(cut_item.is_none());
   let m2 = rx.marks();
-  assert_ne!(m2 & MARK_RECEIVED_RANGE_EVICTED, 0);
+  assert_ne!(m2 & MARK_RECEIVED_BELOW_WINDOW, 0);
+  assert_ne!(m2 & MARK_RECEIVED_CUT, 0);
+  assert_ne!(m2 & MARK_RECEIVED_PASSED_OVER, 0);
+
+  // Trigger held-back mark when a late packet arrives after a whole frame.
+  let mut hb = Received::new(Space::Data);
+  for pn in [1u64, 2, 3, 5] {
+    assert!(hb.insert(Time::from_nanos(MS), pn, true, EcnCodepoint::NotEct));
+  }
+  let (_, Some(largest)) = hb.write(Time::from_nanos(2 * MS), 64, 0, &mut buf).unwrap() else {
+    panic!("expected whole frame");
+  };
+  assert!(hb.insert(Time::from_nanos(3 * MS), 4, true, EcnCodepoint::NotEct));
+  hb.ack_acked(largest);
+  hb.check().unwrap();
+  assert_ne!(hb.marks() & MARK_RECEIVED_HELD_BACK, 0);
 
   // Deterministic digest across two independent instances.
   let mut a = Received::new(Space::Data);
@@ -148,17 +164,25 @@ fn recovery_digest_is_identical_across_lazy_and_reserved_capacities() {
 fn recovery_all_marks_are_reachable_and_named() {
   let mut seen: u128 = 0;
 
-  // Received marks (0, 1, 2).
+  // Received marks (0, 1, 2, 114, 115, 116).
   let mut rx = Received::new(Space::Data);
+  let mut ack_buf = [0u8; 64];
   rx.insert(Time::from_nanos(MS), 10, true, EcnCodepoint::Ce);
-  for i in 0..33u64 {
-    rx.insert(
-      Time::from_nanos((10 + i) * MS),
-      100 + i * 2,
-      false,
-      EcnCodepoint::NotEct,
-    );
-  }
+  rx.insert(Time::from_nanos(2 * MS), 2_000, true, EcnCodepoint::NotEct);
+  rx.insert(Time::from_nanos(3 * MS), 0, false, EcnCodepoint::NotEct);
+  rx.insert(Time::from_nanos(4 * MS), 1_998, true, EcnCodepoint::NotEct);
+  let (_, cut_item) = rx
+    .write(Time::from_nanos(5 * MS), 10, 0, &mut ack_buf)
+    .unwrap();
+  assert!(cut_item.is_none());
+  let (_, Some(largest)) = rx
+    .write(Time::from_nanos(6 * MS), 64, 0, &mut ack_buf)
+    .unwrap()
+  else {
+    panic!("expected whole frame");
+  };
+  rx.insert(Time::from_nanos(7 * MS), 1_999, true, EcnCodepoint::NotEct);
+  rx.ack_acked(largest);
   seen |= rx.marks();
 
   // Recovery marks (3..17).
@@ -508,9 +532,17 @@ fn recovery_all_marks_are_reachable_and_named() {
 
 #[test]
 fn reserved_marks_layout() {
-  assert_eq!(MARKS.len(), 114);
+  assert_eq!(MARKS.len(), 117);
   assert!(MARKS[..34].iter().all(|name| !name.is_empty()));
-  assert!(MARKS[34..].iter().all(|name| name.is_empty()));
+  assert!(MARKS[114..].iter().all(|name| !name.is_empty()));
+  for (i, a) in MARKS.iter().enumerate() {
+    if a.is_empty() {
+      continue;
+    }
+    for (j, b) in MARKS.iter().enumerate().skip(i + 1) {
+      assert_ne!(a, b, "duplicate mark name `{a}` at slots {i} and {j}");
+    }
+  }
 }
 
 #[cfg(any(feature = "alloc", feature = "std"))]

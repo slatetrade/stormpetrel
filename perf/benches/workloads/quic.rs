@@ -33,6 +33,9 @@
 //!   each followed by encoding an `ACK` for two and pruning the range.
 //! - `quic_received_encoded_len`: `n` calls to `Received::encoded_len` over a
 //!   four-range received tracker.
+//! - `quic_received_late_1000`: `n` packets (500 at `lo`, 1,000 at `hi`) each
+//!   delayed up to 170 places, with an `ACK` frame written behind every second
+//!   arrival.
 //! - `quic_stream_in_order_take`: `n` contiguous 1 KiB `STREAM` pieces received
 //!   in order and taken immediately.
 //! - `quic_stream_gap_64k`: `n` rounds buffering 64 KiB behind a 1 KiB gap then
@@ -50,7 +53,8 @@ use std::hint::black_box;
 
 use stormpetrel_proto::{
   __bench::{
-    BenchFullRing, BenchKeys, BenchReceived, BenchRecovery, BenchStreamRecv, BenchStreamSend,
+    BenchFullRing, BenchKeys, BenchPacketAckAlone, BenchPacketRecv, BenchPacketSend, BenchReceived,
+    BenchRecovery, BenchStreamRecv, BenchStreamSend,
   },
   AckRange, ConnectionId, EncodedPacketNumber, EndpointRole, Frame, InitialHeader, LongHeader,
   LongHeaderKind, PacketNumberLen, ShortHeader, StreamFrame, TransportParameters,
@@ -532,6 +536,33 @@ pub(super) fn received_encoded_len(n: usize, region: &mut Region<'_>) {
   });
 }
 
+pub(super) fn received_late_1000(n: usize, region: &mut Region<'_>) {
+  const WARMUP: usize = 256;
+  const TAIL: usize = 200;
+  let total = WARMUP + n + TAIL;
+  let mut arrivals: Vec<(u64, u64)> = Vec::with_capacity(total);
+  let mut rng = 0x517c_c1b7_2722_0a95u64;
+  for k in 0..total as u64 {
+    rng = rng
+      .wrapping_mul(6_364_136_223_846_793_005)
+      .wrapping_add(1_442_695_040_888_963_407);
+    let jitter = (rng >> 32) % 171;
+    arrivals.push((((k + jitter) << 16) | (rng & 0xffff), k));
+  }
+  arrivals.sort_unstable();
+  let all_pns: Vec<u64> = arrivals.into_iter().map(|(_, pn)| pn).collect();
+  let warmup_pns = &all_pns[..WARMUP];
+  let measured_pns = &all_pns[WARMUP..WARMUP + n];
+
+  let bench = BenchReceived::with_late_warmup(warmup_pns);
+  let mut out = [0u8; 1_200];
+  assert!(bench.run_late_from(measured_pns, &mut out) > 0);
+
+  region(&mut || {
+    black_box(bench.run_late_from(black_box(measured_pns), black_box(&mut out)));
+  });
+}
+
 static STREAM_CHUNK_1K: [u8; 1_024] = [0x5au8; 1_024];
 static STREAM_CHUNK_16K: [u8; 16_384] = [0x3cu8; 16_384];
 
@@ -602,5 +633,41 @@ pub(super) fn open_1200(n: usize, region: &mut Region<'_>) {
       acc = acc.wrapping_add(keys.open(black_box(at), black_box(&mut packet)));
     }
     black_box(acc);
+  });
+}
+
+pub(super) fn packet_send_1000(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchPacketSend::new(1_452).expect("reserve packet send");
+  assert!(bench.run_send_stream(1) > 1_400);
+
+  region(&mut || {
+    black_box(bench.run_send_stream(black_box(n)));
+  });
+}
+
+pub(super) fn packet_receive_1000(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchPacketRecv::new().expect("reserve packet recv");
+  assert_eq!(bench.run_receive(1), 1_452 - 23 - 16);
+
+  region(&mut || {
+    black_box(bench.run_receive(black_box(n)));
+  });
+}
+
+pub(super) fn packet_ack_alone_1000(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchPacketAckAlone::new().expect("reserve packet ack alone");
+  assert!(bench.run_ack_alone(1) >= 30);
+
+  region(&mut || {
+    black_box(bench.run_ack_alone(black_box(n)));
+  });
+}
+
+pub(super) fn packet_small_frames_1000(n: usize, region: &mut Region<'_>) {
+  let mut bench = BenchPacketSend::new(1_200).expect("reserve packet small frames");
+  assert!(bench.run_small_frames(1) > 100);
+
+  region(&mut || {
+    black_box(bench.run_small_frames(black_box(n)));
   });
 }

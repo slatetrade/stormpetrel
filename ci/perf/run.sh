@@ -354,19 +354,14 @@ alloc_base=""
 if [ "$base_has_perf" -eq 1 ]; then
   outcome="NOT MEASURED: the base side did not build"
   if ! build_side base; then
-    if [ "$want_icount" -eq 1 ] && [ "$want_alloc" -eq 0 ] && [ "$want_wall" -eq 0 ]; then
-      echo "perf: base failed to build with head's perf overlay; rebuilding base with its own perf sources"
-      materialise_base "$base" 0
-      host="$(rustc -vV | sed -n 's/^host: //p')"
-      resolve_base_lock "$host"
-      build_side base || {
-        echo "::error::the base side did not build even with its own perf sources."
-        exit 1
-      }
-    else
-      echo "::error::the base side did not build."
+    echo "perf: base failed to build with head's perf overlay; rebuilding base with its own perf sources"
+    materialise_base "$base" 0
+    host="$(rustc -vV | sed -n 's/^host: //p')"
+    resolve_base_lock "$host"
+    build_side base || {
+      echo "::error::the base side did not build even with its own perf sources."
       exit 1
-    fi
+    }
   fi
   compiled base
   python3 "$perf_dir/sides.py" features \

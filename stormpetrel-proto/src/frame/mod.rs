@@ -118,11 +118,6 @@ pub struct AckRange {
 }
 
 impl AckRange {
-  pub(crate) const ZERO: Self = Self {
-    smallest: 0,
-    largest: 0,
-  };
-
   /// Creates an inclusive packet number range `[smallest, largest]`.
   ///
   /// Returns [`FrameError::InvalidAckRange`] if `smallest > largest` or

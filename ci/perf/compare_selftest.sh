@@ -162,6 +162,8 @@ reading "$tmp/arm.json" arch=aarch64
 reading "$tmp/arm_base.json" arch=aarch64
 reading "$tmp/alloc_base.json" kind=alloc
 reading "$tmp/alloc_up2.json" kind=alloc quic_short_header=1.02
+reading "$tmp/alloc_with_new.json" kind=alloc add=quic_recovery_ack_1000
+reading "$tmp/alloc_with_new_and_reg.json" kind=alloc add=quic_recovery_ack_1000 quic_short_header=1.02
 reading "$tmp/spread_wide.json" quic_short_header.spread=0.44958345
 reading "$tmp/spread_ok.json" quic_short_header.spread=0.18051854
 reading "$tmp/spread_j1_real.json" quic_ack_64.spread=0.04974175
@@ -195,6 +197,14 @@ check "a shared row regression still fails beside a new row" 1 \
   "::error::quic_short_header (icount)" -- $(count base with_new_and_reg)
 check "a row dropped from head is still refused" 1 \
   "outcome: NOT MEASURED: the two sides measured" -- $(count base short)
+check "a new alloc row absent from base passes as not measured" 0 \
+  '| `quic_recovery_ack_1000` | recovery | - | 100,000 | - | 200,000 | - | - | - | 2.000 | not measured — not in base |' -- \
+  --kind alloc --base "$tmp/alloc_base.json" --head "$tmp/alloc_with_new.json" \
+  --threshold 1.0 --ratio-tolerance 0.15
+check "a shared alloc row regression still fails beside a new row" 1 \
+  "::error::quic_short_header (alloc)" -- \
+  --kind alloc --base "$tmp/alloc_base.json" --head "$tmp/alloc_with_new_and_reg.json" \
+  --threshold 1.0 --ratio-tolerance 0.15
 
 check "an icount/ acceptance above the delta passes" 0 "accepted (<= +3%)" -- \
   $(count base up2) --accept-file "$tmp/icount_ok.txt"

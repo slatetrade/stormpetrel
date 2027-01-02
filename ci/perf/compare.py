@@ -240,7 +240,7 @@ def main():
 
   only_base = sorted(set(base["workloads"]) - set(head["workloads"]))
   only_head = sorted(set(head["workloads"]) - set(base["workloads"]))
-  if only_base or (not counting and only_head):
+  if only_base:
     refuse(
       "the two sides measured different workloads — the instrument is not the same on "
       f"both.\n  only in base: {only_base}\n  only in head: {only_head}"

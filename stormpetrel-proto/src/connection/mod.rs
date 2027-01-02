@@ -219,12 +219,7 @@ pub struct Transmit {
 impl Transmit {
   #[cfg(any(feature = "alloc", feature = "std"))]
   #[inline]
-  pub(super) const fn new(
-    path: Path,
-    len: usize,
-    segment: Option<usize>,
-    ecn: EcnCodepoint,
-  ) -> Self {
+  const fn new(path: Path, len: usize, segment: Option<usize>, ecn: EcnCodepoint) -> Self {
     Self {
       path,
       len,
@@ -360,7 +355,7 @@ pub enum Event {
 #[cfg(any(feature = "alloc", feature = "std"))]
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 #[repr(u8)]
-pub(super) enum Handshake {
+enum Handshake {
   First = 0,
   Keys = 1,
   Complete = 2,
@@ -368,22 +363,22 @@ pub(super) enum Handshake {
 }
 
 #[cfg(any(feature = "alloc", feature = "std"))]
-pub(super) const EVT_WANTS_KEYS: u8 = 1 << 0;
+const EVT_WANTS_KEYS: u8 = 1 << 0;
 #[cfg(any(feature = "alloc", feature = "std"))]
-pub(super) const EVT_CONFIRMED: u8 = 1 << 1;
+const EVT_CONFIRMED: u8 = 1 << 1;
 #[cfg(any(feature = "alloc", feature = "std"))]
-pub(super) const EVT_IDS: u8 = 1 << 2;
+const EVT_IDS: u8 = 1 << 2;
 
 #[cfg(any(feature = "alloc", feature = "std"))]
-pub(super) const FLAG_KNOWS_PEER: u8 = 1 << 0;
+const FLAG_KNOWS_PEER: u8 = 1 << 0;
 #[cfg(any(feature = "alloc", feature = "std"))]
-pub(super) const FLAG_SAW_FIRST_INITIAL: u8 = 1 << 1;
+const FLAG_SAW_FIRST_INITIAL: u8 = 1 << 1;
 #[cfg(any(feature = "alloc", feature = "std"))]
-pub(super) const FLAG_SERVER_FIRST_DGRAM: u8 = 1 << 2;
+const FLAG_SERVER_FIRST_DGRAM: u8 = 1 << 2;
 #[cfg(any(feature = "alloc", feature = "std"))]
-pub(super) const FLAG_SERVER_ENDED_INITIAL: u8 = 1 << 3;
+const FLAG_SERVER_ENDED_INITIAL: u8 = 1 << 3;
 #[cfg(any(feature = "alloc", feature = "std"))]
-pub(super) const FLAG_SKIP_SEEDED: u8 = 1 << 4;
+const FLAG_SKIP_SEEDED: u8 = 1 << 4;
 
 /// Minimum remaining anti-amplification allowance required to arm an ACK
 /// deadline so a blocked server never spins on an unsent ACK.
@@ -394,28 +389,28 @@ const MIN_ACK_ALLOWS: u64 = 128;
 #[cfg(any(feature = "alloc", feature = "std"))]
 #[cfg_attr(docsrs, doc(cfg(any(feature = "alloc", feature = "std"))))]
 pub struct Connection<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator = Global> {
-  pub(super) packets: Packets<C, B, A>,
-  pub(super) own: Own,
-  pub(super) crypto: C,
-  pub(super) config: Config,
-  pub(super) state: Handshake,
-  pub(super) probes: [u8; 3],
-  pub(super) waits: [Option<Time>; 2],
-  pub(super) seen: Time,
-  pub(super) heard: Time,
-  pub(super) first: Seen,
-  pub(super) our_first_id: ConnectionId,
-  pub(super) token: Block<u8, A>,
-  pub(super) token_len: u16,
-  pub(super) first_one_rtt: Option<u64>,
-  pub(super) spin: Option<bool>,
-  pub(super) reason: Option<B>,
-  pub(super) events: u8,
-  pub(super) flags: u8,
+  packets: Packets<C, B, A>,
+  own: Own,
+  crypto: C,
+  config: Config,
+  state: Handshake,
+  probes: [u8; 3],
+  waits: [Option<Time>; 2],
+  seen: Time,
+  heard: Time,
+  first: Seen,
+  our_first_id: ConnectionId,
+  token: Block<u8, A>,
+  token_len: u16,
+  first_one_rtt: Option<u64>,
+  spin: Option<bool>,
+  reason: Option<B>,
+  events: u8,
+  flags: u8,
   #[cfg(feature = "simulation")]
-  pub(super) marks: u128,
+  marks: u128,
   #[cfg(feature = "simulation")]
-  pub(super) last_deadline: Option<Time>,
+  last_deadline: Option<Time>,
   role: PhantomData<Ro>,
 }
 

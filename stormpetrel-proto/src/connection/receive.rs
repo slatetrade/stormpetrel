@@ -50,6 +50,9 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
   ) -> Handled {
     self.seen = self.seen.max(arrival.at());
     let now = self.seen;
+    if super::planted_mistake() == 3 {
+      self.heard = now;
+    }
     if matches!(self.own.end.state(), EndState::Draining | EndState::Over) {
       return Handled::Whole;
     }
@@ -119,6 +122,9 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
       return Handled::Whole;
     }
 
+    if super::planted_mistake() == 5 {
+      let _ = self.own.paths.came(&arrival.path(), rest.len());
+    }
     let on_path_in_use = self
       .own
       .paths
@@ -379,7 +385,11 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
 
               // Step 4: pass-2 frame execution (deferring CONNECTION_CLOSE to Step 6).
               let arrived = Arrived {
-                at: arrival.at(),
+                at: if super::planted_mistake() == 6 && !is_datagram {
+                  now
+                } else {
+                  arrival.at()
+                },
                 now,
                 kind: cut.kind,
                 number,
@@ -451,15 +461,18 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
                 self.clear_space_queues(Space::Initial);
               }
 
-              if Ro::IS_CLIENT
-                && self.state != Handshake::Confirmed
-                && let Some(first_1rtt) = self.first_one_rtt
-                && self
-                  .packets
-                  .recovery
-                  .largest_acked(Space::Data)
-                  .is_some_and(|la| la >= first_1rtt)
-              {
+              let confirmed_by_ack = if super::planted_mistake() == 1 {
+                self.packets.recovery.largest_acked(Space::Data).is_some()
+              } else {
+                self.first_one_rtt.is_some_and(|first_1rtt| {
+                  self
+                    .packets
+                    .recovery
+                    .largest_acked(Space::Data)
+                    .is_some_and(|la| la >= first_1rtt)
+                })
+              };
+              if Ro::IS_CLIENT && self.state != Handshake::Confirmed && confirmed_by_ack {
                 #[cfg(feature = "simulation")]
                 {
                   self.marks |= MARK_HANDSHAKE_CLIENT_CONFIRMED_BY_ACK;
@@ -578,7 +591,12 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
       let replacement = if spot == Spot::InUse {
         match self.own.ids.take() {
           Some(next) => Some(next),
-          None => continue,
+          None => {
+            if super::planted_mistake() == 7 {
+              let _ = self.own.ids.release(num);
+            }
+            continue;
+          }
         }
       } else {
         None

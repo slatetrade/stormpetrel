@@ -664,6 +664,29 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator + Clone> Connection<Server, C, B, A
   }
 }
 
+#[cfg(test)]
+std::thread_local! {
+  static PLANTED_MISTAKE: core::cell::Cell<u8> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[inline]
+pub(super) fn set_planted_mistake(m: u8) {
+  PLANTED_MISTAKE.with(|c| c.set(m));
+}
+
+#[cfg(test)]
+#[inline]
+pub(super) fn planted_mistake() -> u8 {
+  PLANTED_MISTAKE.with(core::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+#[inline]
+pub(super) const fn planted_mistake() -> u8 {
+  0
+}
+
 #[cfg(any(feature = "alloc", feature = "std"))]
 impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> {
   /// Returns the earliest timestamp at which [`handle_deadline`](Self::handle_deadline)
@@ -689,7 +712,7 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
         consider(self.own.paths.deadline());
         consider(self.packets.recovery.deadline(&self.recovery_view()));
 
-        if self.own.paths.allows(Spot::InUse) >= MIN_ACK_ALLOWS {
+        if planted_mistake() == 4 || self.own.paths.allows(Spot::InUse) >= MIN_ACK_ALLOWS {
           if self.packets.levels.has(PacketType::Initial) {
             consider(self.packets.received.ack_deadline(Space::Initial));
           }

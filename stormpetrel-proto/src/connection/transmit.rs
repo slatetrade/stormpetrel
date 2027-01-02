@@ -286,7 +286,8 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
       return None;
     }
 
-    if Ro::IS_CLIENT
+    if super::planted_mistake() != 8
+      && Ro::IS_CLIENT
       && has_initial
       && at < INITIAL_DATAGRAM as usize
       && max_len >= INITIAL_DATAGRAM as usize
@@ -348,13 +349,18 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
         klen = klen.saturating_add(1);
       }
     }
+    let probe_ecn = if super::planted_mistake() == 9 && self.packets.recovery.ecn_capable() {
+      EcnCodepoint::Ect0
+    } else {
+      EcnCodepoint::NotEct
+    };
     self.emit_datagram(
       now,
       kinds.get(..klen).unwrap_or(&[]),
       Some(probe_space),
       Why::Room,
       max_len,
-      EcnCodepoint::NotEct,
+      probe_ecn,
       out,
     )
   }
@@ -504,6 +510,17 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
       let Some(draft) = drafts.get(idx).and_then(|d| *d) else {
         continue;
       };
+      if super::planted_mistake() == 2
+        && Ro::IS_CLIENT
+        && draft.kind == PacketType::Initial
+        && drafts
+          .get(..draft_count)
+          .unwrap_or(&[])
+          .iter()
+          .any(|d| d.is_some_and(|x| x.kind == PacketType::Handshake))
+      {
+        self.packets.end_level(PacketType::Initial, &mut self.own);
+      }
       let Some(budget) = out.get_mut(..max_len) else {
         break;
       };

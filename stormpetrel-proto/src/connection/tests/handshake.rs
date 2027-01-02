@@ -2790,3 +2790,82 @@ fn server_with_initial_and_handshake_keys_grows_window_on_continuous_stream() {
     );
   }
 }
+
+#[test]
+fn verify_all_ten_handshake_mistakes_and_idle_ruling_turn_red() {
+  struct ResetGuard;
+  impl Drop for ResetGuard {
+    fn drop(&mut self) {
+      crate::connection::set_planted_mistake(0);
+    }
+  }
+
+  let cases: [(u8, &str, fn()); 11] = [
+    (
+      1,
+      "mistake 1: client confirmed by early-data ACK",
+      a_client_that_is_complete_keeps_its_handshake_keys,
+    ),
+    (
+      2,
+      "mistake 2: Initial keys discarded before datagram sealed",
+      client_initial_keys_discarded_strictly_after_sealing_coalesced_initial_and_handshake,
+    ),
+    (
+      3,
+      "mistake 3: heard moves on unopened datagram",
+      unopened_datagram_does_not_advance_heard_or_idle_timer,
+    ),
+    (
+      4,
+      "mistake 4: anti-amplification server has overdue deadline",
+      server_blocked_by_anti_amplification_has_no_overdue_deadline,
+    ),
+    (
+      5,
+      "mistake 5: kept early datagram credits 3x twice",
+      kept_early_datagram_credits_anti_amplification_once,
+    ),
+    (
+      6,
+      "mistake 6: ACK of kept packet reports zero delay",
+      the_first_two_datagrams_change_places,
+    ),
+    (
+      7,
+      "mistake 7: peer CID released while still held by path in use",
+      an_id_is_asked_back_and_there_is_no_other,
+    ),
+    (
+      8,
+      "mistake 8: client Initial close unpadded (60 octets)",
+      a_close_with_initial_keys_alone,
+    ),
+    (
+      9,
+      "mistake 9: PTO probe marked ECT(0)",
+      a_line_that_throws_marked_packets_away,
+    ),
+    (
+      10,
+      "mistake 10: client never calls end.completed()",
+      an_initial_ping_each_29_seconds,
+    ),
+    (
+      11,
+      "ruling: empty Initial/Handshake build calls recovery.idle()",
+      server_with_initial_and_handshake_keys_grows_window_on_continuous_stream,
+    ),
+  ];
+
+  for (id, name, test_fn) in cases {
+    let _guard = ResetGuard;
+    crate::connection::set_planted_mistake(id);
+    let res = std::panic::catch_unwind(test_fn);
+    crate::connection::set_planted_mistake(0);
+    assert!(
+      res.is_err(),
+      "{name} (id={id}) MUST fail its test, but passed!"
+    );
+  }
+}

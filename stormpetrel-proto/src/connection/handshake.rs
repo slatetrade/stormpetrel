@@ -182,7 +182,9 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
     }
 
     self.packets.levels.complete();
-    self.own.end.completed();
+    if !(super::planted_mistake() == 10 && Ro::IS_CLIENT) {
+      self.own.end.completed();
+    }
     self.state = Handshake::Complete;
 
     if !Ro::IS_CLIENT {

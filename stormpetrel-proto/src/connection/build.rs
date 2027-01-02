@@ -589,6 +589,15 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
       }
       Why::Room => {
         if !waits_before && !ack_due {
+          if super::planted_mistake() == 11
+            && self
+              .recovery
+              .in_flight()
+              .saturating_add(u64::from(self.size))
+              <= self.recovery.window()
+          {
+            self.recovery.idle();
+          }
           return None;
         }
         if !waits_before && !ping_with_ack_due {

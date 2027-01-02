@@ -49,18 +49,18 @@ const MAX_SIM_TIME: Duration = Duration::from_secs(300);
 const HAND_WIRE_US: u64 = 267_060;
 const HAND_HOME_US: u64 = 373_130;
 
-/// Own-median regression guard (`0` until filled from the baseline CI run).
+/// Own-median regression guard (`<= 1.05x` each line's observed median).
 const BASELINE_MEDIAN_US: &[(&str, u64)] = &[
-  ("wire", 0),
-  ("home", 0),
-  ("shallow", 0),
-  ("deep", 0),
-  ("mobile", 0),
-  ("far", 0),
-  ("lossy", 0),
-  ("rows", 0),
-  ("mixed", 0),
-  ("space", 0),
+  ("wire", 266_797),
+  ("home", 369_635),
+  ("shallow", 569_786),
+  ("deep", 1_477_306),
+  ("mobile", 4_520_988),
+  ("far", 2_869_113),
+  ("lossy", 12_764_590),
+  ("rows", 1_676_202),
+  ("mixed", 679_420),
+  ("space", 25_586_760),
 ];
 
 #[inline]
@@ -901,12 +901,9 @@ fn wire_and_home_match_hand_reckoning_and_repeat_identically() {
 #[cfg_attr(miri, ignore = "ten bad-line recovery sweeps exceed Miri crate budget")]
 fn ten_bad_lines_down_recovery_baseline() {
   let started = Instant::now();
-  let mut report_lines = Vec::new();
-  report_lines.push(std::string::String::from(
-    "| Line | Seeds | med (ms) | worst (ms) | cuts (med/max) | undos | pc | first_cut_ms | held_lost | wrong | line_lost/qdrop | room_full | win% | pace% | tx_data/ack (bytes) | pto | k | min/max/end_cwnd | srtt/min_rtt | wall_ms |",
-  ));
-
-  let mut unset_baselines = Vec::new();
+  std::eprintln!(
+    "| Line | Seeds | med (ms) | worst (ms) | cuts (med/max) | undos | pc | first_cut_ms | held_lost | wrong | line_lost/qdrop | room_full | win% | pace% | tx_data/ack (bytes) | pto | k | min/max/end_cwnd | srtt/min_rtt | wall_ms |"
+  );
 
   for (line_idx, spec) in BAD_LINES.iter().enumerate() {
     let line_start = Instant::now();
@@ -1035,7 +1032,6 @@ fn ten_bad_lines_down_recovery_baseline() {
       wall_ms,
     );
     std::eprintln!("{line_row}");
-    report_lines.push(line_row);
 
     let med_us = med_elapsed.as_micros() as u64;
     let baseline_us = BASELINE_MEDIAN_US
@@ -1043,29 +1039,17 @@ fn ten_bad_lines_down_recovery_baseline() {
       .find(|&&(name, _)| name == spec.name)
       .map(|&(_, v)| v)
       .expect("baseline entry");
-    if baseline_us == 0 {
-      unset_baselines.push((spec.name, med_us));
-    } else {
-      let ceiling_us = baseline_us * 105 / 100;
-      assert!(
-        med_us <= ceiling_us,
-        "line={} median {med_us} us regressed past 1.05x baseline {baseline_us} us (cap {ceiling_us} us)",
-        spec.name
-      );
-    }
+    let ceiling_us = baseline_us * 105 / 100;
+    assert!(
+      med_us <= ceiling_us,
+      "line={} median {med_us} us regressed past 1.05x baseline {baseline_us} us (cap {ceiling_us} us)",
+      spec.name
+    );
   }
 
   let total_wall = started.elapsed();
   std::eprintln!(
     "BAD_LINES_RECOVERY_TOTAL_WALL={:.2}s",
     total_wall.as_secs_f64()
-  );
-
-  assert!(
-    unset_baselines.is_empty(),
-    "Discovery run complete ({:.2}s). Lock BASELINE_MEDIAN_US with:\n{:?}\n\n{}\n",
-    total_wall.as_secs_f64(),
-    unset_baselines,
-    report_lines.join("\n"),
   );
 }

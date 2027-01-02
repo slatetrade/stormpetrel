@@ -989,7 +989,9 @@ fn build_order_cancel_end_level_ack_reclaim_padding_skips_and_close() {
   assert!(ctrl.settled_items.iter().any(|&(it, f)| it == Item::Token && f == Fate::Lost));
 
   // end_level(Initial) discards recovery BEFORE streams so pending Initial
-  // CRYPTO items settle cleanly and check passes.
+  // CRYPTO items settle cleanly, resets Initial's inline Receipts tracker
+  // without touching Handshake or Data, and end_level(Handshake) resets
+  // Handshake without touching Data.
   let mut pair5 = PlainPair::new(limits, None, u64::MAX);
   let mut ctrl5 = VecControl::new();
   pair5
@@ -997,12 +999,42 @@ fn build_order_cancel_end_level_ack_reclaim_padding_skips_and_close() {
     .streams_mut()
     .write_crypto(Level::Initial, vec![0x55; 200])
     .unwrap();
+  assert!(
+    pair5
+      .client
+      .received_mut()
+      .insert(Space::Initial, t0, 0, true, EcnCodepoint::NotEct)
+  );
+  assert!(
+    pair5
+      .client
+      .received_mut()
+      .insert(Space::Handshake, t0, 0, true, EcnCodepoint::NotEct)
+  );
+  assert!(
+    pair5
+      .client
+      .received_mut()
+      .insert(Space::Data, t0, 0, true, EcnCodepoint::NotEct)
+  );
   let ask_i = ask_for(PacketType::Initial, pair5.server_cid, pair5.client_cid, Why::Room);
   let _ = build_and_seal_one(&mut pair5.client, &mut ctrl5, t0, &ask_i, &mut out).unwrap();
   assert!(pair5.client.recovery().in_flight() > 0);
   pair5.client.end_level(PacketType::Initial, &mut ctrl5);
   assert_eq!(pair5.client.recovery().in_flight(), 0);
   assert!(!pair5.client.levels().has(PacketType::Initial));
+  assert_eq!(pair5.client.received().largest_seen(Space::Initial), None);
+  assert!(!pair5.client.received().should_ack(Space::Initial, t0));
+  assert_eq!(
+    pair5.client.received().largest_seen(Space::Handshake),
+    Some(0)
+  );
+  assert_eq!(pair5.client.received().largest_seen(Space::Data), Some(0));
+  pair5.client.end_level(PacketType::Handshake, &mut ctrl5);
+  assert!(!pair5.client.levels().has(PacketType::Handshake));
+  assert_eq!(pair5.client.received().largest_seen(Space::Handshake), None);
+  assert!(!pair5.client.received().should_ack(Space::Handshake, t0));
+  assert_eq!(pair5.client.received().largest_seen(Space::Data), Some(0));
   #[cfg(feature = "simulation")]
   pair5.client.check().unwrap();
 
@@ -1315,6 +1347,7 @@ fn an_ack_of_512_ranges() {
     .with_max_packets_in_flight(64)
     .with_max_items(128)
     .with_max_chunks(64)
+    .with_max_datagrams(8)
     .with_connection_window(1 << 24)
     .with_stream_window(1 << 22);
   let mut pair = PlainPair::new(limits, Some(1_200), u64::MAX);
@@ -1416,11 +1449,162 @@ fn an_ack_of_512_ranges() {
   );
   assert_eq!(deliv.opened, 1);
   assert_eq!(got_stream, 1_100);
+
+  // A 500-octet datagram waiting beside a 512-range due ACK (1,029 octets) must
+  // not cut the ACK: Step 3 reserves the full ACK length without a 256-octet cap.
+  let mut pair_cap = PlainPair::new(limits, Some(1_200), u64::MAX);
+  let mut ctrl_cap = VecControl::new();
+  for i in 0u64..512 {
+    assert!(pair_cap.client.received_mut().insert(
+      Space::Data,
+      t_ack,
+      i * 2,
+      true,
+      EcnCodepoint::NotEct,
+    ));
+  }
+  pair_cap
+    .client
+    .streams_mut()
+    .send_datagram(vec![0xcc; 500], 1_200)
+    .unwrap();
+  let d_cap1 = pair_cap
+    .client
+    .build(t_ack, &ask, &mut ctrl_cap, &mut out, 0)
+    .unwrap();
+  let mut saw_whole_512 = false;
+  for item in decode_payload(&out[d_cap1.at + d_cap1.header.len()..d_cap1.end]).unwrap() {
+    if let Frame::Ack(ack) = item.unwrap() {
+      assert_eq!(
+        ack.range_count(),
+        512,
+        "500-octet datagram must not cut 512-range due ACK"
+      );
+      saw_whole_512 = true;
+    }
+  }
+  assert!(saw_whole_512);
+  pair_cap
+    .client
+    .seal(t_ack, &d_cap1, false, &mut ctrl_cap, &mut out)
+    .unwrap();
+  assert!(pair_cap.client.streams().has_datagrams());
+  let d_cap2 =
+    build_and_seal_one(&mut pair_cap.client, &mut ctrl_cap, t_ack, &ask, &mut out).unwrap();
+  assert!(d_cap2.sealed_len() >= 500);
+  assert!(!pair_cap.client.streams().has_datagrams());
   #[cfg(feature = "simulation")]
   {
     pair.client.check().unwrap();
     pair.server.check().unwrap();
+    pair_cap.client.check().unwrap();
   }
+}
+
+#[test]
+fn cut_ack_has_no_item_and_does_not_settle_lost_whole_ack() {
+  let limits = Limits::new()
+    .with_congestion(CongestionAlgorithm::NewReno)
+    .with_max_packets_in_flight(64)
+    .with_max_items(128)
+    .with_max_chunks(64)
+    .with_max_datagrams(8)
+    .with_connection_window(1 << 24)
+    .with_stream_window(1 << 22);
+  let client_cid = ConnectionId::from_slice(&[0x11; 20]).unwrap();
+  let server_cid = ConnectionId::from_slice(&[0x22; 20]).unwrap();
+  let mut pair =
+    PlainPair::with_cids(limits, VERSION_1, client_cid, server_cid, Some(1_200), u64::MAX);
+  let mut ctrl = VecControl::new();
+  let mut out = [0u8; 1_200];
+  let t0 = Time::from_nanos(10 * MS);
+  let ask = ask_for(PacketType::OneRtt, pair.server_cid, pair.client_cid, Why::Room);
+
+  // Peer sends 40 disjoint even packets (0, 2, ..., 78): whole ACK is ~85 octets.
+  for i in 0u64..40 {
+    assert!(pair.client.received_mut().insert(
+      Space::Data,
+      t0,
+      i * 2,
+      true,
+      EcnCodepoint::NotEct,
+    ));
+  }
+  // Packet 0 carries a whole ACK beside a small datagram, opening a watch at
+  // `written = 79`. Assume packet 0 is lost in transit.
+  pair
+    .client
+    .streams_mut()
+    .send_datagram(vec![0x11; 100], 1_200)
+    .unwrap();
+  let d0 = build_and_seal_one(&mut pair.client, &mut ctrl, t0, &ask, &mut out).unwrap();
+  assert_eq!(d0.number, 0);
+  assert!(d0.asks);
+  assert_eq!(pair.client.received().get(Space::Data).settled(), 0);
+
+  // Next in-order eliciting packet (79) sets `rides == true, should_ack == false`.
+  let t1 = Time::from_nanos(11 * MS);
+  assert!(pair.client.received_mut().insert(
+    Space::Data,
+    t1,
+    79,
+    true,
+    EcnCodepoint::NotEct,
+  ));
+  assert!(!pair.client.received().should_ack(Space::Data, t1));
+  assert!(pair.client.received().rides(Space::Data));
+
+  // A 1,130-octet datagram reclaims the riding ACK's room and leaves ~29 octets,
+  // so Step 6 writes a cut ACK naming only the newest ranges.
+  pair
+    .client
+    .streams_mut()
+    .send_datagram(vec![0x22; 1_130], 1_200)
+    .unwrap();
+  let d1 = pair.client.build(t1, &ask, &mut ctrl, &mut out, 0).unwrap();
+  assert_eq!(d1.number, 1);
+  assert!(d1.asks);
+  let mut saw_cut_ack = false;
+  for item in decode_payload(&out[d1.at + d1.header.len()..d1.end]).unwrap() {
+    if let Frame::Ack(ack) = item.unwrap() {
+      assert!(ack.range_count() < 40, "packet 1 ACK must be cut");
+      assert_eq!(ack.largest_acked(), 79);
+      saw_cut_ack = true;
+    }
+  }
+  assert!(saw_cut_ack, "packet 1 must carry a cut ACK frame");
+  pair.client.seal(t1, &d1, false, &mut ctrl, &mut out).unwrap();
+
+  // Peer acknowledges packet 1 alone (packet 0's whole ACK was lost). Because a
+  // cut ACK registers no Item::Ack, settled must remain 0.
+  let mut ack_raw = [0u8; 32];
+  let alen = encode_ack(0, &[AckRange::new(1, 1).unwrap()], None, &mut ack_raw).unwrap();
+  let (_, Frame::Ack(ack_1)) = crate::frame::decode_frame(&ack_raw[..alen]).unwrap() else {
+    panic!("expected ACK");
+  };
+  let t2 = Time::from_nanos(20 * MS);
+  pair
+    .client
+    .act_ack(
+      &Arrived {
+        at: t2,
+        now: t2,
+        kind: PacketType::OneRtt,
+        number: 80,
+        generation: 0,
+        is_confirmed: true,
+      },
+      &ack_1,
+      &mut ctrl,
+    )
+    .unwrap();
+  assert_eq!(
+    pair.client.received().get(Space::Data).settled(),
+    0,
+    "acknowledging a cut ACK must never settle packets from a lost whole ACK"
+  );
+  #[cfg(feature = "simulation")]
+  pair.client.check().unwrap();
 }
 
 #[test]

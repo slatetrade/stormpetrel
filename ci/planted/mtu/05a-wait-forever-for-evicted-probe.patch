@@ -1,0 +1,13 @@
+diff --git a/stormpetrel-proto/src/connection/mtu.rs b/stormpetrel-proto/src/connection/mtu.rs
+--- a/stormpetrel-proto/src/connection/mtu.rs
++++ b/stormpetrel-proto/src/connection/mtu.rs
+@@ -250,7 +250,8 @@ impl Mtu {
+ 
+   #[inline]
+   fn probe_expired(&self, now: Time) -> bool {
+-    self.phase == Phase::Asked && now >= self.probe_asked_at.saturating_add(MTU_REST)
++    let _ = now;
++    false
+   }
+ 
+   /// Returns the probe payload size owed at `now`, or `None` if no probe may be

@@ -1,0 +1,19 @@
+diff --git a/stormpetrel-proto/src/endpoint/table.rs b/stormpetrel-proto/src/endpoint/table.rs
+index 5e585fc..a4d4df0 100644
+--- a/stormpetrel-proto/src/endpoint/table.rs
++++ b/stormpetrel-proto/src/endpoint/table.rs
+@@ -613,7 +613,13 @@ impl<A: Allocator> Table<A> {
+   }
+ 
+   fn addr_ip_key(&self, peer: SocketAddr) -> [u8; 16] {
+-    canonical_ip(peer.ip())
++    match peer.ip() {
++      core::net::IpAddr::V4(v4) => {
++        let [a, b, c, d] = v4.octets();
++        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, a, b, c, d]
++      }
++      core::net::IpAddr::V6(v6) => v6.octets(),
++    }
+   }
+ 
+   #[inline]

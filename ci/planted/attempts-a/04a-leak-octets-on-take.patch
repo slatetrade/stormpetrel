@@ -1,0 +1,12 @@
+diff --git a/stormpetrel-proto/src/endpoint/attempts.rs b/stormpetrel-proto/src/endpoint/attempts.rs
+index c19333b..520b00a 100644
+--- a/stormpetrel-proto/src/endpoint/attempts.rs
++++ b/stormpetrel-proto/src/endpoint/attempts.rs
+@@ -563,6 +563,7 @@ impl<A: Allocator> Attempts<A> {
+   /// and releasing its slot and buffered octet count.
+   pub(crate) fn take(&mut self, slot: u32) -> Option<Accepted> {
+     let entry = self.remove_slot(slot)?;
++    self.total_octets = self.total_octets.saturating_add(entry.octets);
+     let mut accepted = Accepted::new(
+       entry.path,
+       entry.first_id,

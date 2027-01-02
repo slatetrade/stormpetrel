@@ -1,0 +1,11 @@
+diff --git a/stormpetrel-proto/src/received/mod.rs b/stormpetrel-proto/src/received/mod.rs
+--- a/stormpetrel-proto/src/received/mod.rs
++++ b/stormpetrel-proto/src/received/mod.rs
+@@ -322,7 +322,6 @@
+           return false;
+         }
+         *slot |= bit;
+-        self.settled = self.settled.min(number);
+         if self.watched != 0 && number < self.written {
+           self.late = self.late.min(number);
+         }

@@ -1,0 +1,16 @@
+diff --git a/stormpetrel-proto/src/connection/paths.rs b/stormpetrel-proto/src/connection/paths.rs
+index 3bdc728..1ee15ed 100644
+--- a/stormpetrel-proto/src/connection/paths.rs
++++ b/stormpetrel-proto/src/connection/paths.rs
+@@ -441,10 +441,7 @@ impl Paths {
+       return false;
+     }
+ 
+-    self
+-      .in_use
+-      .path
+-      .is_some_and(|cur| !same_addr(*local, cur.local()))
++    true
+   }
+ 
+   /// Queues a `PATH_RESPONSE` for a received `PATH_CHALLENGE` on `path`.

@@ -1,0 +1,16 @@
+diff --git a/stormpetrel-proto/src/stream/state.rs b/stormpetrel-proto/src/stream/state.rs
+--- a/stormpetrel-proto/src/stream/state.rs
++++ b/stormpetrel-proto/src/stream/state.rs
+@@ -1607,11 +1607,7 @@ impl<B, A: Allocator> Streams<B, A> {
+           let _ = self.control.push_window();
+         }
+       }
+-      Item::Streams(dir) => {
+-        if fate == Fate::Lost {
+-          let _ = self.control.push_streams(dir);
+-        }
+-      }
++      Item::Streams(_) => {}
+       Item::DataBlocked => {
+         if fate == Fate::Lost && self.data_blocked_at == self.peer_max_data {
+           let _ = self.control.push_data_blocked();

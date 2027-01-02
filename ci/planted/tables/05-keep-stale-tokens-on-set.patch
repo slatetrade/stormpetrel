@@ -1,0 +1,23 @@
+diff --git a/stormpetrel-proto/src/endpoint/table.rs b/stormpetrel-proto/src/endpoint/table.rs
+index 5e585fc..f2f9848 100644
+--- a/stormpetrel-proto/src/endpoint/table.rs
++++ b/stormpetrel-proto/src/endpoint/table.rs
+@@ -470,17 +470,7 @@ impl<A: Allocator> Table<A> {
+       return;
+     };
+ 
+-    if let Some(prev) = self.places.as_slice().get(idx).copied() {
+-      let mut k = 0usize;
+-      while k < TOKENS_EACH {
+-        if prev.has_token_at(k)
+-          && let Some(&th) = prev.token_hashes.get(k)
+-        {
+-          self.remove_slot_matching(WHAT_TOKEN, th, idx as u32);
+-        }
+-        k = k.saturating_add(1);
+-      }
+-    }
++    let _ = idx;
+ 
+     let mut new_hashes = [0u64; TOKENS_EACH];
+     let mut new_count = 0usize;

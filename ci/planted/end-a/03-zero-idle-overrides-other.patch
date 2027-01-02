@@ -1,0 +1,15 @@
+diff --git a/stormpetrel-proto/src/connection/end.rs b/stormpetrel-proto/src/connection/end.rs
+index 18445f8..6fef542 100644
+--- a/stormpetrel-proto/src/connection/end.rs
++++ b/stormpetrel-proto/src/connection/end.rs
+@@ -515,9 +515,7 @@ impl End {
+ 
+   fn agreed_idle(&self) -> Option<Duration> {
+     match (self.our_idle.is_zero(), self.peer_idle.is_zero()) {
+-      (true, true) => None,
+-      (false, true) => Some(self.our_idle),
+-      (true, false) => Some(self.peer_idle),
++      (true, true) | (false, true) | (true, false) => None,
+       (false, false) => Some(if self.our_idle <= self.peer_idle {
+         self.our_idle
+       } else {

@@ -1,0 +1,22 @@
+diff --git a/stormpetrel-proto/src/connection/end.rs b/stormpetrel-proto/src/connection/end.rs
+index 18445f8..03de1e4 100644
+--- a/stormpetrel-proto/src/connection/end.rs
++++ b/stormpetrel-proto/src/connection/end.rs
+@@ -546,12 +546,11 @@ impl End {
+       return None;
+     }
+     let given = self.keep_alive?;
+-    let interval = match self.effective_idle(pto) {
+-      Some(idle) => {
+-        let half = half_duration(idle);
+-        if given <= half { given } else { half }
+-      }
+-      None => given,
++    let interval = if self.our_idle.is_zero() {
++      given
++    } else {
++      let half = half_duration(self.our_idle);
++      if given <= half { given } else { half }
+     };
+     Some(self.last_opened.saturating_add(interval))
+   }

@@ -1,0 +1,11 @@
+diff --git a/stormpetrel-proto/src/stream/control.rs b/stormpetrel-proto/src/stream/control.rs
+--- a/stormpetrel-proto/src/stream/control.rs
++++ b/stormpetrel-proto/src/stream/control.rs
+@@ -208,6 +208,7 @@ impl<A: Allocator> ControlRing<A> {
+     }
+     let before = self.ring.cap();
+     self.ring.release();
++    self.conn_queued = 0;
+     self.ring.cap() < before
+   }
+ }

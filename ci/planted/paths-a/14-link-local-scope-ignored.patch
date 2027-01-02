@@ -1,0 +1,17 @@
+diff --git a/stormpetrel-proto/src/connection/mod.rs b/stormpetrel-proto/src/connection/mod.rs
+--- a/stormpetrel-proto/src/connection/mod.rs
++++ b/stormpetrel-proto/src/connection/mod.rs
+@@ -65,12 +65,7 @@ pub(crate) const fn same_ip(a: SocketAddr, b: SocketAddr) -> bool {
+   if u128::from_ne_bytes(x) != u128::from_ne_bytes(y) {
+     return false;
+   }
+-  match (a, b) {
+-    (SocketAddr::V6(va), SocketAddr::V6(vb)) if va.ip().is_unicast_link_local() => {
+-      va.scope_id() == vb.scope_id()
+-    }
+-    _ => true,
+-  }
++  true
+ }
+ 
+ /// Returns `true` if two socket addresses identify the same wire endpoint.

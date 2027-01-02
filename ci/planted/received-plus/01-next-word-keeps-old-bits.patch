@@ -1,0 +1,16 @@
+diff --git a/stormpetrel-proto/src/received/mod.rs b/stormpetrel-proto/src/received/mod.rs
+--- a/stormpetrel-proto/src/received/mod.rs
++++ b/stormpetrel-proto/src/received/mod.rs
+@@ -265,11 +265,7 @@
+     let start = if number == self.next && number <= MAX_PACKET_NUMBER {
+       let bit_pos = (number & 63) as u32;
+       if let Some(slot) = self.word_mut(number) {
+-        if bit_pos == 0 {
+-          *slot = 1;
+-        } else {
+-          *slot |= 1u64.wrapping_shl(bit_pos);
+-        }
++        *slot |= 1u64.wrapping_shl(bit_pos);
+       }
+       self.next = number.saturating_add(1);
+       self.largest_at = now;

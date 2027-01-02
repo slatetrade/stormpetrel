@@ -1,0 +1,18 @@
+diff --git a/stormpetrel-proto/src/connection/ids.rs b/stormpetrel-proto/src/connection/ids.rs
+index c187f9f..409a5c5 100644
+--- a/stormpetrel-proto/src/connection/ids.rs
++++ b/stormpetrel-proto/src/connection/ids.rs
+@@ -484,8 +484,11 @@ impl Ids {
+             *slot = PeerSlot::EMPTY;
+           }
+           PeerState::InUse => {
+-            slot.state = PeerState::AskedBack;
+-            asked_back_any = true;
++            if let Some(dst) = to_queue.get_mut(to_queue_len) {
++              *dst = slot.number;
++              to_queue_len = to_queue_len.saturating_add(1);
++            }
++            *slot = PeerSlot::EMPTY;
+           }
+           PeerState::AskedBack | PeerState::Empty => {}
+         }

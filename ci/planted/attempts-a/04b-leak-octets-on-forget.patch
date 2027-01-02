@@ -1,0 +1,12 @@
+diff --git a/stormpetrel-proto/src/endpoint/attempts.rs b/stormpetrel-proto/src/endpoint/attempts.rs
+index c19333b..533ff8c 100644
+--- a/stormpetrel-proto/src/endpoint/attempts.rs
++++ b/stormpetrel-proto/src/endpoint/attempts.rs
+@@ -582,6 +582,7 @@ impl<A: Allocator> Attempts<A> {
+   /// table [`Handle`] and releasing its slot and buffered octet count.
+   pub(crate) fn forget(&mut self, slot: u32) -> Option<Handle> {
+     let entry = self.remove_slot(slot)?;
++    self.total_octets = self.total_octets.saturating_add(entry.octets);
+     self.mark(MARK_ATTEMPTS_FORGOTTEN_BIT);
+     Some(entry.handle())
+   }

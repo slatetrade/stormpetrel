@@ -1,0 +1,13 @@
+diff --git a/stormpetrel-proto/src/endpoint/attempts.rs b/stormpetrel-proto/src/endpoint/attempts.rs
+index c19333b..468c1be 100644
+--- a/stormpetrel-proto/src/endpoint/attempts.rs
++++ b/stormpetrel-proto/src/endpoint/attempts.rs
+@@ -567,7 +567,7 @@ impl<A: Allocator> Attempts<A> {
+       entry.path,
+       entry.first_id,
+       entry.client_id,
+-      entry.at,
++      Time::from_nanos(0),
+       entry.date,
+     );
+     if entry.has_retry() {

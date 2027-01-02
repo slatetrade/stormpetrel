@@ -1,0 +1,24 @@
+diff --git a/stormpetrel-proto/src/connection/item.rs b/stormpetrel-proto/src/connection/item.rs
+index be520be..06cca7d 100644
+--- a/stormpetrel-proto/src/connection/item.rs
++++ b/stormpetrel-proto/src/connection/item.rs
+@@ -125,8 +125,7 @@ impl Receipts {
+   #[inline]
+   pub(crate) const fn get(&self, space: Space) -> &Received {
+     match space {
+-      Space::Initial => &self.initial,
+-      Space::Handshake => &self.handshake,
++      Space::Initial | Space::Handshake => &self.initial,
+       Space::Data => &self.data,
+     }
+   }
+@@ -135,8 +134,7 @@ impl Receipts {
+   #[inline]
+   pub(crate) const fn get_mut(&mut self, space: Space) -> &mut Received {
+     match space {
+-      Space::Initial => &mut self.initial,
+-      Space::Handshake => &mut self.handshake,
++      Space::Initial | Space::Handshake => &mut self.initial,
+       Space::Data => &mut self.data,
+     }
+   }

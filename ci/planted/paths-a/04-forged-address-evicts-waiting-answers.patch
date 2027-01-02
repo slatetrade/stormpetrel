@@ -1,0 +1,15 @@
+diff --git a/stormpetrel-proto/src/connection/paths.rs b/stormpetrel-proto/src/connection/paths.rs
+--- a/stormpetrel-proto/src/connection/paths.rs
++++ b/stormpetrel-proto/src/connection/paths.rs
+@@ -493,9 +493,8 @@ impl Paths {
+       return None;
+     }
+ 
+-    if self.probed.is_occupied() && self.has_answer(Spot::Probed) {
+-      self.mark(MARK_PATHS_PROBED_KEPT_UNDER_FLOOD_BIT);
+-      return None;
++    if self.probed.is_occupied() {
++      self.remap_all_answers([Some(Spot::InUse), Some(Spot::Last), None]);
+     }
+ 
+     if usize::from(self.answer_len) >= ANSWERS_MOST {

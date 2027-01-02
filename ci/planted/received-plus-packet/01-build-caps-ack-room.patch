@@ -1,0 +1,13 @@
+diff --git a/stormpetrel-proto/src/connection/build.rs b/stormpetrel-proto/src/connection/build.rs
+index fc1e634..3e3b1d8 100644
+--- a/stormpetrel-proto/src/connection/build.rs
++++ b/stormpetrel-proto/src/connection/build.rs
+@@ -698,7 +698,7 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
+     // Step 3: reserve room for the ACK (written last in Step 6).
+     let rem_now = payload_limit.saturating_sub(draft.end);
+     let ack_reserve = if want_ack {
+-      self.received.encoded_len(space, now, rem_now)
++      self.received.encoded_len(space, now, 256usize.min(rem_now))
+     } else {
+       0
+     };

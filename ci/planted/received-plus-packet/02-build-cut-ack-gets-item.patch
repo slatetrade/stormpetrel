@@ -1,0 +1,13 @@
+diff --git a/stormpetrel-proto/src/connection/build.rs b/stormpetrel-proto/src/connection/build.rs
+index fc1e634..9d52c70 100644
+--- a/stormpetrel-proto/src/connection/build.rs
++++ b/stormpetrel-proto/src/connection/build.rs
+@@ -788,7 +788,7 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
+       if let Some((written, largest)) = self.received.write(space, now, ack_room, least, dst) {
+         draft.end = draft.end.saturating_add(written);
+         if draft.asks
+-          && let Some(largest) = largest
++          && let Some(largest) = largest.or_else(|| self.received.largest_seen(space))
+         {
+           let _ = self.recovery.item(space, Item::Ack { space, largest });
+         }

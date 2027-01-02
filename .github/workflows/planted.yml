@@ -1,0 +1,81 @@
+name: Planted Mistakes
+
+# Applies each named-mistake patch under ci/planted/ one by one and expects the
+# unit's tests to turn red. Shipping source files carry no planted mistakes or
+# fault switches. Runs once a week on main and on demand via workflow_dispatch.
+#
+# Examples:
+#   gh workflow run planted.yml
+#   gh workflow run planted.yml -f units='ids mtu'
+#   gh workflow run planted.yml -f ref=feat/mtu -f units=mtu
+on:
+  schedule:
+    - cron: "23 4 * * 0"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Optional branch, tag, or commit to test (empty uses this workflow's ref)
+        required: false
+        default: ""
+        type: string
+      units:
+        description: "'all' or space-separated subset: ids params end-a paths-a mtu tables nobody attempts-a streams-plus received-plus received-plus-packet"
+        required: false
+        default: "all"
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: ${{ github.workflow }}-${{ inputs.ref || github.ref }}-${{ inputs.units || 'all' }}-${{ github.event_name }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', github.run_number) || '' }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+
+jobs:
+  planted:
+    name: planted (${{ inputs.units || 'all' }} on ${{ inputs.ref || github.ref_name }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout planted-mistake patches from workflow ref
+        if: ${{ inputs.ref != '' }}
+        uses: actions/checkout@v7
+        with:
+          path: .planted-kit
+          sparse-checkout: ci/planted
+          persist-credentials: false
+      - name: Stage planted-mistake patches
+        if: ${{ inputs.ref != '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "$RUNNER_TEMP/planted-kit"
+          cp -R .planted-kit/ci/planted "$RUNNER_TEMP/planted-kit"
+          rm -rf .planted-kit
+      - name: Checkout target revision
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: planted
+          save-if: ${{ github.ref == 'refs/heads/main' && inputs.ref == '' }}
+      - name: Run planted-mistake suite
+        env:
+          TARGET_REF: ${{ inputs.ref || '' }}
+          UNITS: ${{ inputs.units || 'all' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "$TARGET_REF" ]; then
+            kit="$RUNNER_TEMP/planted-kit"
+          else
+            kit="ci/planted"
+          fi
+          read -r -a unit_args <<< "$UNITS"
+          bash "$kit/run.sh" --patches-dir "$kit" "${unit_args[@]}"

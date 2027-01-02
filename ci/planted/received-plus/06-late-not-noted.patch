@@ -1,0 +1,13 @@
+diff --git a/stormpetrel-proto/src/received/mod.rs b/stormpetrel-proto/src/received/mod.rs
+--- a/stormpetrel-proto/src/received/mod.rs
++++ b/stormpetrel-proto/src/received/mod.rs
+@@ -323,9 +323,6 @@
+         }
+         *slot |= bit;
+         self.settled = self.settled.min(number);
+-        if self.watched != 0 && number < self.written {
+-          self.late = self.late.min(number);
+-        }
+         let s = self.start_of(number, floor);
+         if number.saturating_add(1) == self.run {
+           self.run = s;

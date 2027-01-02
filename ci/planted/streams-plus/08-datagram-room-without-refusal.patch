@@ -1,0 +1,12 @@
+diff --git a/stormpetrel-proto/src/stream/state/outbound.rs b/stormpetrel-proto/src/stream/state/outbound.rs
+--- a/stormpetrel-proto/src/stream/state/outbound.rs
++++ b/stormpetrel-proto/src/stream/state/outbound.rs
+@@ -189,7 +189,7 @@ impl<B: AsRef<[u8]>, A: Allocator> Streams<B, A> {
+     if self.datagrams.dropped() > before {
+       self.marks |= MARK_STREAM_DATAGRAM_DROPPED_OVERSIZED;
+     }
+-    if self.datagrams.len() < len_before && self.want_datagram_room {
++    if self.datagrams.len() < len_before {
+       self.want_datagram_room = false;
+       self.conn_events |= CONN_EVT_DATAGRAM_ROOM;
+     }

@@ -1,0 +1,13 @@
+diff --git a/stormpetrel-proto/src/connection/end.rs b/stormpetrel-proto/src/connection/end.rs
+index 18445f8..59ade89 100644
+--- a/stormpetrel-proto/src/connection/end.rs
++++ b/stormpetrel-proto/src/connection/end.rs
+@@ -211,6 +211,8 @@ impl End {
+     self.set_flag(FLAG_HAS_OPENED);
+     match self.state {
+       State::Open => {
++        let delta = now.as_nanos().saturating_sub(self.last_opened.as_nanos());
++        self.handshake_at = self.handshake_at.saturating_add(Duration::from_nanos(delta));
+         self.last_opened = now;
+         self.idle_since = now;
+         self.clear_flag(FLAG_SENT_SINCE_OPEN);

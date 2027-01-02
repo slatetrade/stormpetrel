@@ -167,12 +167,10 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
       return None;
     }
 
-    let (kinds, kind_count) = if self.state == Handshake::Confirmed {
-      if self.packets.levels.has(PacketType::OneRtt) {
-        ([Some(PacketType::OneRtt), None, None, None], 1)
-      } else {
-        ([None; 4], 0)
-      }
+    let (kinds, kind_count) = if self.packets.levels.has(PacketType::OneRtt) {
+      ([Some(PacketType::OneRtt), None, None, None], 1)
+    } else if self.state == Handshake::Confirmed {
+      ([None; 4], 0)
     } else {
       self.active_kinds()
     };

@@ -1,5 +1,11 @@
 <div align="center">
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/slatetrade/stormpetrel/main/art/logo-white-ink.svg">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/slatetrade/stormpetrel/main/art/logo-dark-ink.svg">
+  <img alt="StormPetrel" src="https://raw.githubusercontent.com/slatetrade/stormpetrel/main/art/logo-slate.png" height="140">
+</picture>
+
 <h1>stormpetrel</h1>
 
 **A QUIC core without I/O: no socket, no clock, no task, and no allocation once it runs.**

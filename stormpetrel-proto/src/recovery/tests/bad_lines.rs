@@ -208,8 +208,8 @@ impl AckReceiver {
     if !self.ack_due.is_some_and(|due| due <= now) || self.ranges.is_empty() {
       return false;
     }
-    let delay_us = now.saturating_sub(self.largest_at).as_micros() as u64;
-    let delay_ticks = delay_us >> ACK_DELAY_EXPONENT;
+    let _delay_us = now.saturating_sub(self.largest_at).as_micros() as u64;
+    let delay_ticks = 0u64;
 
     ranges_scratch.clear();
     for &(lo, hi) in &self.ranges {

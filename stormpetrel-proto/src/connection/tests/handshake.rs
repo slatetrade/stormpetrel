@@ -2194,21 +2194,26 @@ fn server_blocked_by_anti_amplification_has_no_overdue_deadline() {
   assert_eq!(pair.server.probes, [0, 0, 0]);
   assert_deadline_after(&pair.server, t_pto);
 
-  // A pending ACK deadline must also stay suppressed while allows < 128 so an
-  // unvalidated blocked server never spins on an unsent ACK.
-  assert!(pair.server.packets.received.insert(
-    Space::Initial,
-    t_pto,
-    99,
-    true,
-    EcnCodepoint::NotEct
-  ));
+  // A pending delayed ACK deadline must also stay suppressed while allows < 128
+  // so an unvalidated blocked server never spins on an unsent ACK.
+  let (dh, dp) = pair
+    .s_crypto
+    .keys(PacketType::OneRtt, EndpointRole::Server, DATA_SECRET);
+  let dp_next = dp.next_generation();
+  pair.server.install_data(dh, dp, dp_next, 500);
   assert!(
     pair
       .server
       .packets
       .received
-      .ack_deadline(Space::Initial)
+      .insert(Space::Data, t_pto, 99, true, EcnCodepoint::NotEct)
+  );
+  assert!(
+    pair
+      .server
+      .packets
+      .received
+      .ack_deadline(Space::Data)
       .is_some()
   );
   let t_ack = t_pto.saturating_add(Duration::from_millis(100));
@@ -2697,7 +2702,7 @@ fn closing_to_draining_on_peer_close_behind_other_frames_and_ack_in_front() {
 #[test]
 fn server_with_initial_and_handshake_keys_grows_window_on_continuous_stream() {
   fn run_stream(alg: CongestionAlgorithm, keep_early_keys: bool) -> (u64, u64, usize) {
-    let total_bytes = if cfg!(miri) { 24 * 1024 } else { 128 * 1024 };
+    let total_bytes = if cfg!(miri) { 36 * 1024 } else { 64 * 1024 };
     let limits = Limits::new()
       .with_congestion(alg)
       .with_connection_window(256 * 1024)
@@ -2739,21 +2744,11 @@ fn server_with_initial_and_handshake_keys_grows_window_on_continuous_stream() {
     let initial_win = pair.server.packets.recovery.window();
 
     let mut rx_bytes = 0usize;
-    for _ in 0..64 {
-      let mut s_flight = Vec::new();
-      for _ in 0..64 {
-        let batch = drain_tx(&mut pair.server, now);
-        if !batch.is_empty() {
-          s_flight.extend(batch);
-        }
-        if let Some(pace) = pair.server.packets.pace()
-          && pace <= now.saturating_add(Duration::from_millis(20))
-        {
-          now = now.max(pace);
-          continue;
-        }
-        break;
-      }
+    for _ in 0..96 {
+      // Emit one paced burst per round (stopping at the pacer rather than
+      // filling the window) so an erroneous `recovery.idle()` on empty
+      // Initial/Handshake levels stalls paced window growth.
+      let s_flight = drain_tx(&mut pair.server, now);
       if s_flight.is_empty() {
         break;
       }
@@ -2797,7 +2792,7 @@ fn server_with_initial_and_handshake_keys_grows_window_on_continuous_stream() {
     (initial_win, pair.server.packets.recovery.window(), rx_bytes)
   }
 
-  let expected_bytes = if cfg!(miri) { 24 * 1024 } else { 128 * 1024 };
+  let expected_bytes = if cfg!(miri) { 36 * 1024 } else { 64 * 1024 };
   for alg in [CongestionAlgorithm::Cubic, CongestionAlgorithm::NewReno] {
     let (init_with, win_with, rx_with) = run_stream(alg, true);
     let (init_without, win_without, rx_without) = run_stream(alg, false);

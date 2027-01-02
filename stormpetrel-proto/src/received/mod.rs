@@ -571,14 +571,8 @@ impl Received {
       return 0;
     }
     let elapsed_ns = now.since(self.largest_at).as_nanos();
-    let delay_us = if let Ok(ns64) = u64::try_from(elapsed_ns) {
-      u128::from(ns64.checked_div(1_000).unwrap_or(0))
-    } else {
-      elapsed_ns.checked_div(1_000).unwrap_or(0)
-    };
-    let shift = u32::from(self.ack_delay_exponent.min(20));
-    let delay_ticks_u128 = delay_us.checked_shr(shift).unwrap_or(0);
-    u64::try_from(delay_ticks_u128)
+    let delay_ms = elapsed_ns.checked_div(1_000_000).unwrap_or(0);
+    u64::try_from(delay_ms)
       .unwrap_or(varint::MAX)
       .min(varint::MAX)
   }

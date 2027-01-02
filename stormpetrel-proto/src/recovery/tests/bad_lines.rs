@@ -402,11 +402,12 @@ fn run_down_transfer(spec: &BadLine, seed: u64) -> DownRun {
   let hs_sent_at = req_at.saturating_sub(rtt);
   let req_time = Time::from_nanos(req_at.as_nanos() as u64);
   if rtt > Duration::ZERO {
-    let hs_pn = rec.sent(
-      Time::from_nanos(hs_sent_at.as_nanos() as u64),
-      Space::Handshake,
-      pkt(1_200, true),
-    );
+    let hs_time = Time::from_nanos(hs_sent_at.as_nanos() as u64);
+    assert!(matches!(
+      rec.room(hs_time, Space::Handshake, false),
+      Room::Octets(_)
+    ));
+    let hs_pn = rec.sent(hs_time, Space::Handshake, pkt(1_200, true));
     let hs_ack = encode_ack_buf(&[(hs_pn, hs_pn)], None);
     rec
       .handle_ack(
@@ -781,11 +782,12 @@ fn receiver_ack_policy_delay_every_second_and_retransmit_priority() {
   let mut rec = Recovery::<u32>::new(false, limits);
   rec.set_datagram(DATAGRAM_LEN as u64);
   // Seed initial RTT = 20 ms via Handshake.
-  let hs_pn = rec.sent(
-    Time::from_nanos(10_000_000),
-    Space::Handshake,
-    pkt(1_200, true),
-  );
+  let hs_time = Time::from_nanos(10_000_000);
+  assert!(matches!(
+    rec.room(hs_time, Space::Handshake, false),
+    Room::Octets(_)
+  ));
+  let hs_pn = rec.sent(hs_time, Space::Handshake, pkt(1_200, true));
   let hs_ack = encode_ack_buf(&[(hs_pn, hs_pn)], None);
   rec
     .handle_ack(
@@ -801,11 +803,12 @@ fn receiver_ack_policy_delay_every_second_and_retransmit_priority() {
 
   // Send Data packet 0 at 90 ms -> arrives at receiver at 100 ms -> delayed ACK at
   // 125 ms -> arrives at sender at 135 ms (latest_rtt = 45 ms, ack_delay = 25 ms).
-  let p0 = rec.sent(
-    Time::from_nanos(90_000_000),
-    Space::Data,
-    pkt(DATAGRAM_LEN as u16, true),
-  );
+  let p0_time = Time::from_nanos(90_000_000);
+  assert!(matches!(
+    rec.room(p0_time, Space::Data, true),
+    Room::Octets(_)
+  ));
+  let p0 = rec.sent(p0_time, Space::Data, pkt(DATAGRAM_LEN as u16, true));
   assert_eq!(p0, 0);
   rec
     .handle_ack(

@@ -2213,7 +2213,7 @@ fn kept_early_datagram_credits_anti_amplification_once() {
   let c_1rtt = seal_short_packet(
     &pair.c_crypto,
     EndpointRole::Client,
-    pair.server_id,
+    pair.first_id,
     0,
     &[0x01],
   );

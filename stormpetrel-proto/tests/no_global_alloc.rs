@@ -429,4 +429,59 @@ mod gate {
       "post-handshake queries on discarded spaces must allocate 0 bytes"
     );
   }
+
+  #[test]
+  fn connection_handshake_survives_zero_global_alloc_and_every_kth_refusal() {
+    let _guard = STORAGE_LOCK.lock().unwrap();
+    let cursor = Cell::new(0usize);
+    let allocs = Cell::new(0usize);
+    let attempts = Cell::new(0usize);
+    let base_arena = StaticArena {
+      base: STORAGE.0.get().cast::<u8>(),
+      cap: ARENA_BYTES,
+      cursor: &cursor,
+      allocs: &allocs,
+      attempts: &attempts,
+      fail_on: None,
+    };
+
+    GLOBAL_ALLOC_CALLS.store(0, Ordering::SeqCst);
+    COUNTING_THIS_THREAD.with(|flag| flag.set(true));
+    COUNTING_ENABLED.store(true, Ordering::SeqCst);
+
+    let baseline = stormpetrel_proto::__alloc_gate::exercise_connection_refusal_in(base_arena);
+
+    COUNTING_ENABLED.store(false, Ordering::SeqCst);
+    COUNTING_THIS_THREAD.with(|flag| flag.set(false));
+    let global_calls = GLOBAL_ALLOC_CALLS.load(Ordering::SeqCst);
+
+    baseline.expect("baseline Connection handshake over static arena must succeed");
+    assert_eq!(
+      global_calls, 0,
+      "expected 0 global allocator calls during Connection handshake, saw {global_calls}"
+    );
+    let total_attempts = attempts.get();
+    assert!(
+      total_attempts > 10,
+      "expected arena allocations during Connection handshake, saw {total_attempts}"
+    );
+
+    let limit = if cfg!(miri) {
+      total_attempts.min(8)
+    } else {
+      total_attempts
+    };
+    for k in 0..limit {
+      cursor.set(0);
+      allocs.set(0);
+      attempts.set(0);
+      let refusing = StaticArena {
+        fail_on: Some(k),
+        ..base_arena
+      };
+      if let Err(err) = stormpetrel_proto::__alloc_gate::exercise_connection_refusal_in(refusing) {
+        panic!("Connection refusal at allocation k={k} of {total_attempts} failed: {err}");
+      }
+    }
+  }
 }

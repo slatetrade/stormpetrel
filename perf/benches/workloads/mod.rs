@@ -36,12 +36,6 @@ pub enum Family {
   Connection,
   /// Endpoint lookup and admission state machines.
   Endpoint,
-  /// Endpoint lookup and admission state machines.
-  Endpoint,
-  /// Connection state machines.
-  Connection,
-  /// Endpoint lookup, stranger handling, and admission state machines.
-  Endpoint,
 }
 
 impl Family {
@@ -52,9 +46,6 @@ impl Family {
       Self::Recovery => "recovery",
       Self::Streams => "streams",
       Self::Keys => "keys",
-      Self::Connection => "connection",
-      Self::Endpoint => "endpoint",
-      Self::Endpoint => "endpoint",
       Self::Connection => "connection",
       Self::Endpoint => "endpoint",
     }

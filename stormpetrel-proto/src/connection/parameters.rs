@@ -125,7 +125,7 @@ pub(crate) fn ours(
 
   if let Some((seen, reset_token)) = server {
     tp = tp
-      .with_original_destination_connection_id(Some(seen.first_id))
+      .with_original_destination_connection_id(Some(seen.retry_id.unwrap_or(our_id)))
       .with_retry_source_connection_id(seen.retry_id)
       .with_stateless_reset_token(Some(*reset_token.octets()));
   }

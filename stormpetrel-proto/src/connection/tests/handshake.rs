@@ -5,10 +5,10 @@ use core::{
 use std::{alloc::Global, vec, vec::Vec};
 
 use crate::{
-  AckRange, ConnectionId, EncodedPacketNumber, EndpointRole, Frame, InitialHeader, KeyLimits,
-  Limits, LongHeader, LongHeaderKind, NewConnectionIdFrame, NewTokenFrame, PacketNumberLen,
-  PacketType, PreferredAddress, ShortHeader, StreamDir, StreamFrame, TransportError,
-  TransportParameters, VERSION_1, VersionNegotiationHeader,
+  AckRange, CongestionAlgorithm, ConnectionId, EncodedPacketNumber, EndpointRole, Frame,
+  InitialHeader, KeyLimits, Limits, LongHeader, LongHeaderKind, NewConnectionIdFrame,
+  NewTokenFrame, PacketNumberLen, PacketType, PreferredAddress, ShortHeader, StreamDir,
+  StreamFrame, TransportError, TransportParameters, VERSION_1, VersionNegotiationHeader,
   connection::{
     Arrival, Client, Config, Connection, EarlyData, Event, Handled, Handshake, Path, Role, Server,
     Target, Transmit,
@@ -25,7 +25,7 @@ use crate::{
     reset::{RESET_CHANCE_LEN, write_reset},
     retry::write_retry,
   },
-  packet::{ProtectedPacket, decode_datagram, decode_packet},
+  packet::{ProtectedPacket, decode_datagram, decode_packet, decode_packet_for_version},
   packet_number,
   received::{EcnCodepoint, Space},
   recovery::INITIAL_DATAGRAM,
@@ -37,6 +37,8 @@ use crate::{
 const T0: Time = Time::from_nanos(1_000_000_000);
 const HANDSHAKE_SECRET: u64 = 0x1010_2020_3030_4040;
 const DATA_SECRET: u64 = 0x5050_6060_7070_8080;
+const SERVER_HS_FLIGHT_LEN: usize = 1_400;
+const CLIENT_HS_FLIGHT_LEN: usize = 64;
 
 fn cid(seed: u8, len: usize) -> ConnectionId {
   let mut buf = [0u8; 20];
@@ -120,6 +122,7 @@ fn drain_events<Ro: Role, C: Crypto, B: AsRef<[u8]>>(
   out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn seal_initial_packet(
   crypto: &Plain,
   sender: EndpointRole,
@@ -241,9 +244,11 @@ struct Pair {
   c_hs_installed: bool,
   c_data_installed: bool,
   c_complete: bool,
+  c_hs_rx: usize,
   s_hs_installed: bool,
   s_data_installed: bool,
   s_complete: bool,
+  s_hs_rx: usize,
 }
 
 impl Pair {
@@ -291,22 +296,24 @@ impl Pair {
       c_hs_installed: false,
       c_data_installed: false,
       c_complete: false,
+      c_hs_rx: 0,
       s_hs_installed: false,
       s_data_installed: false,
       s_complete: false,
+      s_hs_rx: 0,
     }
   }
 
   fn deliver_to_server(&mut self, at: Time, ecn: EcnCodepoint, mut dgram: Vec<u8>) {
     let arrival = Arrival::new(at, server_path(), ecn);
     let mut saw_initial = false;
-    let mut saw_hs = false;
     let reasons = &mut self.s_reasons;
+    let s_hs_rx = &mut self.s_hs_rx;
     let handled = self.server.handle_datagram(arrival, &mut dgram, |lent| {
       match lent {
         Lent::Crypto(cp) => match cp.level() {
           Level::Initial => saw_initial = true,
-          Level::Handshake => saw_hs = true,
+          Level::Handshake => *s_hs_rx = s_hs_rx.saturating_add(cp.octets().len()),
           Level::Data => {}
         },
         Lent::Reason(r) => reasons.push(r.to_vec()),
@@ -333,10 +340,13 @@ impl Pair {
       self.server.install_handshake(hh, hp);
       let _ = self
         .server
-        .write_crypto(Level::Handshake, vec![0x33; 1_400]);
+        .write_crypto(Level::Handshake, vec![0x33; SERVER_HS_FLIGHT_LEN]);
       self.replay_server_kept(at);
     }
-    if saw_hs && !self.s_complete && self.server.own.end.state() == EndState::Open {
+    if self.s_hs_rx >= CLIENT_HS_FLIGHT_LEN
+      && !self.s_complete
+      && self.server.own.end.state() == EndState::Open
+    {
       if !self.s_data_installed {
         self.s_data_installed = true;
         let (dh, dp) = self
@@ -357,9 +367,14 @@ impl Pair {
     let old = core::mem::take(&mut self.s_kept);
     for (arr, mut buf) in old {
       let reasons = &mut self.s_reasons;
+      let s_hs_rx = &mut self.s_hs_rx;
       let handled = self.server.handle_rest(now, arr, &mut buf, |lent| {
-        if let Lent::Reason(r) = lent {
-          reasons.push(r.to_vec());
+        match lent {
+          Lent::Crypto(cp) if cp.level() == Level::Handshake => {
+            *s_hs_rx = s_hs_rx.saturating_add(cp.octets().len());
+          }
+          Lent::Reason(r) => reasons.push(r.to_vec()),
+          _ => {}
         }
         0
       });
@@ -372,14 +387,14 @@ impl Pair {
   fn deliver_to_client(&mut self, at: Time, ecn: EcnCodepoint, mut dgram: Vec<u8>) {
     let arrival = Arrival::new(at, client_path(), ecn);
     let mut saw_initial = false;
-    let mut saw_hs = false;
     let reasons = &mut self.c_reasons;
     let tokens = &mut self.c_tokens;
+    let c_hs_rx = &mut self.c_hs_rx;
     let handled = self.client.handle_datagram(arrival, &mut dgram, |lent| {
       match lent {
         Lent::Crypto(cp) => match cp.level() {
           Level::Initial => saw_initial = true,
-          Level::Handshake => saw_hs = true,
+          Level::Handshake => *c_hs_rx = c_hs_rx.saturating_add(cp.octets().len()),
           Level::Data => {}
         },
         Lent::Reason(r) => reasons.push(r.to_vec()),
@@ -401,9 +416,12 @@ impl Pair {
         HANDSHAKE_SECRET,
       );
       self.client.install_handshake(hh, hp);
-      self.replay_client_kept(at, &mut saw_hs);
+      self.replay_client_kept(at);
     }
-    if saw_hs && !self.c_complete && self.client.own.end.state() == EndState::Open {
+    if self.c_hs_rx >= SERVER_HS_FLIGHT_LEN
+      && !self.c_complete
+      && self.client.own.end.state() == EndState::Open
+    {
       self.c_complete = true;
       self
         .client
@@ -416,23 +434,27 @@ impl Pair {
         let dp_next = dp.next_generation();
         self.client.install_data(dh, dp, dp_next, 500);
       }
-      let _ = self.client.write_crypto(Level::Handshake, vec![0x44; 64]);
+      let _ = self
+        .client
+        .write_crypto(Level::Handshake, vec![0x44; CLIENT_HS_FLIGHT_LEN]);
       self.client.handshake_complete(at);
-      let mut dummy = false;
-      self.replay_client_kept(at, &mut dummy);
+      self.replay_client_kept(at);
     }
     self.c_events.extend(drain_events(&mut self.client));
     assert_check(&self.client);
   }
 
-  fn replay_client_kept(&mut self, now: Time, saw_hs: &mut bool) {
+  fn replay_client_kept(&mut self, now: Time) {
     let old = core::mem::take(&mut self.c_kept);
     for (arr, mut buf) in old {
       let reasons = &mut self.c_reasons;
       let tokens = &mut self.c_tokens;
+      let c_hs_rx = &mut self.c_hs_rx;
       let handled = self.client.handle_rest(now, arr, &mut buf, |lent| {
         match lent {
-          Lent::Crypto(cp) if cp.level() == Level::Handshake => *saw_hs = true,
+          Lent::Crypto(cp) if cp.level() == Level::Handshake => {
+            *c_hs_rx = c_hs_rx.saturating_add(cp.octets().len());
+          }
           Lent::Reason(r) => reasons.push(r.to_vec()),
           Lent::Token(t) => tokens.push(t.to_vec()),
           _ => {}
@@ -504,6 +526,13 @@ fn a_handshake_behind_a_full_window() {
   // Saturate client's congestion window with unacknowledged Initial packets
   // before delivering server's Initial + Handshake flight.
   for _ in 0..12 {
+    assert!(
+      pair
+        .client
+        .packets
+        .recovery
+        .probe(Space::Initial, false, |_, _| {})
+    );
     let _ = pair.client.packets.recovery.sent(
       now,
       Space::Initial,
@@ -522,7 +551,7 @@ fn a_handshake_behind_a_full_window() {
   );
 
   // Deliver server flight; client's Handshake Finished is blocked by the full
-  // window, so H1 arms waits[Handshake] and H2 fires a PTO probe bypassing cwnd.
+  // window, so waits[Handshake] arms a PTO probe that bypasses the window.
   let s1 = drain_tx(&mut pair.server, now);
   assert!(!s1.is_empty());
   now = now.saturating_add(Duration::from_millis(10));
@@ -986,6 +1015,13 @@ fn a_close_behind_a_full_window_and_a_full_ring() {
 
   // Fill every packet slot in the Data recovery ring AND saturate the congestion window.
   for _ in 0..8 {
+    assert!(
+      pair
+        .client
+        .packets
+        .recovery
+        .probe(Space::Data, false, |_, _| {})
+    );
     let _ = pair.client.packets.recovery.sent(
       now,
       Space::Data,
@@ -1067,6 +1103,13 @@ fn a_client_that_is_complete_keeps_its_handshake_keys() {
   );
   // Mark a fake 0-RTT packet (pn 0) as sent while first_one_rtt is still None.
   if pair.client.first_one_rtt.is_none() {
+    assert!(
+      pair
+        .client
+        .packets
+        .recovery
+        .probe(Space::Data, false, |_, _| {})
+    );
     let _ = pair.client.packets.recovery.sent(
       now,
       Space::Data,
@@ -1168,7 +1211,7 @@ fn a_close_with_initial_keys_alone() {
   );
 
   // Server opens it (would discard if < 1,200 octets!), receives APPLICATION_ERROR (0x1c)
-  // with empty reason (E2), and drains to Over after 3*PTO.
+  // with empty reason, and drains to Over after 3*PTO.
   let t2 = t1.saturating_add(Duration::from_millis(10));
   pair.deliver_to_server(t2, close_dgrams[0].0.ecn(), close_dgrams[0].1.clone());
   assert!(
@@ -1470,8 +1513,8 @@ fn version_negotiation_behind_a_retry() {
     (first_id.as_bytes(), first_id.as_bytes(), &[0x1a2a_3a4a][..]),
     (
       client_id.as_bytes(),
-      first_id.as_bytes(),
-      &[0u32, 0x1a2a_3a4a][..],
+      client_id.as_bytes(),
+      &[0x1a2a_3a4a][..],
     ),
   ] {
     let mut buf = [0u8; 128];
@@ -1485,6 +1528,18 @@ fn version_negotiation_behind_a_retry() {
     );
     assert!(!c_ok.is_over(), "invalid/matching VN must be ignored");
   }
+  // A raw wire VN packet advertising version 0 is malformed and must be ignored.
+  let mut zero_vn = [0u8; 128];
+  let zn = VersionNegotiationHeader::new(client_id.as_bytes(), first_id.as_bytes(), &[0x1a2a_3a4a])
+    .encode(&mut zero_vn)
+    .expect("vn");
+  zero_vn[zn - 4..zn].copy_from_slice(&0u32.to_be_bytes());
+  let _ = c_ok.handle_datagram(
+    Arrival::new(T0, client_path(), EcnCodepoint::NotEct),
+    &mut zero_vn[..zn],
+    |_| 0,
+  );
+  assert!(!c_ok.is_over(), "VN containing version 0 must be ignored");
 
   // Subcase C: VN arriving BEHIND a Retry MUST be ignored (RFC 9000 §6.2).
   let mut retry_buf = [0u8; 256];
@@ -1566,12 +1621,14 @@ fn two_ends_of_another_version() {
   for _ in 0..6 {
     let s_out = drain_tx(&mut pair.server, now);
     for (_, bytes) in &s_out {
-      for item in decode_datagram(bytes, 8) {
-        if let Ok(p) = item
-          && let Some(v) = p.version()
-        {
+      let mut off = 0usize;
+      while off < bytes.len() {
+        let (consumed, p) =
+          decode_packet_for_version(&bytes[off..], 8, ALT_VERSION).expect("decode alt");
+        if let Some(v) = p.version() {
           assert_eq!(v, ALT_VERSION);
         }
+        off += consumed;
       }
     }
     now = now.saturating_add(Duration::from_millis(10));
@@ -1917,21 +1974,41 @@ fn state_table_four_handshake_by_four_end_states() {
         assert!(drain_tx(&mut pair.client, now).is_empty());
       }
 
-      // Incoming garbage datagram never panics or breaks invariants in any cell.
-      let mut garbage = [0x41u8; 64];
-      let h = pair.client.handle_datagram(
-        Arrival::new(now, client_path(), EcnCodepoint::NotEct),
-        &mut garbage,
-        |_| 0,
+      // Incoming fixed-bit-0 garbage is passed over in every cell, while an
+      // early 1-RTT packet (0x41) is kept only while Open before handshake completion.
+      let mut fixed_zero = [0x00u8; 64];
+      assert_eq!(
+        pair.client.handle_datagram(
+          Arrival::new(now, client_path(), EcnCodepoint::NotEct),
+          &mut fixed_zero,
+          |_| 0,
+        ),
+        Handled::Whole
       );
-      assert_eq!(h, Handled::Whole);
-      let h_rest = pair.client.handle_rest(
-        now,
-        Arrival::new(now, client_path(), EcnCodepoint::NotEct),
-        &mut garbage,
-        |_| 0,
+      let mut early_one_rtt = [0x41u8; 64];
+      let expected_early =
+        if end == EndState::Open && matches!(hs, Handshake::First | Handshake::Keys) {
+          Handled::Rest(0)
+        } else {
+          Handled::Whole
+        };
+      assert_eq!(
+        pair.client.handle_datagram(
+          Arrival::new(now, client_path(), EcnCodepoint::NotEct),
+          &mut early_one_rtt,
+          |_| 0,
+        ),
+        expected_early
       );
-      assert_eq!(h_rest, Handled::Whole);
+      assert_eq!(
+        pair.client.handle_rest(
+          now,
+          Arrival::new(now, client_path(), EcnCodepoint::NotEct),
+          &mut fixed_zero,
+          |_| 0,
+        ),
+        Handled::Whole
+      );
 
       // Draining and Over advance cleanly at deadline to Over.
       if matches!(end, EndState::Closing | EndState::Draining) {
@@ -2131,7 +2208,7 @@ fn kept_early_datagram_credits_anti_amplification_once() {
     &[],
     0,
     &[0x01],
-    1_100,
+    1_170,
   );
   let c_1rtt = seal_short_packet(
     &pair.c_crypto,
@@ -2316,8 +2393,8 @@ fn protocol_edges_coalesced_crypto_end_role_frames_and_params() {
   );
   assert!(!pair.server.is_over());
 
-  // 6. Decryption failure on first coalesced packet still opens valid second packet (M-030),
-  //    and closing on first coalesced packet skips the second packet (CL-038).
+  // 6. Decryption failure on first coalesced packet still opens a valid second packet,
+  //    and closing on the first coalesced packet skips the second packet.
   let mut pair2 = Pair::new(Config::for_client(), Config::for_server());
   let now2 = pair2.drive_clean_handshake();
   let mut bad_init = seal_initial_packet(
@@ -2398,7 +2475,7 @@ fn protocol_edges_coalesced_crypto_end_role_frames_and_params() {
     })]
   );
 
-  // 9. Client accepts server preferred_address and disable_active_migration cleanly (PM-054, PM-057).
+  // 9. Client accepts server preferred_address and disable_active_migration cleanly.
   let mut pair4 = Pair::new(
     Config::for_client().with_may_move(false),
     Config::for_server().with_may_move(false),
@@ -2446,7 +2523,7 @@ fn protocol_edges_coalesced_crypto_end_role_frames_and_params() {
   assert!(!pair4.client.is_over());
   assert_eq!(pair4.client.own.ids.theirs(1), Some(cid(0x61, 8)));
 
-  // 10. AEAD seal limit exhaustion terminates immediately with AEAD_LIMIT_REACHED (CL-021, CL-022).
+  // 10. AEAD seal limit exhaustion terminates immediately with AEAD_LIMIT_REACHED.
   let tiny_aead = Plain::new(1).with_limits(KeyLimits::new(1, 2));
   let mut pair5 = Pair::with_crypto(
     Config::for_client(),
@@ -2469,7 +2546,7 @@ fn protocol_edges_coalesced_crypto_end_role_frames_and_params() {
     })]
   );
 
-  // 11. Peer using zero-length CID completes handshake cleanly (CI-031).
+  // 11. Peer using zero-length CID completes handshake cleanly.
   let c_empty = Plain::new(1);
   let s_empty = Plain::new(2);
   let t_empty = Target::new(cid(0xc5, 8), cid(0xf5, 8), client_path(), &[]).expect("target");
@@ -2528,7 +2605,7 @@ fn closing_to_draining_on_peer_close_behind_other_frames_and_ack_in_front() {
   assert_eq!(close_tx.len(), 1);
   assert_eq!(pair.client.own.end.state(), EndState::Closing);
 
-  // Verify the close packet places ACK ahead of CONNECTION_CLOSE (CL-026) and works on server.
+  // Verify the close packet places ACK ahead of CONNECTION_CLOSE and works on server.
   let (dh, dp) = pair
     .s_crypto
     .keys(PacketType::OneRtt, EndpointRole::Server, DATA_SECRET);
@@ -2563,7 +2640,7 @@ fn closing_to_draining_on_peer_close_behind_other_frames_and_ack_in_front() {
   }
 
   // While client is Closing, send a server packet with PING + CONNECTION_CLOSE ->
-  // client moves Closing -> Draining and stops sending further closes (CL-029).
+  // client moves Closing -> Draining and stops sending further closes.
   let mut payload = vec![0x01u8]; // PING
   let cc = ConnectionCloseFrame::application(99, b"peer-bye").expect("cc");
   let mut ccb = [0u8; 32];
@@ -2591,4 +2668,125 @@ fn closing_to_draining_on_peer_close_behind_other_frames_and_ack_in_front() {
   );
   let _ = StreamFrame::new(0, 0, &[], false);
   let _ = StreamDir::Bidi;
+}
+
+#[test]
+fn server_with_initial_and_handshake_keys_grows_window_on_continuous_stream() {
+  fn run_stream(alg: CongestionAlgorithm, keep_early_keys: bool) -> (u64, u64, usize) {
+    let total_bytes = if cfg!(miri) { 24 * 1024 } else { 128 * 1024 };
+    let limits = Limits::new()
+      .with_congestion(alg)
+      .with_connection_window(256 * 1024)
+      .with_stream_window(256 * 1024)
+      .with_max_local_bidi_streams(4)
+      .with_max_peer_bidi_streams(4);
+    let mut pair = Pair::new(
+      Config::for_client().with_limits(limits),
+      Config::for_server().with_limits(limits),
+    );
+    let mut now = pair.drive_clean_handshake();
+
+    if keep_early_keys {
+      let (ih, ip) = pair.s_crypto.initial(&pair.first_id, EndpointRole::Server);
+      pair.server.packets.levels.install_initial(ih, ip);
+      let (hh, hp) = pair.s_crypto.keys(
+        PacketType::Handshake,
+        EndpointRole::Server,
+        HANDSHAKE_SECRET,
+      );
+      pair.server.packets.levels.install_handshake(hh, hp);
+      assert!(pair.server.packets.levels.has(PacketType::Initial));
+      assert!(pair.server.packets.levels.has(PacketType::Handshake));
+      assert!(pair.server.packets.levels.has(PacketType::OneRtt));
+    }
+
+    let sid = pair
+      .server
+      .packets
+      .streams
+      .open(StreamDir::Bidi)
+      .expect("open server bidi stream");
+    pair
+      .server
+      .packets
+      .streams
+      .send(sid, vec![0xab; total_bytes])
+      .expect("queue continuous stream");
+    let initial_win = pair.server.packets.recovery.window();
+
+    let mut rx_bytes = 0usize;
+    for _ in 0..64 {
+      let mut s_flight = Vec::new();
+      for _ in 0..64 {
+        let batch = drain_tx(&mut pair.server, now);
+        if !batch.is_empty() {
+          s_flight.extend(batch);
+        }
+        if let Some(pace) = pair.server.packets.pace()
+          && pace <= now.saturating_add(Duration::from_millis(20))
+        {
+          now = now.max(pace);
+          continue;
+        }
+        break;
+      }
+      if s_flight.is_empty() {
+        break;
+      }
+      let arr_t = now.saturating_add(Duration::from_millis(10));
+      for (tx, mut bytes) in s_flight {
+        let _ = pair.client.handle_datagram(
+          Arrival::new(arr_t, client_path(), tx.ecn()),
+          &mut bytes,
+          |lent| match lent {
+            Lent::Stream(p) => {
+              rx_bytes = rx_bytes.saturating_add(p.octets().len());
+              p.octets().len()
+            }
+            _ => 0,
+          },
+        );
+      }
+
+      let ack_t = arr_t.saturating_add(Duration::from_millis(1));
+      let mut c_acks = drain_tx(&mut pair.client, ack_t);
+      if c_acks.is_empty()
+        && let Some(dl) = pair.client.deadline()
+        && dl <= ack_t.saturating_add(Duration::from_millis(30))
+      {
+        pair.client.handle_deadline(dl);
+        c_acks = drain_tx(&mut pair.client, dl);
+      }
+      now = ack_t.saturating_add(Duration::from_millis(10));
+      for (tx, mut bytes) in c_acks {
+        let _ = pair.server.handle_datagram(
+          Arrival::new(now, server_path(), tx.ecn()),
+          &mut bytes,
+          |_| 0,
+        );
+      }
+      if rx_bytes >= total_bytes {
+        break;
+      }
+    }
+
+    (initial_win, pair.server.packets.recovery.window(), rx_bytes)
+  }
+
+  let expected_bytes = if cfg!(miri) { 24 * 1024 } else { 128 * 1024 };
+  for alg in [CongestionAlgorithm::Cubic, CongestionAlgorithm::NewReno] {
+    let (init_with, win_with, rx_with) = run_stream(alg, true);
+    let (init_without, win_without, rx_without) = run_stream(alg, false);
+    assert_eq!(init_with, init_without);
+    assert_eq!(rx_with, expected_bytes);
+    assert_eq!(rx_without, expected_bytes);
+    assert!(
+      win_with > init_with,
+      "window must grow while streaming with Initial and Handshake keys still present ({alg:?}): {win_with} <= {init_with}"
+    );
+    assert_eq!(
+      win_with, win_without,
+      "window growth with idle Initial and Handshake keys must match 1-RTT alone ({alg:?})"
+    );
+  }
 }

@@ -299,9 +299,7 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
       at = last.sealed_end();
     }
 
-    let Some(budget) = out.get_mut(..max_len) else {
-      return None;
-    };
+    let budget = out.get_mut(..max_len)?;
     for slot in drafts.get(..draft_count).unwrap_or(&[]) {
       let Some(draft) = *slot else {
         continue;

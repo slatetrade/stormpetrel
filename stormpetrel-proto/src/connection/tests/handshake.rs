@@ -633,12 +633,13 @@ fn the_first_two_datagrams_change_places() {
         break;
       };
       if let ProtectedPacket::Handshake(hs) = pkt {
+        let prot_off = hs.protected_offset();
         let slice = &mut copy[off..off + len];
         if let Ok(opened) = probe_levels.open(
           arr_first,
           Duration::from_millis(100),
           PacketType::Handshake,
-          hs.protected_offset(),
+          prot_off,
           None,
           slice,
         ) && let Ok(iter) = decode_payload(&slice[opened.payload()])
@@ -1734,6 +1735,7 @@ fn a_line_that_throws_marked_packets_away() {
       }
     }
   }
+  assert!(marked_dropped > 0, "marked flights were dropped");
   assert!(
     ecn_off_client,
     "ECN must turn off after three PTOs with no marked ACK"

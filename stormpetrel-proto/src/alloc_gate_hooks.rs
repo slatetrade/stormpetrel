@@ -12,7 +12,7 @@ use crate::{
   cid::ConnectionId,
   error::TransportError,
   frame::{
-    AckRange, CryptoFrame, DataBlockedFrame, EcnCounts, Frame, ResetStreamFrame,
+    AckRange, CryptoFrame, DataBlockedFrame, EcnCounts, Frame, MaxStreamsFrame, ResetStreamFrame,
     StreamDataBlockedFrame, StreamDir, StreamFrame, decode_frame, decode_payload, encode_ack,
   },
   keys::{
@@ -1074,6 +1074,8 @@ pub fn exercise_every_limit_arrives_seed<A: Allocator + Clone>(
 
   let mut told_max_data = init_conn_win;
   let mut told_max_streams = [u64::from(init_peer_bidi), u64::from(init_peer_uni)];
+  let mut peer_local_lim = [1u64, 1u64];
+  let mut local_next_seq = [0u64, 0u64];
   let mut peer_next_seq = [0u64, 0u64];
   let mut peer_sent_conn = 0u64;
 
@@ -1228,17 +1230,22 @@ pub fn exercise_every_limit_arrives_seed<A: Allocator + Clone>(
         } else {
           StreamDir::Uni
         };
-        if let Ok(sid) = st.open(dir)
-          && tracked_len < tracked.len()
-          && let Some(slot) = tracked.get_mut(tracked_len)
-        {
-          *slot = TrackedStream {
-            id: sid,
-            peer_sent: 0,
-            peer_fin: false,
-            told_max_data: init_stream_win,
-          };
-          tracked_len = tracked_len.saturating_add(1);
+        if let Ok(sid) = st.open(dir) {
+          let d = if dir.is_bidi() { 0usize } else { 1usize };
+          if let Some(ns) = local_next_seq.get_mut(d) {
+            *ns = ns.saturating_add(1);
+          }
+          if tracked_len < tracked.len()
+            && let Some(slot) = tracked.get_mut(tracked_len)
+          {
+            *slot = TrackedStream {
+              id: sid,
+              peer_sent: 0,
+              peer_fin: false,
+              told_max_data: init_stream_win,
+            };
+            tracked_len = tracked_len.saturating_add(1);
+          }
         }
       }
       8 => {
@@ -1394,13 +1401,85 @@ pub fn exercise_every_limit_arrives_seed<A: Allocator + Clone>(
     while st.poll_event().is_some() {}
     if (step & 15) == 7 {
       // Quiesce live streams to idle while wanting 0 peer streams, call rest(),
-      // then raise peer stream credit and probe open() right behind rest().
+      // then raise peer stream credit, write it, hit a blocked open, and lose it.
       let dir = if (next_rng(&mut rng) & 1) == 0 {
         StreamDir::Bidi
       } else {
         StreamDir::Uni
       };
+      let d = if dir.is_bidi() { 0usize } else { 1usize };
       st.set_peer_streams(dir, 0);
+
+      // Ensure at least one peer stream of `dir` opens and finishes so `peer_gone` rises.
+      let seq = peer_next_seq.get(d).copied().unwrap_or(0);
+      let told_lim = told_max_streams.get(d).copied().unwrap_or(0);
+      if seq < told_lim
+        && tracked_len < tracked.len()
+        && let Some(sid) = StreamId::from_parts(seq, true, dir)
+      {
+        let mut tries = 0u8;
+        while tries < 2 {
+          let mut needed = Needed::default();
+          if st.make_room(&mut needed, sid, 0, 0).is_ok()
+            && let Ok(sf) = StreamFrame::new(sid.get(), 0, &[], true)
+          {
+            st.receive(&sf, |p| p.octets.len())
+              .map_err(|_| "receive peer FIN failed during quiesce")?;
+            if let Some(slot) = tracked.get_mut(tracked_len) {
+              *slot = TrackedStream {
+                id: sid,
+                peer_sent: 0,
+                peer_fin: true,
+                told_max_data: init_stream_win,
+              };
+              tracked_len = tracked_len.saturating_add(1);
+            }
+            if let Some(ns) = peer_next_seq.get_mut(d) {
+              *ns = seq.saturating_add(1);
+            }
+            break;
+          }
+          tries = tries.saturating_add(1);
+        }
+      }
+
+      // Advance the peer's local-stream limit by one and open up to it so a
+      // subsequent `open(dir)` hits a fresh `PeerLimit` after `rest()`.
+      let next_local_lim = peer_local_lim
+        .get(d)
+        .copied()
+        .unwrap_or(1)
+        .saturating_add(1);
+      if let Ok(ms) = MaxStreamsFrame::new(dir, next_local_lim) {
+        st.handle_max_streams(&ms);
+        if let Some(slot) = peer_local_lim.get_mut(d) {
+          *slot = next_local_lim;
+        }
+      }
+      let mut open_tries = 0u8;
+      while local_next_seq.get(d).copied().unwrap_or(0) < next_local_lim && open_tries < 4 {
+        if let Ok(sid) = st.open(dir) {
+          if let Some(ns) = local_next_seq.get_mut(d) {
+            *ns = ns.saturating_add(1);
+          }
+          if tracked_len < tracked.len()
+            && let Some(slot) = tracked.get_mut(tracked_len)
+          {
+            *slot = TrackedStream {
+              id: sid,
+              peer_sent: 0,
+              peer_fin: false,
+              told_max_data: init_stream_win,
+            };
+            tracked_len = tracked_len.saturating_add(1);
+          } else {
+            let _ = st.reset(sid, 0);
+            let _ = st.release(sid);
+          }
+        }
+        open_tries = open_tries.saturating_add(1);
+      }
+
       let mut ti = 0usize;
       while ti < tracked_len {
         if let Some(ts) = tracked.get(ti).copied() {
@@ -1487,18 +1566,28 @@ pub fn exercise_every_limit_arrives_seed<A: Allocator + Clone>(
       }
       while st.poll_event().is_some() {}
       st.rest();
+
+      // Raise peer streams right behind rest(), send MAX_STREAMS into flight,
+      // hit a locally blocked open, then lose the in-flight MAX_STREAMS.
       st.set_peer_streams(dir, 3);
-      if let Ok(sid) = st.open(dir)
-        && tracked_len < tracked.len()
-        && let Some(slot) = tracked.get_mut(tracked_len)
-      {
-        *slot = TrackedStream {
-          id: sid,
-          peer_sent: 0,
-          peer_fin: false,
-          told_max_data: init_stream_win,
-        };
-        tracked_len = tracked_len.saturating_add(1);
+      let mut post_items = [Item::Window; 8];
+      let mut post_len = 0usize;
+      let _ = st.write_control(&mut wire, |it| {
+        if let Some(slot) = post_items.get_mut(post_len) {
+          *slot = it;
+          post_len = post_len.saturating_add(1);
+          true
+        } else {
+          false
+        }
+      });
+      let _ = st.open(dir);
+      let mut pi = 0usize;
+      while pi < post_len {
+        if let Some(&it) = post_items.get(pi) {
+          st.settle(it, Fate::Lost);
+        }
+        pi = pi.saturating_add(1);
       }
     } else if (next_rng(&mut rng) & 1) == 0 {
       st.rest();

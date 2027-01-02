@@ -97,7 +97,7 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
 
     if Ro::IS_CLIENT {
       if let Some(tok) = tp.stateless_reset_token() {
-        self.own.ids.set_first_token(ResetToken::new(tok));
+        self.own.ids.set_first_token(ResetToken::new(*tok));
         self.events |= EVT_IDS;
       }
       if let Some(pref) = tp.preferred_address()
@@ -294,7 +294,7 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
     else {
       return;
     };
-    if vn.dcid() != self.our_first_id.as_slice() || vn.scid() != self.first.first_id.as_slice() {
+    if vn.dcid() != self.our_first_id.as_bytes() || vn.scid() != self.first.first_id.as_bytes() {
       return;
     }
     let mut count = 0usize;

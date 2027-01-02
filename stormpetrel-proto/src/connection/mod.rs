@@ -841,12 +841,14 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
     }
   }
 
+  #[cfg(feature = "simulation")]
   #[inline]
   pub(super) fn token_slice(&self) -> &[u8] {
     let len = usize::from(self.token_len);
     self.token.as_slice().get(..len).unwrap_or(&[])
   }
 
+  #[cfg(feature = "simulation")]
   #[inline]
   pub(super) fn reason_bytes(&self) -> &[u8] {
     match &self.reason {

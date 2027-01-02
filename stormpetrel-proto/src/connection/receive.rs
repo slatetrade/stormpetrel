@@ -234,10 +234,8 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
           offset = offset.saturating_add(len);
         }
         Next::Retry(len) => {
-          let is_first = !first_packet_seen;
-          first_packet_seen = true;
           if is_datagram
-            && is_first
+            && !first_packet_seen
             && Ro::IS_CLIENT
             && self.state == Handshake::First
             && self.own.end.state() == EndState::Open
@@ -248,10 +246,8 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
           break;
         }
         Next::Versions(len) => {
-          let is_first = !first_packet_seen;
-          first_packet_seen = true;
           if is_datagram
-            && is_first
+            && !first_packet_seen
             && Ro::IS_CLIENT
             && self.state == Handshake::First
             && self.own.end.state() == EndState::Open

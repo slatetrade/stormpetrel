@@ -30,7 +30,11 @@ mod token;
 ))]
 pub(crate) mod hollow;
 
-#[cfg(any(test, fuzzing, feature = "simulation"))]
+#[cfg(feature = "simulation")]
+#[cfg_attr(docsrs, doc(cfg(feature = "simulation")))]
+pub mod plain;
+
+#[cfg(all(not(feature = "simulation"), any(test, fuzzing)))]
 #[allow(dead_code)]
 pub(crate) mod plain;
 

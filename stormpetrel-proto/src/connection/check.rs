@@ -161,13 +161,13 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
     }
     h.write_time(self.seen);
     h.write_time(self.heard);
-    h.write_bytes(self.first.first_id.as_slice());
+    h.write_bytes(self.first.first_id.as_bytes());
     h.write_bool(self.first.retry_id.is_some());
     if let Some(r) = self.first.retry_id {
-      h.write_bytes(r.as_slice());
+      h.write_bytes(r.as_bytes());
     }
-    h.write_bytes(self.first.theirs.as_slice());
-    h.write_bytes(self.our_first_id.as_slice());
+    h.write_bytes(self.first.theirs.as_bytes());
+    h.write_bytes(self.our_first_id.as_bytes());
     h.write_bytes(self.token_slice());
     h.write_opt_u64(self.first_one_rtt);
     h.write_u8(match self.spin {

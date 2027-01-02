@@ -10,8 +10,9 @@ use std::{alloc::Global, vec::Vec};
 use crate::{
   cid::ConnectionId,
   connection::{
-    Arrival, Client, Config, Connection, EarlyData, Event, Handled, Path, Server, Target,
+    Arrival, Client, Connection, EarlyData, Event, Handled, Path, Server, Target,
     build::{Ask, Why},
+    config::Config,
     end::End,
     ids::Ids,
     item::{Control, Item as ConnItem, Lent},

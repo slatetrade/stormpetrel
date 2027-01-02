@@ -193,10 +193,15 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
         continue;
       };
       let token = if Ro::IS_CLIENT && kind == PacketType::Initial {
-        self.token_slice()
+        self
+          .token
+          .as_slice()
+          .get(..usize::from(self.token_len))
+          .unwrap_or(&[])
       } else {
         &[]
       };
+      let reason = self.reason.as_ref().map_or(&[][..], AsRef::as_ref);
       let ask = Ask {
         kind,
         to,
@@ -221,7 +226,7 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
       let Some(close_len) = self
         .own
         .end
-        .frame(kind, frame_room, self.reason_bytes())
+        .frame(kind, frame_room, reason)
         .and_then(|f| Frame::ConnectionClose(f).encoded_len().ok())
       else {
         continue;
@@ -244,7 +249,7 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
       }
 
       let rem_room = payload_limit.saturating_sub(draft.end);
-      let Some(close_frame) = self.own.end.frame(kind, rem_room, self.reason_bytes()) else {
+      let Some(close_frame) = self.own.end.frame(kind, rem_room, reason) else {
         continue;
       };
       let frame = Frame::ConnectionClose(close_frame);
@@ -417,7 +422,11 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
       };
       let must_pad = wants_whole || (Ro::IS_CLIENT && kind == PacketType::Initial);
       let token = if Ro::IS_CLIENT && kind == PacketType::Initial {
-        self.token_slice()
+        self
+          .token
+          .as_slice()
+          .get(..usize::from(self.token_len))
+          .unwrap_or(&[])
       } else {
         &[]
       };
@@ -470,7 +479,6 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
       && let Some(budget) = out.get_mut(..max_len)
     {
       self.packets.pad(last, INITIAL_DATAGRAM as usize, budget);
-      at = last.sealed_end();
     }
 
     let mark_ecn = ecn != EcnCodepoint::NotEct;

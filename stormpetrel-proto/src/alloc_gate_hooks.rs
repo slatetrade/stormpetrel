@@ -20,8 +20,8 @@ use crate::{
   endpoint::Accepted,
   error::TransportError,
   frame::{
-    AckRange, CryptoFrame, EcnCounts, Frame, ResetStreamFrame, StreamDir, StreamFrame,
-    decode_frame, encode_ack,
+    AckRange, CryptoFrame, DataBlockedFrame, EcnCounts, Frame, MaxStreamsFrame, ResetStreamFrame,
+    StreamDataBlockedFrame, StreamDir, StreamFrame, decode_frame, decode_payload, encode_ack,
   },
   keys::{
     Crypto, MAX_TOKEN_LEN, Token, TokenAges, TokenFor,
@@ -40,7 +40,7 @@ use crate::{
   recovery::{Fate, Recovery, Sent, Settled, View},
   stream::{
     Needed, Streams,
-    types::{CryptoError, Item, Level, PeerLimits, StreamId, WhenFull},
+    types::{CryptoError, Item, Level, OpenError, PeerLimits, StreamId, WhenFull},
   },
   time::Time,
 };
@@ -1312,4 +1312,993 @@ pub fn exercise_connection_refusal_in<A: Allocator + Clone>(alloc: A) -> Result<
   } else {
     Err("arena handshake did not reach Confirmed on both ends")
   }
+}
+
+/// Returns `size_of::<Item>()` for allocator-gate sizing tests.
+pub const fn stream_item_size() -> usize {
+  size_of::<Item>()
+}
+
+fn setup_one_peer_bidi_gone_then_rest<A: Allocator + Clone>(
+  alloc: A,
+) -> Result<Streams<&'static [u8], A>, &'static str> {
+  let limits = Limits::new()
+    .with_max_local_bidi_streams(1)
+    .with_max_local_uni_streams(0)
+    .with_max_peer_bidi_streams(1)
+    .with_max_peer_uni_streams(0)
+    .with_max_chunks(4)
+    .with_max_items(64)
+    .with_max_crypto_octets(4_096)
+    .with_max_datagrams(0)
+    .with_connection_window(4_096)
+    .with_stream_window(2_048);
+  let mut st = Streams::<&'static [u8], A>::new_in(false, limits, alloc);
+  st.set_peer_streams(StreamDir::Bidi, 0);
+
+  let peer_bidi = StreamId::from_parts(0, true, StreamDir::Bidi).ok_or("bad peer bidi id")?;
+  let mut needed = Needed::default();
+  st.make_room(&mut needed, peer_bidi, 0, 4)
+    .map_err(|_| "make_room failed")?;
+  let sf = StreamFrame::new(peer_bidi.get(), 0, b"done", true).map_err(|_| "bad frame")?;
+  st.receive(&sf, |p| p.octets.len())
+    .map_err(|_| "receive failed")?;
+
+  st.finish(peer_bidi).map_err(|_| "finish failed")?;
+  let mut wire = [0u8; 128];
+  let mut fin_item = None;
+  let written = st.write_new(Level::Data, &mut wire, |it| {
+    fin_item = Some(it);
+    true
+  });
+  if written == 0 {
+    return Err("write_new produced no FIN");
+  }
+  let fin_it = fin_item.ok_or("missing FIN item")?;
+  st.settle(fin_it, Fate::Acked);
+  if !st.release(peer_bidi) {
+    return Err("release returned false");
+  }
+  while st.poll_event().is_some() {}
+  if st.live_streams() != 0 {
+    return Err("peer stream did not reclaim");
+  }
+  st.rest();
+  Ok(st)
+}
+
+/// Exercises a connection-level `MAX_STREAMS` increase behind `rest()` when
+/// the allocator refuses every subsequent allocation.
+pub fn exercise_limit_told_without_memory<A: Allocator + Clone>(
+  alloc: A,
+  mut refuse_now: impl FnMut(),
+) -> Result<(), &'static str> {
+  let mut st = setup_one_peer_bidi_gone_then_rest(alloc)?;
+  refuse_now();
+  st.set_peer_streams(StreamDir::Bidi, 1);
+
+  let mut wire = [0u8; 128];
+  let mut count = 0usize;
+  let n = st.write_control(&mut wire, |_| {
+    count = count.saturating_add(1);
+    true
+  });
+  if n == 0 || count == 0 {
+    return Err("write_control emitted nothing for MAX_STREAMS(2)");
+  }
+  let slice = wire.get(..n).ok_or("wire out of bounds")?;
+  let mut saw_ms2 = false;
+  for res in decode_payload(slice).map_err(|_| "decode_payload failed")? {
+    let frame = res.map_err(|_| "bad control frame")?;
+    if let Frame::MaxStreams(ms) = frame
+      && ms.dir() == StreamDir::Bidi
+      && ms.max_streams() == 2
+    {
+      saw_ms2 = true;
+    }
+  }
+  if !saw_ms2 {
+    return Err("did not emit MAX_STREAMS(Bidi, 2)");
+  }
+  #[cfg(feature = "simulation")]
+  st.check().map_err(|_| "Streams::check failed")?;
+  Ok(())
+}
+
+/// Exercises a lost `MAX_STREAMS` alongside a locally blocked `open()` after
+/// `rest()`, both under total allocation refusal and under a 1-slot regrowth.
+pub fn exercise_lost_limit_beside_blocked_open<A: Allocator + Clone>(
+  alloc: A,
+  mut set_refuse_all: impl FnMut(bool),
+  mut set_max_bytes: impl FnMut(usize),
+) -> Result<(), &'static str> {
+  // Case A: allocator refuses everything after rest().
+  set_refuse_all(false);
+  set_max_bytes(usize::MAX);
+  let mut st = setup_one_peer_bidi_gone_then_rest(alloc.clone())?;
+  set_refuse_all(true);
+  run_lost_limit_beside_blocked_open(&mut st, None)?;
+  drop(st);
+
+  // Case B: allocator allows only one Item-sized slot after rest(), then opens again.
+  set_refuse_all(false);
+  set_max_bytes(usize::MAX);
+  let mut st_one = setup_one_peer_bidi_gone_then_rest(alloc)?;
+  set_max_bytes(size_of::<Item>());
+  run_lost_limit_beside_blocked_open(&mut st_one, Some(&mut || set_max_bytes(usize::MAX)))?;
+  Ok(())
+}
+
+fn run_lost_limit_beside_blocked_open<A: Allocator>(
+  st: &mut Streams<&'static [u8], A>,
+  on_before_loss: Option<&mut dyn FnMut()>,
+) -> Result<(), &'static str> {
+  st.set_peer_streams(StreamDir::Bidi, 1);
+  let mut wire = [0u8; 128];
+  let mut first_item = None;
+  let n1 = st.write_control(&mut wire, |it| {
+    if first_item.is_none() {
+      first_item = Some(it);
+    }
+    true
+  });
+  if n1 == 0 {
+    return Err("first write_control emitted nothing for MAX_STREAMS(2)");
+  }
+  let ms_item = first_item.ok_or("missing MAX_STREAMS item")?;
+  if !matches!(st.open(StreamDir::Bidi), Err(OpenError::PeerLimit)) {
+    return Err("open was not refused by peer limit");
+  }
+  if let Some(cb) = on_before_loss {
+    cb();
+  }
+  st.settle(ms_item, Fate::Lost);
+
+  let n2 = st.write_control(&mut wire, |_| true);
+  if n2 == 0 {
+    return Err("second write_control emitted nothing");
+  }
+  let slice = wire.get(..n2).ok_or("wire out of bounds")?;
+  let mut saw_ms2 = false;
+  let mut saw_sb0 = false;
+  for res in decode_payload(slice).map_err(|_| "decode_payload failed")? {
+    let frame = res.map_err(|_| "bad control frame")?;
+    match frame {
+      Frame::MaxStreams(ms) if ms.dir() == StreamDir::Bidi && ms.max_streams() == 2 => {
+        saw_ms2 = true;
+      }
+      Frame::StreamsBlocked(sb) if sb.dir() == StreamDir::Bidi && sb.max_streams() == 0 => {
+        saw_sb0 = true;
+      }
+      _ => {}
+    }
+  }
+  if !saw_ms2 {
+    return Err("lost MAX_STREAMS(Bidi, 2) was not rewritten");
+  }
+  if !saw_sb0 {
+    return Err("STREAMS_BLOCKED(Bidi, 0) was not written");
+  }
+  #[cfg(feature = "simulation")]
+  st.check().map_err(|_| "Streams::check failed")?;
+  Ok(())
+}
+
+/// Exercises `rest()` while a connection-level `MAX_STREAMS` is in flight on
+/// `Global`, sampling live octets before `rest()`, after `rest()`, after loss,
+/// and after a second `rest()` while the frame is queued.
+pub fn exercise_rest_while_limit_in_flight(
+  mut sample: impl FnMut(usize),
+) -> Result<(), &'static str> {
+  let limits = Limits::new()
+    .with_max_local_bidi_streams(1)
+    .with_max_local_uni_streams(0)
+    .with_max_peer_bidi_streams(1)
+    .with_max_peer_uni_streams(0)
+    .with_max_chunks(4)
+    .with_max_items(64)
+    .with_max_crypto_octets(4_096)
+    .with_max_datagrams(0)
+    .with_connection_window(4_096)
+    .with_stream_window(2_048);
+  let mut st: Streams<&'static [u8], Global> = Streams::new_in(false, limits, Global);
+  st.set_peer_streams(StreamDir::Bidi, 0);
+
+  let peer_bidi = StreamId::from_parts(0, true, StreamDir::Bidi).ok_or("bad peer bidi id")?;
+  let mut needed = Needed::default();
+  st.make_room(&mut needed, peer_bidi, 0, 4)
+    .map_err(|_| "make_room failed")?;
+  let sf = StreamFrame::new(peer_bidi.get(), 0, b"done", true).map_err(|_| "bad frame")?;
+  st.receive(&sf, |p| p.octets.len())
+    .map_err(|_| "receive failed")?;
+  st.finish(peer_bidi).map_err(|_| "finish failed")?;
+  let mut wire = [0u8; 128];
+  let mut fin_item = None;
+  let _ = st.write_new(Level::Data, &mut wire, |it| {
+    fin_item = Some(it);
+    true
+  });
+  st.settle(fin_item.ok_or("missing FIN item")?, Fate::Acked);
+  if !st.release(peer_bidi) {
+    return Err("release returned false");
+  }
+  while st.poll_event().is_some() {}
+  if st.live_streams() != 0 {
+    return Err("peer stream did not reclaim");
+  }
+  sample(0);
+
+  st.set_peer_streams(StreamDir::Bidi, 1);
+  let mut ms_item = None;
+  let n1 = st.write_control(&mut wire, |it| {
+    ms_item = Some(it);
+    true
+  });
+  if n1 == 0 {
+    return Err("write_control did not emit MAX_STREAMS(2)");
+  }
+  let ms_it = ms_item.ok_or("missing MAX_STREAMS item")?;
+
+  // Call rest() while MAX_STREAMS(2) is in flight -> backing memory must drop to 0.
+  st.rest();
+  sample(1);
+
+  // Lose it -> re-queues with 0 allocations; calling rest() again keeps both 0 octets and the bit.
+  st.settle(ms_it, Fate::Lost);
+  sample(2);
+  st.rest();
+  sample(3);
+
+  let mut ms_item2 = None;
+  let n2 = st.write_control(&mut wire, |it| {
+    ms_item2 = Some(it);
+    true
+  });
+  if n2 == 0 {
+    return Err("lost MAX_STREAMS(2) did not come again after rest()");
+  }
+  let slice = wire.get(..n2).ok_or("wire out of bounds")?;
+  let mut saw_ms2 = false;
+  for res in decode_payload(slice).map_err(|_| "decode_payload failed")? {
+    let frame = res.map_err(|_| "bad frame")?;
+    if let Frame::MaxStreams(ms) = frame
+      && ms.dir() == StreamDir::Bidi
+      && ms.max_streams() == 2
+    {
+      saw_ms2 = true;
+    }
+  }
+  if !saw_ms2 {
+    return Err("retransmitted frame was not MAX_STREAMS(Bidi, 2)");
+  }
+  if let Some(it2) = ms_item2 {
+    st.settle(it2, Fate::Acked);
+  }
+  #[cfg(feature = "simulation")]
+  st.check().map_err(|_| "Streams::check failed")?;
+  Ok(())
+}
+
+#[derive(Copy, Clone)]
+enum CarriedLimit {
+  None,
+  MaxData(u64),
+  MaxStreams(StreamDir, u64),
+  MaxStreamData(u64, u64),
+}
+
+#[derive(Copy, Clone)]
+struct TrackedStream {
+  id: StreamId,
+  peer_sent: u64,
+  peer_fin: bool,
+  told_max_data: u64,
+}
+
+fn next_rng(state: &mut u64) -> u64 {
+  let mut x = *state;
+  x ^= x << 13;
+  x ^= x >> 7;
+  x ^= x << 17;
+  *state = x;
+  x
+}
+
+fn lookup_stream_idx(streams: &[TrackedStream], len: usize, sid: u64) -> Option<usize> {
+  let mut i = 0usize;
+  while i < len {
+    if let Some(ts) = streams.get(i)
+      && ts.id.get() == sid
+    {
+      return Some(i);
+    }
+    i = i.saturating_add(1);
+  }
+  None
+}
+
+fn record_acked_limit(
+  carried: CarriedLimit,
+  told_max_data: &mut u64,
+  told_max_streams: &mut [u64; 2],
+  tracked: &mut [TrackedStream],
+  tracked_len: usize,
+) {
+  match carried {
+    CarriedLimit::None => {}
+    CarriedLimit::MaxData(v) => {
+      if v > *told_max_data {
+        *told_max_data = v;
+      }
+    }
+    CarriedLimit::MaxStreams(dir, v) => {
+      let idx = if dir.is_bidi() { 0 } else { 1 };
+      if let Some(slot) = told_max_streams.get_mut(idx)
+        && v > *slot
+      {
+        *slot = v;
+      }
+    }
+    CarriedLimit::MaxStreamData(sid, v) => {
+      if let Some(idx) = lookup_stream_idx(tracked, tracked_len, sid)
+        && let Some(ts) = tracked.get_mut(idx)
+        && v > ts.told_max_data
+      {
+        ts.told_max_data = v;
+      }
+    }
+  }
+}
+
+/// Runs one seeded fuzzing cycle for `every_limit_arrives_in_the_end` over an
+/// allocator that refuses requests intermittently, with `rest()` between steps.
+pub fn exercise_every_limit_arrives_seed<A: Allocator + Clone>(
+  seed: u64,
+  alloc: A,
+) -> Result<(), &'static str> {
+  let mut rng = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+  if rng == 0 {
+    rng = 1;
+  }
+
+  let init_conn_win = 2_048u64;
+  let init_stream_win = 1_024u64;
+  let init_peer_bidi = 3u32;
+  let init_peer_uni = 3u32;
+  let limits = Limits::new()
+    .with_max_local_bidi_streams(2)
+    .with_max_local_uni_streams(2)
+    .with_max_peer_bidi_streams(init_peer_bidi)
+    .with_max_peer_uni_streams(init_peer_uni)
+    .with_max_chunks(8)
+    .with_max_items(64)
+    .with_max_crypto_octets(4_096)
+    .with_max_datagrams(2)
+    .with_connection_window(init_conn_win)
+    .with_stream_window(init_stream_win)
+    .with_connection_update_threshold(64)
+    .with_stream_update_threshold(64);
+  let mut st = Streams::<&'static [u8], A>::new_in(false, limits, alloc);
+  st.peer_limits(PeerLimits {
+    initial_max_data: 512,
+    initial_max_stream_data_bidi_local: 256,
+    initial_max_stream_data_bidi_remote: 256,
+    initial_max_stream_data_uni: 256,
+    initial_max_streams_bidi: 1,
+    initial_max_streams_uni: 1,
+    max_datagram_frame_size: None,
+  })
+  .map_err(|_| "peer_limits failed")?;
+
+  let mut told_max_data = init_conn_win;
+  let mut told_max_streams = [u64::from(init_peer_bidi), u64::from(init_peer_uni)];
+  let mut peer_local_lim = [1u64, 1u64];
+  let mut local_next_seq = [0u64, 0u64];
+  let mut peer_next_seq = [0u64, 0u64];
+  let mut peer_sent_conn = 0u64;
+
+  let dummy_id = StreamId::from_parts(0, true, StreamDir::Bidi).ok_or("dummy id")?;
+  let mut tracked = [TrackedStream {
+    id: dummy_id,
+    peer_sent: 0,
+    peer_fin: false,
+    told_max_data: init_stream_win,
+  }; 32];
+  let mut tracked_len = 0usize;
+
+  let mut in_flight = [(Item::Window, CarriedLimit::None); 256];
+  let mut in_flight_len = 0usize;
+  let payload = [0x3cu8; 256];
+  let mut wire = [0u8; 512];
+
+  let steps = if cfg!(miri) { 36usize } else { 72usize };
+  let mut step = 0usize;
+  while step < steps {
+    let op = (next_rng(&mut rng) & 15) as usize;
+    match op {
+      0..=1 => {
+        // Toggle desired peer streams between 0 and 1..=3.
+        let dir = if (next_rng(&mut rng) & 1) == 0 {
+          StreamDir::Bidi
+        } else {
+          StreamDir::Uni
+        };
+        let want = if (next_rng(&mut rng) & 1) == 0 {
+          0
+        } else {
+          ((next_rng(&mut rng) & 2) as u32).saturating_add(1)
+        };
+        st.set_peer_streams(dir, want);
+      }
+      2..=4 => {
+        // Peer opens a new stream or sends data/FIN on an existing peer-recv stream.
+        let open_new = tracked_len == 0 || ((next_rng(&mut rng) & 3) == 0 && tracked_len < 24);
+        let target_idx = if open_new {
+          let dir = if (next_rng(&mut rng) & 1) == 0 {
+            StreamDir::Bidi
+          } else {
+            StreamDir::Uni
+          };
+          let d = if dir.is_bidi() { 0usize } else { 1usize };
+          let seq = peer_next_seq.get(d).copied().unwrap_or(0);
+          let told_lim = told_max_streams.get(d).copied().unwrap_or(0);
+          if seq < told_lim && tracked_len < tracked.len() {
+            if let Some(sid) = StreamId::from_parts(seq, true, dir) {
+              let mut needed = Needed::default();
+              if st.make_room_peer_stream(&mut needed, sid).is_ok() {
+                if let Some(slot) = tracked.get_mut(tracked_len) {
+                  *slot = TrackedStream {
+                    id: sid,
+                    peer_sent: 0,
+                    peer_fin: false,
+                    told_max_data: init_stream_win,
+                  };
+                  let idx = tracked_len;
+                  tracked_len = tracked_len.saturating_add(1);
+                  if let Some(ns) = peer_next_seq.get_mut(d) {
+                    *ns = seq.saturating_add(1);
+                  }
+                  Some(idx)
+                } else {
+                  None
+                }
+              } else {
+                None
+              }
+            } else {
+              None
+            }
+          } else {
+            None
+          }
+        } else {
+          let idx = (next_rng(&mut rng) as usize)
+            .checked_rem(tracked_len)
+            .unwrap_or(0);
+          Some(idx)
+        };
+
+        if let Some(idx) = target_idx
+          && let Some(ts) = tracked.get(idx).copied()
+          && !ts.peer_fin
+          && !(ts.id.is_server_initiated() && ts.id.is_uni())
+        {
+          let rem_stream = ts.told_max_data.saturating_sub(ts.peer_sent);
+          let rem_conn = told_max_data.saturating_sub(peer_sent_conn);
+          let avail = rem_stream.min(rem_conn).min(payload.len() as u64);
+          let want_len = ((next_rng(&mut rng) & 0xff).saturating_add(1)).min(avail) as usize;
+          let fin = (next_rng(&mut rng) & 3) == 0;
+          if want_len > 0 || fin {
+            let mut needed = Needed::default();
+            if st
+              .make_room(&mut needed, ts.id, ts.peer_sent, want_len)
+              .is_ok()
+              && let Some(data) = payload.get(..want_len)
+              && let Ok(sf) = StreamFrame::new(ts.id.get(), ts.peer_sent, data, fin)
+            {
+              let take_mode = next_rng(&mut rng) & 3;
+              st.receive(&sf, |p| match take_mode {
+                0 => p.octets.len(),
+                1 => p.octets.len() >> 1,
+                _ => 0,
+              })
+              .map_err(|_| "receive failed within peer-told limits")?;
+              peer_sent_conn = peer_sent_conn.saturating_add(want_len as u64);
+              if let Some(slot) = tracked.get_mut(idx) {
+                slot.peer_sent = slot.peer_sent.saturating_add(want_len as u64);
+                if fin {
+                  slot.peer_fin = true;
+                }
+              }
+            }
+          }
+        }
+      }
+      5 => {
+        // Consume buffered octets on a tracked stream.
+        if tracked_len > 0 {
+          let idx = (next_rng(&mut rng) as usize)
+            .checked_rem(tracked_len)
+            .unwrap_or(0);
+          if let Some(ts) = tracked.get(idx) {
+            let _ = st.consume(ts.id, 256);
+          }
+        }
+      }
+      6 => {
+        // Adjust per-stream window cap on a tracked stream.
+        if tracked_len > 0 {
+          let idx = (next_rng(&mut rng) as usize)
+            .checked_rem(tracked_len)
+            .unwrap_or(0);
+          if let Some(ts) = tracked.get(idx) {
+            let win = match next_rng(&mut rng) & 3 {
+              0 => 256,
+              1 => 512,
+              _ => init_stream_win,
+            };
+            st.set_window(ts.id, win);
+          }
+        }
+      }
+      7 => {
+        // Open a local stream (may succeed, hit PeerLimit -> STREAMS_BLOCKED, or hit NoMemory).
+        let dir = if (next_rng(&mut rng) & 1) == 0 {
+          StreamDir::Bidi
+        } else {
+          StreamDir::Uni
+        };
+        if let Ok(sid) = st.open(dir) {
+          let d = if dir.is_bidi() { 0usize } else { 1usize };
+          if let Some(ns) = local_next_seq.get_mut(d) {
+            *ns = ns.saturating_add(1);
+          }
+          if tracked_len < tracked.len()
+            && let Some(slot) = tracked.get_mut(tracked_len)
+          {
+            *slot = TrackedStream {
+              id: sid,
+              peer_sent: 0,
+              peer_fin: false,
+              told_max_data: init_stream_win,
+            };
+            tracked_len = tracked_len.saturating_add(1);
+          }
+        }
+      }
+      8 => {
+        // Local send/finish/reset/stop/release + write_new so streams reach reclaimable idle.
+        if tracked_len > 0 {
+          let idx = (next_rng(&mut rng) as usize)
+            .checked_rem(tracked_len)
+            .unwrap_or(0);
+          if let Some(ts) = tracked.get(idx).copied() {
+            match next_rng(&mut rng) & 3 {
+              0 => {
+                let _ = st.send_room(ts.id);
+                let _ = st.finish(ts.id);
+              }
+              1 => {
+                let _ = st.reset(ts.id, 1);
+              }
+              2 => {
+                let _ = st.stop(ts.id, 2);
+              }
+              _ => {
+                let _ = st.release(ts.id);
+              }
+            }
+          }
+        }
+        let mut new_items = [Item::Window; 16];
+        let mut new_len = 0usize;
+        let _ = st.write_new(Level::Data, &mut wire, |it| {
+          if let Some(slot) = new_items.get_mut(new_len) {
+            *slot = it;
+            new_len = new_len.saturating_add(1);
+            true
+          } else {
+            false
+          }
+        });
+        let mut i = 0usize;
+        while i < new_len {
+          if let Some(&it) = new_items.get(i) {
+            if in_flight_len < in_flight.len() {
+              if let Some(slot) = in_flight.get_mut(in_flight_len) {
+                *slot = (it, CarriedLimit::None);
+                in_flight_len = in_flight_len.saturating_add(1);
+              }
+            } else {
+              st.settle(it, Fate::Acked);
+            }
+          }
+          i = i.saturating_add(1);
+        }
+      }
+      9 => {
+        // Peer sends DATA_BLOCKED or STREAM_DATA_BLOCKED at its last-told limit.
+        if (next_rng(&mut rng) & 1) == 0 {
+          if let Ok(db) = DataBlockedFrame::new(told_max_data) {
+            st.handle_data_blocked(&db);
+          }
+        } else if tracked_len > 0 {
+          let idx = (next_rng(&mut rng) as usize)
+            .checked_rem(tracked_len)
+            .unwrap_or(0);
+          if let Some(ts) = tracked.get(idx).copied()
+            && !(ts.id.is_server_initiated() && ts.id.is_uni())
+            && let Ok(sdb) = StreamDataBlockedFrame::new(ts.id.get(), ts.told_max_data)
+          {
+            let mut needed = Needed::default();
+            if st.make_room_peer_stream(&mut needed, ts.id).is_ok() {
+              let _ = st.handle_stream_data_blocked(&sdb);
+            }
+          }
+        }
+      }
+      10..=12 => {
+        // Write queued control frames and record each emitted item with its carried limit.
+        let mut emitted = [Item::Window; 32];
+        let mut emitted_len = 0usize;
+        let room = in_flight.len().saturating_sub(in_flight_len);
+        let max_take = room.min(emitted.len());
+        let n = st.write_control(&mut wire, |it| {
+          if emitted_len < max_take
+            && let Some(slot) = emitted.get_mut(emitted_len)
+          {
+            *slot = it;
+            emitted_len = emitted_len.saturating_add(1);
+            true
+          } else {
+            false
+          }
+        });
+        if n > 0 {
+          let slice = wire.get(..n).ok_or("wire out of bounds")?;
+          let mut fi = 0usize;
+          for res in decode_payload(slice).map_err(|_| "decode_payload failed")? {
+            let frame = res.map_err(|_| "bad control frame")?;
+            let carried = match frame {
+              Frame::MaxData(f) => CarriedLimit::MaxData(f.max_data()),
+              Frame::MaxStreams(f) => CarriedLimit::MaxStreams(f.dir(), f.max_streams()),
+              Frame::MaxStreamData(f) => {
+                CarriedLimit::MaxStreamData(f.stream_id(), f.max_stream_data())
+              }
+              _ => CarriedLimit::None,
+            };
+            if let Some(&it) = emitted.get(fi)
+              && let Some(slot) = in_flight.get_mut(in_flight_len)
+            {
+              *slot = (it, carried);
+              in_flight_len = in_flight_len.saturating_add(1);
+            }
+            fi = fi.saturating_add(1);
+          }
+          if fi != emitted_len {
+            return Err("emitted control item count diverged from decoded frames");
+          }
+        }
+      }
+      _ => {
+        // Settle 1..=4 in-flight items as Acked or Lost.
+        let batch = ((next_rng(&mut rng) & 3) as usize).saturating_add(1);
+        let mut k = 0usize;
+        while k < batch && in_flight_len > 0 {
+          let pick = (next_rng(&mut rng) as usize)
+            .checked_rem(in_flight_len)
+            .unwrap_or(0);
+          let last = in_flight_len.saturating_sub(1);
+          let entry = in_flight.get(pick).copied();
+          if pick != last
+            && let Some(tail) = in_flight.get(last).copied()
+            && let Some(dst) = in_flight.get_mut(pick)
+          {
+            *dst = tail;
+          }
+          in_flight_len = last;
+          if let Some((it, carried)) = entry {
+            if (next_rng(&mut rng) & 1) == 0 {
+              st.settle(it, Fate::Acked);
+              record_acked_limit(
+                carried,
+                &mut told_max_data,
+                &mut told_max_streams,
+                &mut tracked,
+                tracked_len,
+              );
+            } else {
+              st.settle(it, Fate::Lost);
+            }
+          }
+          k = k.saturating_add(1);
+        }
+      }
+    }
+
+    while st.poll_event().is_some() {}
+    if (step & 15) == 7 {
+      // Quiesce live streams to idle while wanting 0 peer streams, call rest(),
+      // then raise peer stream credit, write it, hit a blocked open, and lose it.
+      let dir = if (next_rng(&mut rng) & 1) == 0 {
+        StreamDir::Bidi
+      } else {
+        StreamDir::Uni
+      };
+      let d = if dir.is_bidi() { 0usize } else { 1usize };
+      st.set_peer_streams(dir, 0);
+
+      // Ensure at least one peer stream of `dir` opens and finishes so `peer_gone` rises.
+      let seq = peer_next_seq.get(d).copied().unwrap_or(0);
+      let told_lim = told_max_streams.get(d).copied().unwrap_or(0);
+      if seq < told_lim
+        && tracked_len < tracked.len()
+        && let Some(sid) = StreamId::from_parts(seq, true, dir)
+      {
+        let mut tries = 0u8;
+        while tries < 2 {
+          let mut needed = Needed::default();
+          if st.make_room(&mut needed, sid, 0, 0).is_ok()
+            && let Ok(sf) = StreamFrame::new(sid.get(), 0, &[], true)
+          {
+            st.receive(&sf, |p| p.octets.len())
+              .map_err(|_| "receive peer FIN failed during quiesce")?;
+            if let Some(slot) = tracked.get_mut(tracked_len) {
+              *slot = TrackedStream {
+                id: sid,
+                peer_sent: 0,
+                peer_fin: true,
+                told_max_data: init_stream_win,
+              };
+              tracked_len = tracked_len.saturating_add(1);
+            }
+            if let Some(ns) = peer_next_seq.get_mut(d) {
+              *ns = seq.saturating_add(1);
+            }
+            break;
+          }
+          tries = tries.saturating_add(1);
+        }
+      }
+
+      // Advance the peer's local-stream limit by one and open up to it so a
+      // subsequent `open(dir)` hits a fresh `PeerLimit` after `rest()`.
+      let next_local_lim = peer_local_lim
+        .get(d)
+        .copied()
+        .unwrap_or(1)
+        .saturating_add(1);
+      if let Ok(ms) = MaxStreamsFrame::new(dir, next_local_lim) {
+        st.handle_max_streams(&ms);
+        if let Some(slot) = peer_local_lim.get_mut(d) {
+          *slot = next_local_lim;
+        }
+      }
+      let mut open_tries = 0u8;
+      while local_next_seq.get(d).copied().unwrap_or(0) < next_local_lim && open_tries < 4 {
+        if let Ok(sid) = st.open(dir) {
+          if let Some(ns) = local_next_seq.get_mut(d) {
+            *ns = ns.saturating_add(1);
+          }
+          if tracked_len < tracked.len()
+            && let Some(slot) = tracked.get_mut(tracked_len)
+          {
+            *slot = TrackedStream {
+              id: sid,
+              peer_sent: 0,
+              peer_fin: false,
+              told_max_data: init_stream_win,
+            };
+            tracked_len = tracked_len.saturating_add(1);
+          } else {
+            let _ = st.reset(sid, 0);
+            let _ = st.release(sid);
+          }
+        }
+        open_tries = open_tries.saturating_add(1);
+      }
+
+      let mut ti = 0usize;
+      while ti < tracked_len {
+        if let Some(ts) = tracked.get(ti).copied() {
+          if !ts.peer_fin && !(ts.id.is_server_initiated() && ts.id.is_uni()) {
+            let mut needed = Needed::default();
+            if st.make_room(&mut needed, ts.id, ts.peer_sent, 0).is_ok()
+              && let Ok(sf) = StreamFrame::new(ts.id.get(), ts.peer_sent, &[], true)
+            {
+              st.receive(&sf, |p| p.octets.len())
+                .map_err(|_| "receive FIN failed during quiesce")?;
+              if let Some(slot) = tracked.get_mut(ti) {
+                slot.peer_fin = true;
+              }
+            }
+          }
+          let _ = st.consume(ts.id, 65_536);
+          let _ = st.reset(ts.id, 0);
+        }
+        ti = ti.saturating_add(1);
+      }
+      let mut fi = 0usize;
+      while fi < in_flight_len {
+        if let Some((it, carried)) = in_flight.get(fi).copied() {
+          st.settle(it, Fate::Acked);
+          record_acked_limit(
+            carried,
+            &mut told_max_data,
+            &mut told_max_streams,
+            &mut tracked,
+            tracked_len,
+          );
+        }
+        fi = fi.saturating_add(1);
+      }
+      in_flight_len = 0;
+      let mut qrounds = 0usize;
+      while st.has_control() && qrounds < 8 {
+        let mut emitted = [Item::Window; 32];
+        let mut emitted_len = 0usize;
+        let n = st.write_control(&mut wire, |it| {
+          if let Some(slot) = emitted.get_mut(emitted_len) {
+            *slot = it;
+            emitted_len = emitted_len.saturating_add(1);
+            true
+          } else {
+            false
+          }
+        });
+        if n == 0 {
+          break;
+        }
+        let slice = wire.get(..n).ok_or("wire out of bounds")?;
+        let mut ei = 0usize;
+        for res in decode_payload(slice).map_err(|_| "decode_payload failed during quiesce")? {
+          let frame = res.map_err(|_| "bad control frame during quiesce")?;
+          let carried = match frame {
+            Frame::MaxData(f) => CarriedLimit::MaxData(f.max_data()),
+            Frame::MaxStreams(f) => CarriedLimit::MaxStreams(f.dir(), f.max_streams()),
+            Frame::MaxStreamData(f) => {
+              CarriedLimit::MaxStreamData(f.stream_id(), f.max_stream_data())
+            }
+            _ => CarriedLimit::None,
+          };
+          if let Some(&it) = emitted.get(ei) {
+            st.settle(it, Fate::Acked);
+            record_acked_limit(
+              carried,
+              &mut told_max_data,
+              &mut told_max_streams,
+              &mut tracked,
+              tracked_len,
+            );
+          }
+          ei = ei.saturating_add(1);
+        }
+        qrounds = qrounds.saturating_add(1);
+      }
+      let mut ri = 0usize;
+      while ri < tracked_len {
+        if let Some(ts) = tracked.get(ri) {
+          let _ = st.release(ts.id);
+        }
+        ri = ri.saturating_add(1);
+      }
+      while st.poll_event().is_some() {}
+      st.rest();
+
+      // Raise peer streams right behind rest(), send MAX_STREAMS into flight,
+      // hit a locally blocked open, then lose the in-flight MAX_STREAMS.
+      st.set_peer_streams(dir, 3);
+      let mut post_items = [Item::Window; 8];
+      let mut post_len = 0usize;
+      let _ = st.write_control(&mut wire, |it| {
+        if let Some(slot) = post_items.get_mut(post_len) {
+          *slot = it;
+          post_len = post_len.saturating_add(1);
+          true
+        } else {
+          false
+        }
+      });
+      let _ = st.open(dir);
+      let mut pi = 0usize;
+      while pi < post_len {
+        if let Some(&it) = post_items.get(pi) {
+          st.settle(it, Fate::Lost);
+        }
+        pi = pi.saturating_add(1);
+      }
+    } else if (next_rng(&mut rng) & 1) == 0 {
+      st.rest();
+    }
+    #[cfg(feature = "simulation")]
+    st.check().map_err(|_| "Streams::check failed mid-seed")?;
+    step = step.saturating_add(1);
+  }
+
+  // Lose everything still in flight once, then write again until nothing is due.
+  let mut i = 0usize;
+  while i < in_flight_len {
+    if let Some(&(it, _)) = in_flight.get(i) {
+      st.settle(it, Fate::Lost);
+    }
+    i = i.saturating_add(1);
+  }
+  in_flight_len = 0;
+  let _ = in_flight_len;
+
+  let mut rounds = 0usize;
+  while st.has_control() && rounds < 64 {
+    let mut emitted = [Item::Window; 32];
+    let mut emitted_len = 0usize;
+    let n = st.write_control(&mut wire, |it| {
+      if let Some(slot) = emitted.get_mut(emitted_len) {
+        *slot = it;
+        emitted_len = emitted_len.saturating_add(1);
+        true
+      } else {
+        false
+      }
+    });
+    if n == 0 {
+      if st.has_control() {
+        return Err("write_control stalled with control frames still due");
+      }
+      break;
+    }
+    let slice = wire.get(..n).ok_or("wire out of bounds")?;
+    let mut fi = 0usize;
+    for res in decode_payload(slice).map_err(|_| "decode_payload failed at drain")? {
+      let frame = res.map_err(|_| "bad control frame at drain")?;
+      let carried = match frame {
+        Frame::MaxData(f) => CarriedLimit::MaxData(f.max_data()),
+        Frame::MaxStreams(f) => CarriedLimit::MaxStreams(f.dir(), f.max_streams()),
+        Frame::MaxStreamData(f) => CarriedLimit::MaxStreamData(f.stream_id(), f.max_stream_data()),
+        _ => CarriedLimit::None,
+      };
+      if let Some(&it) = emitted.get(fi) {
+        st.settle(it, Fate::Acked);
+        record_acked_limit(
+          carried,
+          &mut told_max_data,
+          &mut told_max_streams,
+          &mut tracked,
+          tracked_len,
+        );
+      }
+      fi = fi.saturating_add(1);
+    }
+    if fi != emitted_len {
+      return Err("drain item count diverged from decoded frames");
+    }
+    rounds = rounds.saturating_add(1);
+  }
+
+  if st.has_control() {
+    return Err("control frames remained due after final drain");
+  }
+  if told_max_data != st.conn_recv_max_data() {
+    return Err("peer-told MAX_DATA does not match conn_recv_max_data");
+  }
+  if told_max_streams.first().copied().unwrap_or(0) != st.peer_advertised_streams(StreamDir::Bidi) {
+    return Err("peer-told MAX_STREAMS(Bidi) does not match peer_advertised_streams");
+  }
+  if told_max_streams.get(1).copied().unwrap_or(0) != st.peer_advertised_streams(StreamDir::Uni) {
+    return Err("peer-told MAX_STREAMS(Uni) does not match peer_advertised_streams");
+  }
+
+  let mut stream_mismatch = false;
+  st.for_each_open_recv_window(|sid, actual| {
+    let told = lookup_stream_idx(&tracked, tracked_len, sid.get())
+      .and_then(|idx| tracked.get(idx))
+      .map_or(init_stream_win, |ts| ts.told_max_data);
+    if told != actual {
+      stream_mismatch = true;
+    }
+  });
+  if stream_mismatch {
+    return Err("peer-told MAX_STREAM_DATA does not match stream recv_max_data");
+  }
+  #[cfg(feature = "simulation")]
+  st.check().map_err(|_| "Streams::check failed at end")?;
+  Ok(())
 }

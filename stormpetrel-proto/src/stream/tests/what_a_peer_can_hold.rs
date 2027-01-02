@@ -373,14 +373,14 @@ fn one_packet_sums_new_peer_bidi_and_uni_streams_for_control_ring() {
   let uni_5 = StreamId::from_parts(5, true, StreamDir::Uni).unwrap();
 
   // One packet opens peer bidi 0..=5 (6 streams) and peer uni 0..=5 (6 streams)
-  // before pass 2 runs. Control ring must size for their sum (12 streams -> 4*12+3 = 51).
+  // before pass 2 runs. Control ring must size for their sum (12 streams -> 4*12 = 48).
   let mut needed = Needed::default();
   s.make_room(&mut needed, bidi_2, 0, 16).unwrap();
   s.make_room(&mut needed, bidi_5, 0, 16).unwrap();
   s.make_room_peer_stream(&mut needed, uni_5).unwrap();
   assert!(
-    s.control_ring_capacity() >= 4 * 12 + 3,
-    "expected control ring capacity >= 51 for 6 bidi + 6 uni streams, got {}",
+    s.control_ring_capacity() >= 4 * 12,
+    "expected control ring capacity >= 48 for 6 bidi + 6 uni streams, got {}",
     s.control_ring_capacity()
   );
 }

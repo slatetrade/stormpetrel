@@ -1,9 +1,6 @@
-//! Deduplicated outbound control-frame ring (`RESET_STREAM`, `STOP_SENDING`,
-//! `MAX_STREAM_DATA`, `MAX_DATA`, `MAX_STREAMS`, `DATA_BLOCKED`,
-//! `STREAM_DATA_BLOCKED`, `STREAMS_BLOCKED`).
-//!
-//! Each stream and each connection-level control kind appears in the ring at
-//! most once via bitmasks, capping ring occupancy at `5 * total_streams + 6`.
+//! What must come again when lost has its place before it is made: a stream's
+//! four frames hold slots in the ring while it lives, and the connection's six
+//! live in a bitmask that needs no allocation.
 
 use std::alloc::{Allocator, Global};
 
@@ -28,10 +25,10 @@ const CONN_DATA_BLOCKED: u8 = 1 << 3;
 const CONN_STREAMS_BLOCKED_BIDI: u8 = 1 << 4;
 const CONN_STREAMS_BLOCKED_UNI: u8 = 1 << 5;
 
-/// Ring capacity formula (`5 * total_streams + 6`).
+/// Ring capacity formula (`4 * total_streams`).
 #[inline]
 pub(crate) const fn control_ring_cap(total_streams: usize) -> usize {
-  total_streams.saturating_mul(5).saturating_add(6)
+  total_streams.saturating_mul(4)
 }
 
 /// Adds the memory required for [`ControlRing`] to `so_far`.
@@ -40,14 +37,37 @@ pub(crate) const fn control_ring_memory(total_streams: usize, so_far: Reserved) 
   so_far.and::<Item>(control_ring_cap(total_streams))
 }
 
-/// Bounded deduplicated FIFO ring of outbound control items.
+#[inline]
+const fn conn_front(bits: u8) -> Option<(u8, Item)> {
+  if bits == 0 {
+    return None;
+  }
+  match bits.trailing_zeros() {
+    0 => Some((CONN_WINDOW, Item::Window)),
+    1 => Some((CONN_STREAMS_BIDI, Item::Streams(StreamDir::Bidi))),
+    2 => Some((CONN_STREAMS_UNI, Item::Streams(StreamDir::Uni))),
+    3 => Some((CONN_DATA_BLOCKED, Item::DataBlocked)),
+    4 => Some((
+      CONN_STREAMS_BLOCKED_BIDI,
+      Item::StreamsBlocked(StreamDir::Bidi),
+    )),
+    5 => Some((
+      CONN_STREAMS_BLOCKED_UNI,
+      Item::StreamsBlocked(StreamDir::Uni),
+    )),
+    _ => None,
+  }
+}
+
+/// Bounded deduplicated control queue: connection-level items live in a
+/// bitmask and per-stream items live in a FIFO ring bounded by `4 * total_streams`.
 pub(crate) struct ControlRing<A: Allocator = Global> {
   ring: Ring<Item, A>,
   conn_queued: u8,
 }
 
 impl<A: Allocator> ControlRing<A> {
-  /// Creates an empty control ring bounded by `5 * total_streams + 6`.
+  /// Creates an empty control queue bounded by `4 * total_streams`.
   #[inline]
   pub(crate) fn new_in(total_streams: usize, alloc: A) -> Self {
     Self {
@@ -56,23 +76,13 @@ impl<A: Allocator> ControlRing<A> {
     }
   }
 
-  /// Pre-allocates the full ring capacity up front.
+  /// Pre-allocates the full stream ring capacity up front.
   pub(crate) fn take_all(&mut self) -> Result<(), NoMemory> {
     self.ring.take_all()
   }
 
-  /// Ensures `more` entries can be pushed without later allocation.
-  #[inline]
-  pub(crate) fn ensure_places(&mut self, more: usize) -> Result<(), NoMemory> {
-    if self.ring.has_places(more) {
-      Ok(())
-    } else {
-      Err(NoMemory)
-    }
-  }
-
-  /// Ensures total ring capacity for `total_streams` live streams plus 6
-  /// connection-level entries (`5 * total_streams + 6`, clamped to `most()`).
+  /// Ensures total ring capacity for `total_streams` live streams
+  /// (`4 * total_streams`, clamped to `most()`).
   #[inline]
   pub(crate) fn ensure_for_streams(&mut self, total_streams: usize) -> Result<(), NoMemory> {
     let target = control_ring_cap(total_streams).min(self.ring.most());
@@ -87,128 +97,81 @@ impl<A: Allocator> ControlRing<A> {
   /// Returns `true` when no control frames wait to be written.
   #[inline]
   pub(crate) const fn is_empty(&self) -> bool {
-    self.ring.is_empty()
+    self.conn_queued == 0 && self.ring.is_empty()
   }
 
-  /// Number of queued control items.
+  /// Number of queued control items (connection bits plus stream ring).
   #[inline]
   pub(crate) const fn len(&self) -> usize {
-    self.ring.len()
+    (self.conn_queued.count_ones() as usize).saturating_add(self.ring.len())
   }
 
-  /// Allocated capacity of the underlying control ring.
+  /// Allocated capacity of the underlying stream control ring.
   #[cfg(test)]
   #[inline]
   pub(crate) fn capacity(&self) -> usize {
     self.ring.capacity()
   }
 
-  /// Peeks at the oldest queued control item.
+  /// Peeks at the next queued control item: connection frames first in bit
+  /// order, then the oldest per-stream item in the ring.
   #[inline]
   pub(crate) fn front(&self) -> Option<Item> {
+    if let Some((_, it)) = conn_front(self.conn_queued) {
+      return Some(it);
+    }
     self.ring.get(0).copied()
   }
 
-  /// Pops the oldest queued control item and clears connection-level dedup bits.
+  /// Pops the item that [`front`](Self::front) would show.
   #[inline]
   pub(crate) fn pop(&mut self) -> Option<Item> {
-    let it = self.ring.pop_front()?;
-    match it {
-      Item::Window => self.conn_queued &= !CONN_WINDOW,
-      Item::Streams(StreamDir::Bidi) => self.conn_queued &= !CONN_STREAMS_BIDI,
-      Item::Streams(StreamDir::Uni) => self.conn_queued &= !CONN_STREAMS_UNI,
-      Item::DataBlocked => self.conn_queued &= !CONN_DATA_BLOCKED,
-      Item::StreamsBlocked(StreamDir::Bidi) => self.conn_queued &= !CONN_STREAMS_BLOCKED_BIDI,
-      Item::StreamsBlocked(StreamDir::Uni) => self.conn_queued &= !CONN_STREAMS_BLOCKED_UNI,
-      _ => {}
+    if let Some((bit, it)) = conn_front(self.conn_queued) {
+      self.conn_queued &= !bit;
+      return Some(it);
     }
-    Some(it)
+    self.ring.pop_front()
   }
 
-  /// Returns `true` when `Item::Window` is already queued.
-  #[inline]
-  pub(crate) const fn is_window_queued(&self) -> bool {
-    (self.conn_queued & CONN_WINDOW) != 0
-  }
-
-  /// Returns `true` when `Item::DataBlocked` is already queued.
-  #[inline]
-  pub(crate) const fn is_data_blocked_queued(&self) -> bool {
-    (self.conn_queued & CONN_DATA_BLOCKED) != 0
-  }
-
-  /// Returns `true` when `Item::StreamsBlocked(dir)` is already queued.
-  #[inline]
-  pub(crate) const fn is_streams_blocked_queued(&self, dir: StreamDir) -> bool {
-    let bit = match dir {
-      StreamDir::Bidi => CONN_STREAMS_BLOCKED_BIDI,
-      StreamDir::Uni => CONN_STREAMS_BLOCKED_UNI,
-    };
-    (self.conn_queued & bit) != 0
-  }
-
-  /// Enqueues `Item::Window` (`MAX_DATA`) if not already queued (non-allocating).
+  /// Marks `Item::Window` (`MAX_DATA`) due; returns `true` iff it was clear.
   #[inline]
   pub(crate) fn push_window(&mut self) -> bool {
-    if (self.conn_queued & CONN_WINDOW) != 0 {
-      return false;
-    }
-    if self.ring.push_back(Item::Window) {
-      self.conn_queued |= CONN_WINDOW;
-      true
-    } else {
-      false
-    }
+    let was_clear = (self.conn_queued & CONN_WINDOW) == 0;
+    self.conn_queued |= CONN_WINDOW;
+    was_clear
   }
 
-  /// Enqueues `Item::Streams(dir)` (`MAX_STREAMS`) if not already queued (non-allocating).
+  /// Marks `Item::Streams(dir)` (`MAX_STREAMS`) due; returns `true` iff it was clear.
   #[inline]
   pub(crate) fn push_streams(&mut self, dir: StreamDir) -> bool {
     let bit = match dir {
       StreamDir::Bidi => CONN_STREAMS_BIDI,
       StreamDir::Uni => CONN_STREAMS_UNI,
     };
-    if (self.conn_queued & bit) != 0 {
-      return false;
-    }
-    if self.ring.push_back(Item::Streams(dir)) {
-      self.conn_queued |= bit;
-      true
-    } else {
-      false
-    }
+    let was_clear = (self.conn_queued & bit) == 0;
+    self.conn_queued |= bit;
+    was_clear
   }
 
-  /// Enqueues `Item::DataBlocked` (`DATA_BLOCKED`) if not already queued (non-allocating).
+  /// Marks `Item::DataBlocked` (`DATA_BLOCKED`) due; returns `true` iff it was clear.
   #[inline]
   pub(crate) fn push_data_blocked(&mut self) -> bool {
-    if (self.conn_queued & CONN_DATA_BLOCKED) != 0 {
-      return false;
-    }
-    if self.ring.push_back(Item::DataBlocked) {
-      self.conn_queued |= CONN_DATA_BLOCKED;
-      true
-    } else {
-      false
-    }
+    let was_clear = (self.conn_queued & CONN_DATA_BLOCKED) == 0;
+    self.conn_queued |= CONN_DATA_BLOCKED;
+    was_clear
   }
 
-  /// Enqueues `Item::StreamsBlocked(dir)` (`STREAMS_BLOCKED`) if not already queued (non-allocating).
+  /// Marks `Item::StreamsBlocked(dir)` (`STREAMS_BLOCKED`) due; returns `true`
+  /// iff it was clear.
   #[inline]
   pub(crate) fn push_streams_blocked(&mut self, dir: StreamDir) -> bool {
     let bit = match dir {
       StreamDir::Bidi => CONN_STREAMS_BLOCKED_BIDI,
       StreamDir::Uni => CONN_STREAMS_BLOCKED_UNI,
     };
-    if (self.conn_queued & bit) != 0 {
-      return false;
-    }
-    if self.ring.push_back(Item::StreamsBlocked(dir)) {
-      self.conn_queued |= bit;
-      true
-    } else {
-      false
-    }
+    let was_clear = (self.conn_queued & bit) == 0;
+    self.conn_queued |= bit;
+    was_clear
   }
 
   /// Enqueues a per-stream control item if its `bit` in `stream_bits` is clear
@@ -218,7 +181,12 @@ impl<A: Allocator> ControlRing<A> {
     if (*stream_bits & bit) != 0 {
       return false;
     }
-    if self.ring.push_back(item) {
+    let pushed = self.ring.push_back(item);
+    debug_assert!(
+      pushed,
+      "a live stream always has a place in the control ring"
+    );
+    if pushed {
       *stream_bits |= bit;
       true
     } else {
@@ -226,21 +194,20 @@ impl<A: Allocator> ControlRing<A> {
     }
   }
 
-  /// Clears all queued control items and connection dedup bits.
+  /// Clears all queued control items and connection bits.
   pub(crate) fn clear(&mut self) {
     while self.ring.pop_front().is_some() {}
     self.conn_queued = 0;
   }
 
-  /// Releases the ring's backing storage when empty (unless pre-reserved).
-  /// Returns `true` if backing memory was freed.
+  /// Releases the stream ring's backing storage when empty (unless pre-reserved),
+  /// leaving connection control bits intact. Returns `true` if memory was freed.
   pub(crate) fn rest(&mut self) -> bool {
     if !self.ring.is_empty() {
       return false;
     }
     let before = self.ring.cap();
     self.ring.release();
-    self.conn_queued = 0;
     self.ring.cap() < before
   }
 }

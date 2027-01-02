@@ -966,6 +966,28 @@ impl<B, A: Allocator> Streams<B, A> {
   }
 }
 
+#[cfg(any(test, feature = "__alloc_gate"))]
+impl<B, A: Allocator> Streams<B, A> {
+  pub(crate) fn conn_recv_max_data(&self) -> u64 {
+    self.conn_recv_max_data
+  }
+
+  pub(crate) fn peer_advertised_streams(&self, dir: StreamDir) -> u64 {
+    *self.peer_advertised_streams.get(dir)
+  }
+
+  #[cfg(feature = "__alloc_gate")]
+  pub(crate) fn for_each_open_recv_window(&self, mut f: impl FnMut(StreamId, u64)) {
+    for st in &self.stores.by_kind {
+      st.for_each(|_, id, s| {
+        if !s.recv_ended && !s.stopped_locally && s.recv.final_size.is_none() {
+          f(id, s.recv_max_data);
+        }
+      });
+    }
+  }
+}
+
 #[cfg(test)]
 impl<B, A: Allocator> Streams<B, A> {
   pub(crate) fn inspect_stream(&self, stream: StreamId) -> Option<StreamSnapshot> {
@@ -1020,20 +1042,12 @@ impl<B, A: Allocator> Streams<B, A> {
     self.conn_recv_consumed
   }
 
-  pub(crate) fn conn_recv_max_data(&self) -> u64 {
-    self.conn_recv_max_data
-  }
-
   pub(crate) fn conn_send_used(&self) -> u64 {
     self.conn_send_used
   }
 
   pub(crate) fn peer_max_data(&self) -> u64 {
     self.peer_max_data
-  }
-
-  pub(crate) fn peer_advertised_streams(&self, dir: StreamDir) -> u64 {
-    *self.peer_advertised_streams.get(dir)
   }
 
   pub(crate) fn recv_blocks_capacity(&self) -> usize {

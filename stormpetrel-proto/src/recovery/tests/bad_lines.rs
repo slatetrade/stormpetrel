@@ -1053,3 +1053,65 @@ fn ten_bad_lines_down_recovery_baseline() {
     total_wall.as_secs_f64()
   );
 }
+
+#[test]
+#[cfg_attr(miri, ignore = "100-seed space measurement exceeds Miri crate budget")]
+fn space_100_seeds_measurement() {
+  let line_idx = BAD_LINES
+    .iter()
+    .position(|l| l.name == "space")
+    .expect("space line");
+  let spec = &BAD_LINES[line_idx];
+  let started = Instant::now();
+  let mut runs = Vec::with_capacity(100);
+  for seed_idx in 0..100 {
+    let run = run_down_transfer(spec, down_seed(line_idx, seed_idx));
+    assert_eq!(run.room_full_hits, 0);
+    runs.push(run);
+  }
+  let mut ms: Vec<f64> = runs
+    .iter()
+    .map(|r| r.elapsed.as_secs_f64() * 1_000.0)
+    .collect();
+  ms.sort_by(|a, b| a.total_cmp(b));
+  let med = (ms[49] + ms[50]) / 2.0;
+  let p25 = (ms[24] + ms[25]) / 2.0;
+  let p75 = (ms[74] + ms[75]) / 2.0;
+  let iqr = p75 - p25;
+  // Exact 95% confidence interval for the median of n=100 order statistics:
+  // k = 40..61 (1-based), i.e., indices 39 and 60 (binomial coverage 96.48%).
+  let ci_lo = ms[39];
+  let ci_hi = ms[60];
+  let min = ms[0];
+  let max = ms[99];
+  let mut cuts: Vec<u64> = runs.iter().map(|r| r.cwnd_cuts).collect();
+  let med_cuts = median_u64(&mut cuts);
+  let mut lost: Vec<u64> = runs.iter().map(|r| r.packets_lost).collect();
+  let med_lost = median_u64(&mut lost);
+  let mut l_lost: Vec<u64> = runs.iter().map(|r| r.line_lost).collect();
+  let med_l_lost = median_u64(&mut l_lost);
+  let mut win_pcts: Vec<u64> = runs
+    .iter()
+    .map(|r| pct_tenths(r.window_blocked, r.active))
+    .collect();
+  let med_win = median_u64(&mut win_pcts);
+  let mut pace_pcts: Vec<u64> = runs
+    .iter()
+    .map(|r| pct_tenths(r.pace_blocked, r.active))
+    .collect();
+  let med_pace = median_u64(&mut pace_pcts);
+  let mut fcuts: Vec<Duration> = runs.iter().filter_map(|r| r.first_cut_at).collect();
+  let med_fcut = median_dur(&mut fcuts).as_secs_f64() * 1_000.0;
+  let mut max_ws: Vec<u64> = runs.iter().map(|r| r.max_cwnd).collect();
+  let med_max_w = median_u64(&mut max_ws);
+  let mut end_ws: Vec<u64> = runs.iter().map(|r| r.final_cwnd).collect();
+  let med_end_w = median_u64(&mut end_ws);
+  let line = std::format!(
+    "SPACE_100_OURS: n=100 med={med:.2}ms p25={p25:.2}ms p75={p75:.2}ms iqr={iqr:.2}ms ci95=[{ci_lo:.2},{ci_hi:.2}]ms min={min:.2}ms max={max:.2}ms cuts={med_cuts} lost={med_lost} line_lost={med_l_lost} first_cut={med_fcut:.1}ms max_cwnd={med_max_w} end_cwnd={med_end_w} win={:.1}% pace={:.1}% wall={:.2}s",
+    (med_win as f64) / 10.0,
+    (med_pace as f64) / 10.0,
+    started.elapsed().as_secs_f64()
+  );
+  std::eprintln!("{line}");
+  panic!("MEASUREMENT_OUTPUT: {line}");
+}

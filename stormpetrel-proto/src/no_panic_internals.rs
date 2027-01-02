@@ -827,11 +827,9 @@ pub fn packets_open(
   }
 }
 
-/// Forwards to `Packets::act` for a single decoded frame (excluding
-/// `StopSending`, whose internal `reset_place` calls `wait.push` on a
-/// lazy-growth helper verified separately).
+/// Forwards to `Packets::act_ack` for a decoded `ACK` frame.
 #[inline]
-pub fn packets_act(
+pub fn packets_act_ack(
   p: &mut NoPanicPackets,
   now_ns: u64,
   kind_bits: u8,
@@ -839,12 +837,9 @@ pub fn packets_act(
   generation: u64,
   frame_bytes: &[u8],
 ) -> usize {
-  let Ok((_, frame)) = decode_frame(frame_bytes) else {
+  let Ok((_, Frame::Ack(ack))) = decode_frame(frame_bytes) else {
     return 0;
   };
-  if matches!(frame, Frame::StopSending(_)) {
-    return 1;
-  }
   let kind = match kind_bits & 3 {
     0 => PacketType::Initial,
     1 => PacketType::Handshake,
@@ -861,19 +856,50 @@ pub fn packets_act(
     is_confirmed: (kind_bits & 4) != 0,
   };
   let mut ctrl = NoPanicControl(0);
-  let mut acc = 1usize;
-  let handled = p
-    .0
-    .act(&arrived, &frame, &mut ctrl, &mut |lent| match lent {
-      Lent::Stream(sp) => sp.octets.len(),
-      Lent::Crypto(cp) => cp.octets.len(),
-      Lent::Datagram(d) | Lent::Token(d) | Lent::Reason(d) => d.len(),
-    });
-  match handled {
-    Ok(b) => acc = acc.wrapping_add(usize::from(b)),
-    Err(e) => acc = acc.wrapping_add(e.code() as usize),
-  }
+  let acc = match p.0.act_ack(&arrived, &ack, &mut ctrl) {
+    Ok(()) => 1usize,
+    Err(e) => (e.code() as usize).wrapping_add(2),
+  };
   acc.wrapping_add(ctrl.0 as usize)
+}
+
+/// Forwards to `Packets::act_frame` for a decoded non-`ACK`, non-`STOP_SENDING`
+/// frame.
+#[inline]
+pub fn packets_act_frame(
+  p: &mut NoPanicPackets,
+  now_ns: u64,
+  kind_bits: u8,
+  number: u64,
+  generation: u64,
+  frame_bytes: &[u8],
+) -> usize {
+  let Ok((_, frame)) = decode_frame(frame_bytes) else {
+    return 0;
+  };
+  let kind = match kind_bits & 3 {
+    0 => PacketType::Initial,
+    1 => PacketType::Handshake,
+    2 => PacketType::ZeroRtt,
+    _ => PacketType::OneRtt,
+  };
+  let now = Time::from_nanos(now_ns);
+  let arrived = Arrived {
+    at: now,
+    now,
+    kind,
+    number,
+    generation,
+    is_confirmed: (kind_bits & 4) != 0,
+  };
+  match p.0.act_frame(&arrived, &frame, &mut |lent| match lent {
+    Lent::Stream(sp) => sp.octets.len(),
+    Lent::Crypto(cp) => cp.octets.len(),
+    Lent::Datagram(d) | Lent::Token(d) | Lent::Reason(d) => d.len(),
+  }) {
+    Ok(b) => usize::from(b).wrapping_add(1),
+    Err(e) => (e.code() as usize).wrapping_add(3),
+  }
 }
 
 /// Forwards to `Packets::note`.

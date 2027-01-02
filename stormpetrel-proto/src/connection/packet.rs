@@ -9,7 +9,7 @@ use crate::{
   cid::ConnectionId,
   connection::item::{Back, Control, Item, Lent, Receipts, space_of},
   error::{NoMemory, TransportError},
-  frame::{Frame, decode_payload},
+  frame::{AckFrame, Frame, decode_payload},
   keys::{Crypto, levels::Levels, protect::Unopened},
   limits::Limits,
   packet::{PacketType, ProtectedPacket, decode_packet},
@@ -18,6 +18,7 @@ use crate::{
   stream::{Needed, Streams, types::StreamId},
   time::Time,
   transport_params::DEFAULT_ACK_DELAY_EXPONENT,
+  varint,
 };
 
 #[cfg(feature = "simulation")]
@@ -570,6 +571,7 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
   /// frame belongs to the connection layer (`NEW_TOKEN`, `NEW_CONNECTION_ID`,
   /// `RETIRE_CONNECTION_ID`, `PATH_CHALLENGE`, `PATH_RESPONSE`,
   /// `CONNECTION_CLOSE`, or `HANDSHAKE_DONE`).
+  #[inline]
   pub(crate) fn act<K: Control>(
     &mut self,
     packet: &Arrived,
@@ -577,41 +579,65 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
     control: &mut K,
     on: &mut impl FnMut(Lent<'_>) -> usize,
   ) -> Result<bool, TransportError> {
-    let space = space_of(packet.kind);
     match frame {
-      Frame::Padding(_) | Frame::Ping => Ok(true),
       Frame::Ack(ack) => {
-        let delay = match packet.kind {
-          PacketType::Initial | PacketType::Handshake => Duration::ZERO,
-          PacketType::ZeroRtt | PacketType::OneRtt => {
-            let shift = u32::from(self.peer_ack_exponent.min(20));
-            let us = u128::from(ack.ack_delay())
-              .checked_shl(shift)
-              .unwrap_or(u128::MAX);
-            duration_from_us(us)
-          }
-        };
-        let back = Back {
-          streams: &mut self.streams,
-          received: &mut self.received,
-          control,
-        };
-        self.recovery.handle_ack(
-          packet.at,
-          space,
-          ack,
-          delay,
-          packet.is_confirmed,
-          back,
-        )?;
-        if packet.kind == PacketType::OneRtt {
-          let pto = self.recovery.probe_timeout();
-          if let Some(data) = self.levels.data() {
-            data.acked(packet.now, pto, ack.largest_acked(), packet.generation)?;
-          }
-        }
+        self.act_ack(packet, ack, control)?;
         Ok(true)
       }
+      Frame::StopSending(f) => {
+        self.streams.handle_stop_sending(f)?;
+        Ok(true)
+      }
+      other => self.act_frame(packet, other, on),
+    }
+  }
+
+  /// Applies a validated `ACK` frame from `packet` to recovery and 1-RTT key
+  /// acknowledgement state.
+  pub(crate) fn act_ack<K: Control>(
+    &mut self,
+    packet: &Arrived,
+    ack: &AckFrame<'_>,
+    control: &mut K,
+  ) -> Result<(), TransportError> {
+    let space = space_of(packet.kind);
+    let delay = match packet.kind {
+      PacketType::Initial | PacketType::Handshake => Duration::ZERO,
+      PacketType::ZeroRtt | PacketType::OneRtt => {
+        let shift = u32::from(self.peer_ack_exponent.min(20));
+        let us = u128::from(ack.ack_delay())
+          .checked_shl(shift)
+          .unwrap_or(u128::MAX);
+        duration_from_us(us)
+      }
+    };
+    let back = Back {
+      streams: &mut self.streams,
+      received: &mut self.received,
+      control,
+    };
+    self
+      .recovery
+      .handle_ack(packet.at, space, ack, delay, packet.is_confirmed, back)?;
+    if packet.kind == PacketType::OneRtt {
+      let pto = self.recovery.probe_timeout();
+      if let Some(data) = self.levels.data() {
+        data.acked(packet.now, pto, ack.largest_acked(), packet.generation)?;
+      }
+    }
+    Ok(())
+  }
+
+  /// Applies a validated non-`ACK`, non-`STOP_SENDING` frame from `packet`.
+  pub(crate) fn act_frame(
+    &mut self,
+    packet: &Arrived,
+    frame: &Frame<'_>,
+    on: &mut impl FnMut(Lent<'_>) -> usize,
+  ) -> Result<bool, TransportError> {
+    let space = space_of(packet.kind);
+    match frame {
+      Frame::Padding(_) | Frame::Ping | Frame::Ack(_) | Frame::StopSending(_) => Ok(true),
       Frame::Crypto(f) => {
         self.streams.receive_crypto(space, f, |piece| {
           let len = piece.octets.len();
@@ -626,10 +652,6 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
       }
       Frame::ResetStream(f) => {
         self.streams.handle_reset_stream(f)?;
-        Ok(true)
-      }
-      Frame::StopSending(f) => {
-        self.streams.handle_stop_sending(f)?;
         Ok(true)
       }
       Frame::MaxData(f) => {
@@ -657,9 +679,17 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
         Ok(true)
       }
       Frame::Datagram(f) => {
-        let wire_len = frame
-          .encoded_len()
-          .map_err(|_| TransportError::ProtocolViolation)?;
+        let data_len = f.data().len();
+        let len_field = if f.has_length() {
+          let data_u64 = u64::try_from(data_len).map_err(|_| TransportError::ProtocolViolation)?;
+          varint::len_of(data_u64)
+        } else {
+          0
+        };
+        let wire_len = 1usize
+          .checked_add(len_field)
+          .and_then(|v| v.checked_add(data_len))
+          .ok_or(TransportError::ProtocolViolation)?;
         if self
           .datagram_most
           .is_none_or(|most| (wire_len as u64) > most)

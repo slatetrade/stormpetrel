@@ -43,11 +43,11 @@ use stormpetrel_proto::{
   frame::{ack_encoded_len, decode_frame, decode_payload, encode_ack},
   no_panic_internals::{
     NoPanicKeys, NoPanicPackets, NoPanicRecovery, NoPanicStreams, RESET_CHANCE, keys_move_on,
-    keys_open, keys_seal, packets_act, packets_build_and_seal, packets_next, packets_note,
-    packets_open, received_insert_and_write, recovery_handle_ack, recovery_handle_deadline,
-    recovery_lifecycle_ops, recovery_restore_path, recovery_sent, reset_write_and_find,
-    retry_write_and_check, streams_receive, streams_settle, streams_write_control,
-    streams_write_octets, token_read, token_write,
+    keys_open, keys_seal, packets_act_ack, packets_act_frame, packets_build_and_seal, packets_next,
+    packets_note, packets_open, received_insert_and_write, recovery_handle_ack,
+    recovery_handle_deadline, recovery_lifecycle_ops, recovery_restore_path, recovery_sent,
+    reset_write_and_find, retry_write_and_check, streams_receive, streams_settle,
+    streams_write_control, streams_write_octets, token_read, token_write,
   },
   packet::{decode_datagram, decode_packet, decode_unprotected_long, decode_unprotected_short},
   packet_number, transport_params, varint,
@@ -1220,8 +1220,8 @@ no_panic_shim! {
 }
 
 no_panic_shim! {
-  /// Shim over `Packets::act`.
-  fn shim_packets_act(
+  /// Shim over `Packets::act_ack`.
+  fn shim_packets_act_ack(
     p: &mut NoPanicPackets,
     now_ns: u64,
     kind_bits: u8,
@@ -1229,7 +1229,21 @@ no_panic_shim! {
     generation: u64,
     frame_bytes: &[u8],
   ) -> usize {
-    packets_act(p, now_ns, kind_bits, number, generation, frame_bytes)
+    packets_act_ack(p, now_ns, kind_bits, number, generation, frame_bytes)
+  }
+}
+
+no_panic_shim! {
+  /// Shim over `Packets::act_frame`.
+  fn shim_packets_act_frame(
+    p: &mut NoPanicPackets,
+    now_ns: u64,
+    kind_bits: u8,
+    number: u64,
+    generation: u64,
+    frame_bytes: &[u8],
+  ) -> usize {
+    packets_act_frame(p, now_ns, kind_bits, number, generation, frame_bytes)
   }
 }
 
@@ -1269,11 +1283,22 @@ fn packets_hot_paths_are_panic_free() {
       black_box(out.as_mut_slice()),
     ) > 0
   );
+  let ack_wire: &[u8] = &[0x02, 0x00, 0x00, 0x00, 0x00];
+  assert!(
+    shim_packets_act_ack(
+      black_box(&mut p),
+      black_box(2_000_000),
+      black_box(7),
+      black_box(0),
+      black_box(0),
+      black_box(ack_wire),
+    ) > 0
+  );
   let mut sf_buf = [0u8; 64];
   let sf = Frame::Stream(StreamFrame::new(1, 0, b"hi", false).expect("stream frame"));
   let sf_len = sf.encode(&mut sf_buf).expect("encode stream frame");
   assert!(
-    shim_packets_act(
+    shim_packets_act_frame(
       black_box(&mut p),
       black_box(2_000_000),
       black_box(7),

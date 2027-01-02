@@ -81,6 +81,9 @@ jobs:
       - name: The workspace with every feature
         if: ${{ !inputs.test && !inputs.tiers }}
         run: cargo clippy --workspace --all-features --tests --examples --keep-going -- -D warnings
+      - name: The workspace in release mode
+        if: ${{ !inputs.test && !inputs.tiers }}
+        run: cargo check --workspace --all-features --release --keep-going
       - name: The fuzz targets
         if: ${{ !cancelled() && !inputs.test && !inputs.tiers && inputs.os == 'ubuntu-latest' }}
         env:

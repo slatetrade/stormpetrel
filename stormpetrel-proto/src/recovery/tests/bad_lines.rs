@@ -669,7 +669,7 @@ fn run_down_transfer(spec: &BadLine, seed: u64) -> DownRun {
     }
   }
 
-  let elapsed = net.now();
+  let elapsed = net.now().saturating_sub(req_at);
   let report = net.report();
   let (_, final_k, _, _) = rec.time_loss_state();
   DownRun {

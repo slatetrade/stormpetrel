@@ -19,7 +19,7 @@ on:
         default: ""
         type: string
       units:
-        description: "'all' or space-separated subset: ids params end-a paths-a mtu tables nobody attempts-a streams-plus received-plus"
+        description: "'all' or space-separated subset: ids params end-a paths-a mtu tables nobody attempts-a streams-plus received-plus received-plus-packet"
         required: false
         default: "all"
         type: string

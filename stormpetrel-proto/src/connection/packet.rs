@@ -842,11 +842,13 @@ pub(crate) const fn frame_type_id(frame: &Frame<'_>) -> u64 {
 
 #[inline]
 fn duration_from_us(us: u128) -> Duration {
+  if let Ok(us_u64) = u64::try_from(us) {
+    return Duration::from_micros(us_u64);
+  }
   let secs_u128 = us.checked_div(1_000_000).unwrap_or(0);
   let sub_us = us.checked_rem(1_000_000).unwrap_or(0);
-  let sub_ns = sub_us.saturating_mul(1_000);
-  match (u64::try_from(secs_u128), u32::try_from(sub_ns)) {
-    (Ok(secs), Ok(nanos)) => Duration::new(secs, nanos),
+  match (u64::try_from(secs_u128), u64::try_from(sub_us)) {
+    (Ok(secs), Ok(sub)) => Duration::from_secs(secs).saturating_add(Duration::from_micros(sub)),
     _ => Duration::MAX,
   }
 }

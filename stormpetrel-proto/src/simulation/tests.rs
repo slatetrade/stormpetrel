@@ -534,8 +534,15 @@ fn recovery_all_marks_are_reachable_and_named() {
 fn reserved_marks_layout() {
   assert_eq!(MARKS.len(), 117);
   assert!(MARKS[..34].iter().all(|name| !name.is_empty()));
-  assert!(MARKS[34..114].iter().all(|name| name.is_empty()));
   assert!(MARKS[114..].iter().all(|name| !name.is_empty()));
+  for (i, a) in MARKS.iter().enumerate() {
+    if a.is_empty() {
+      continue;
+    }
+    for (j, b) in MARKS.iter().enumerate().skip(i + 1) {
+      assert_ne!(a, b, "duplicate mark name `{a}` at slots {i} and {j}");
+    }
+  }
 }
 
 #[cfg(any(feature = "alloc", feature = "std"))]

@@ -140,11 +140,11 @@ pub const MARKS: &[&str] = &[
   "",
   "",
   // 84..89: packet
-  "",
-  "",
-  "",
-  "",
-  "",
+  "packet.no_keys_kept",
+  "packet.front_again",
+  "packet.front_datagram",
+  "packet.ack_room_reclaimed",
+  "packet.ping_with_ack",
   // 89..94: handshake
   "",
   "",
@@ -252,6 +252,16 @@ pub(crate) const MARK_KEYS_NEXT_MISSING: u128 = 1 << 31;
 pub(crate) const MARK_KEYS_USED_UP: u128 = 1 << 32;
 #[allow(dead_code)]
 pub(crate) const MARK_KEYS_TOO_MANY_FAILED: u128 = 1 << 33;
+#[allow(dead_code)]
+pub(crate) const MARK_PACKET_NO_KEYS_KEPT: u128 = 1 << 84;
+#[allow(dead_code)]
+pub(crate) const MARK_PACKET_FRONT_AGAIN: u128 = 1 << 85;
+#[allow(dead_code)]
+pub(crate) const MARK_PACKET_FRONT_DATAGRAM: u128 = 1 << 86;
+#[allow(dead_code)]
+pub(crate) const MARK_PACKET_ACK_ROOM_RECLAIMED: u128 = 1 << 87;
+#[allow(dead_code)]
+pub(crate) const MARK_PACKET_PING_WITH_ACK: u128 = 1 << 88;
 #[allow(dead_code)]
 pub(crate) const MARK_RECEIVED_CUT: u128 = 1 << 114;
 #[allow(dead_code)]

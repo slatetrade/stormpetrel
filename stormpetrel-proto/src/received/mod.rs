@@ -503,6 +503,9 @@ impl Received {
 
   /// Visits each disjoint received range strictly below `self.run` down to
   /// `low`, passing `(gap, span)` to `f`. Returns `true` if `f` stopped early.
+  ///
+  /// Every visited range lies within `[low, self.run - 2]` inside the 1,024-bit
+  /// window, so both `gap` and `span` are strictly below `1,024`.
   #[inline]
   fn for_each_extra_range(
     &self,
@@ -510,24 +513,19 @@ impl Received {
     low: u64,
     mut f: impl FnMut(u64, u64) -> bool,
   ) -> bool {
-    if self.run <= low {
+    if self.run.saturating_sub(low) < 2 {
       return false;
     }
-    let Some(start_at) = self.run.checked_sub(2) else {
-      return false;
-    };
-    if start_at < low {
-      return false;
-    }
+    let start_at = self.run.wrapping_sub(2);
     let low_w = low >> 6;
     let low_mask = u64::MAX.wrapping_shl((low & 63) as u32);
     let mut w = start_at >> 6;
-    let mut bits_left = ((start_at & 63) as u32).saturating_add(1);
+    let mut bits_left = ((start_at & 63) as u32).wrapping_add(1);
     let mut raw = self.word_at(w);
     if w == low_w {
       raw &= low_mask;
     }
-    let mut rem = raw.wrapping_shl(64u32.saturating_sub(bits_left));
+    let mut rem = raw.wrapping_shl(64u32.wrapping_sub(bits_left));
     let mut prev = first_start;
 
     loop {
@@ -535,7 +533,7 @@ impl Received {
         if w == low_w {
           return false;
         }
-        w = w.saturating_sub(1);
+        w = w.wrapping_sub(1);
         rem = self.word_at(w);
         if w == low_w {
           rem &= low_mask;
@@ -544,23 +542,24 @@ impl Received {
       }
 
       let lz = rem.leading_zeros();
-      let hi_bit = bits_left.saturating_sub(1).saturating_sub(lz);
-      let hi = (w << 6).saturating_add(u64::from(hi_bit));
+      // `rem != 0`, so `lz < bits_left <= 64` and `hi_bit` is in `0..64`.
+      let hi_bit = bits_left.wrapping_sub(1).wrapping_sub(lz);
+      let hi = (w << 6) | u64::from(hi_bit);
       rem = rem.wrapping_shl(lz);
-      bits_left = bits_left.saturating_sub(lz);
+      bits_left = bits_left.wrapping_sub(lz);
 
       let ones = rem.leading_ones();
-      let lo = if ones < bits_left {
-        let lo = hi.saturating_add(1).saturating_sub(u64::from(ones));
+      let (lo, span) = if ones < bits_left {
+        let span = u64::from(ones.wrapping_sub(1));
         rem = rem.wrapping_shl(ones);
-        bits_left = bits_left.saturating_sub(ones);
-        lo
+        bits_left = bits_left.wrapping_sub(ones);
+        (hi.wrapping_sub(span), span)
       } else {
         let mut lo = w << 6;
         rem = 0;
         bits_left = 0;
         while w > low_w {
-          w = w.saturating_sub(1);
+          w = w.wrapping_sub(1);
           let mut nw = self.word_at(w);
           if w == low_w {
             nw &= low_mask;
@@ -569,17 +568,17 @@ impl Received {
           if no == 64 {
             lo = w << 6;
           } else {
-            lo = (w << 6).saturating_add(u64::from(64u32.saturating_sub(no)));
+            let rem_bits = 64u32.wrapping_sub(no);
+            lo = (w << 6).wrapping_add(u64::from(rem_bits));
             rem = nw.wrapping_shl(no);
-            bits_left = 64u32.saturating_sub(no);
+            bits_left = rem_bits;
             break;
           }
         }
-        lo
+        (lo, hi.wrapping_sub(lo))
       };
 
-      let gap = prev.saturating_sub(hi).saturating_sub(2);
-      let span = hi.saturating_sub(lo);
+      let gap = prev.wrapping_sub(hi).wrapping_sub(2);
       if !f(gap, span) {
         return true;
       }
@@ -589,30 +588,32 @@ impl Received {
 
   /// Returns the exact number of octets that `write(now, room, 0, ..)` will
   /// write, or `0` if nothing can be written into `room`.
+  #[inline]
   pub(crate) fn encoded_len(&self, now: Time, room: usize) -> usize {
     if self.settled >= self.next {
       return 0;
     }
-    let largest = self.next.saturating_sub(1);
+    let largest = self.next.wrapping_sub(1);
     let low = self.low();
     let first_start = self.run.max(self.settled);
-    let first_range = largest.saturating_sub(first_start);
+    let first_range = largest.wrapping_sub(first_start);
     let delay_ticks = self.ack_delay_ticks(now);
     let ecn_len = ecn_encoded_len(self.ecn_counts());
     let wide = self.range_count_width(low);
     let mut total = 1usize
-      .saturating_add(varint::len_of(largest))
-      .saturating_add(varint::len_of(delay_ticks))
-      .saturating_add(wide)
-      .saturating_add(varint::len_of(first_range))
-      .saturating_add(ecn_len);
+      .wrapping_add(varint::len_of(largest))
+      .wrapping_add(varint::len_of(delay_ticks))
+      .wrapping_add(wide)
+      .wrapping_add(varint::len_of(first_range))
+      .wrapping_add(ecn_len);
     if total > room {
       return 0;
     }
     let _ = self.for_each_extra_range(first_start, low, |gap, span| {
-      let next_total = total
-        .saturating_add(varint::len_of(gap))
-        .saturating_add(varint::len_of(span));
+      let more = 2usize
+        .wrapping_add(usize::from(gap >= 64))
+        .wrapping_add(usize::from(span >= 64));
+      let next_total = total.wrapping_add(more);
       if next_total > room {
         return false;
       }
@@ -696,9 +697,10 @@ impl Received {
       let mut body_pos = min_header;
       let mut count = 1u64;
       let cut = self.for_each_extra_range(first_start, low, |gap, span| {
-        let next_pos = body_pos
-          .saturating_add(varint::len_of(gap))
-          .saturating_add(varint::len_of(span));
+        let more = 2usize
+          .wrapping_add(usize::from(gap >= 64))
+          .wrapping_add(usize::from(span >= 64));
+        let next_pos = body_pos.wrapping_add(more);
         if next_pos > body_cap {
           return false;
         }
@@ -708,7 +710,7 @@ impl Received {
           && dst.is_empty()
         {
           body_pos = next_pos;
-          count = count.saturating_add(1);
+          count = count.wrapping_add(1);
           true
         } else {
           false

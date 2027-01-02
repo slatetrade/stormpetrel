@@ -118,15 +118,19 @@ pub fn received_insert_and_write(
   acc = acc.wrapping_add(usize::from(rx.should_ack(t1)));
   acc = acc.wrapping_add(usize::from(rx.rides()));
   acc = acc.wrapping_add(rx.open_ranges());
+  acc = acc.wrapping_add(rx.floor() as usize);
   acc = acc.wrapping_add(rx.encoded_len(t1, room));
   if let Some(dl) = rx.ack_deadline() {
     acc = acc.wrapping_add(dl.as_nanos() as usize);
   }
   if let Some((len, largest)) = rx.write(t1, room, least, out) {
-    acc = acc.wrapping_add(len).wrapping_add(largest as usize);
-    rx.ack_acked(largest);
+    acc = acc.wrapping_add(len);
+    if let Some(largest) = largest {
+      acc = acc.wrapping_add(largest as usize);
+      rx.ack_acked(largest);
+    }
   }
-  acc.wrapping_add(rx.range_count())
+  acc.wrapping_add(rx.open_ranges())
 }
 
 /// Forwards to non-allocating `Recovery::probe_timeout` and `Recovery::sent`.

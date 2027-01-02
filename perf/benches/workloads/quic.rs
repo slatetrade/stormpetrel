@@ -33,6 +33,9 @@
 //!   each followed by encoding an `ACK` for two and pruning the range.
 //! - `quic_received_encoded_len`: `n` calls to `Received::encoded_len` over a
 //!   four-range received tracker.
+//! - `quic_received_late_1000`: `n` packets (500 at `lo`, 1,000 at `hi`) each
+//!   delayed up to 170 places, with an `ACK` frame written behind every second
+//!   arrival.
 //! - `quic_stream_in_order_take`: `n` contiguous 1 KiB `STREAM` pieces received
 //!   in order and taken immediately.
 //! - `quic_stream_gap_64k`: `n` rounds buffering 64 KiB behind a 1 KiB gap then
@@ -529,6 +532,33 @@ pub(super) fn received_encoded_len(n: usize, region: &mut Region<'_>) {
       acc = acc.wrapping_add(bench.run_encoded_len(black_box(now_ns), black_box(256)));
     }
     black_box(acc);
+  });
+}
+
+pub(super) fn received_late_1000(n: usize, region: &mut Region<'_>) {
+  const WARMUP: usize = 256;
+  const TAIL: usize = 200;
+  let total = WARMUP + n + TAIL;
+  let mut arrivals: Vec<(u64, u64)> = Vec::with_capacity(total);
+  let mut rng = 0x517c_c1b7_2722_0a95u64;
+  for k in 0..total as u64 {
+    rng = rng
+      .wrapping_mul(6_364_136_223_846_793_005)
+      .wrapping_add(1_442_695_040_888_963_407);
+    let jitter = (rng >> 32) % 171;
+    arrivals.push((((k + jitter) << 16) | (rng & 0xffff), k));
+  }
+  arrivals.sort_unstable();
+  let all_pns: Vec<u64> = arrivals.into_iter().map(|(_, pn)| pn).collect();
+  let warmup_pns = &all_pns[..WARMUP];
+  let measured_pns = &all_pns[WARMUP..WARMUP + n];
+
+  let bench = BenchReceived::with_late_warmup(warmup_pns);
+  let mut out = [0u8; 1_200];
+  assert!(bench.run_late_from(measured_pns, &mut out) > 0);
+
+  region(&mut || {
+    black_box(bench.run_late_from(black_box(measured_pns), black_box(&mut out)));
   });
 }
 

@@ -279,12 +279,66 @@ impl BenchReceived {
     let t1 = t0.saturating_add(Duration::from_micros(500));
     let _ = self.rx.insert(t0, pn0, true, EcnCodepoint::NotEct);
     let _ = self.rx.insert(t1, pn1, true, EcnCodepoint::NotEct);
-    if let Some((len, largest)) = self.rx.write(t1, out.len(), 0, out) {
+    if let Some((len, Some(largest))) = self.rx.write(t1, out.len(), 0, out) {
       self.rx.ack_acked(largest);
       len
     } else {
       0
     }
+  }
+
+  /// Creates an Application Data received-packet tracker pre-warmed on
+  /// `warmup_pns` (writing an ACK behind every second arrival and settling one
+  /// frame behind) so steady-state late-arrival benchmarks can copy the 256 B
+  /// tracker without allocation.
+  pub fn with_late_warmup(warmup_pns: &[u64]) -> Self {
+    let mut rx = Received::new(Space::Data);
+    let mut out = [0u8; 1_200];
+    let mut now_ns = 1_000_000u64;
+    let mut last_ack: Option<u64> = None;
+    for (idx, &pn) in warmup_pns.iter().enumerate() {
+      now_ns = now_ns.wrapping_add(100_000);
+      let now = Time::from_nanos(now_ns);
+      let _ = rx.insert(now, pn, true, EcnCodepoint::NotEct);
+      if (idx & 1) == 1
+        && let Some((_, largest)) = rx.write(now, out.len(), 0, &mut out)
+      {
+        if let Some(prev) = last_ack {
+          rx.ack_acked(prev);
+        }
+        if largest.is_some() {
+          last_ack = largest;
+        }
+      }
+    }
+    Self { rx, next_pn: 0 }
+  }
+
+  /// Copies the pre-warmed tracker, inserts `pns` (with an ACK written behind
+  /// every second arrival and acknowledged one frame later), and returns the
+  /// total ACK octets written.
+  pub fn run_late_from(&self, pns: &[u64], out: &mut [u8]) -> usize {
+    let mut rx = self.rx;
+    let mut now_ns = 100_000_000u64;
+    let mut written = 0usize;
+    let mut last_ack: Option<u64> = None;
+    for (idx, &pn) in pns.iter().enumerate() {
+      now_ns = now_ns.wrapping_add(100_000);
+      let now = Time::from_nanos(now_ns);
+      let _ = rx.insert(now, pn, true, EcnCodepoint::NotEct);
+      if (idx & 1) == 1
+        && let Some((len, largest)) = rx.write(now, out.len(), 0, out)
+      {
+        written = written.saturating_add(len);
+        if let Some(prev) = last_ack {
+          rx.ack_acked(prev);
+        }
+        if largest.is_some() {
+          last_ack = largest;
+        }
+      }
+    }
+    written
   }
 
   /// Creates an Application Data received-packet tracker pre-populated with

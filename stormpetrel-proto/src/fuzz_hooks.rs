@@ -338,37 +338,47 @@ pub fn fuzz_recovery(data: &[u8]) -> Result<(), &'static str> {
         let _ = rec.probe_timeout();
       }
       14 | 15 => {
-        // Exercise `Received`: is_new, insert, should_ack, ack_deadline, rides,
-        // open_ranges, set_ack_every, encoded_len, write (with and without least), ack_acked.
+        // Exercise `Received`: draw numbers around the largest seen (with
+        // occasional forward jumps and below-window probes) and rooms up to
+        // 1,159 octets.
         let Some(b) = cur.u8() else { break };
         let Some(pn_raw) = cur.u16() else { break };
+        let Some(room_raw) = cur.u16() else { break };
         let sp = space_of(b);
         let eliciting = (b & 0x04) != 0;
         let ecn = ecn_of(b >> 3);
-        let pn = u64::from(pn_raw);
         if let Some(tracker) = rx.get_mut(sp.index()) {
-          if (b & 0x20) != 0 {
+          if (b & 0x20) != 0 && sp == Space::Data {
             tracker.set_ack_every((b & 3).saturating_add(1));
           }
+          let base = tracker.largest_seen().unwrap_or(0);
+          let pn = match pn_raw >> 14 {
+            0 => base.saturating_add(u64::from(pn_raw & 0x3f)),
+            1 => base.saturating_sub(u64::from(pn_raw & 0x03ff)),
+            2 => base.saturating_sub(u64::from(pn_raw & 0x07ff)),
+            _ => base.saturating_add(u64::from(pn_raw & 0x1fff)),
+          };
           let was_new = tracker.is_new(pn);
           let inserted = tracker.insert(now, pn, eliciting, ecn);
           if was_new != inserted {
             return Err("Received::is_new disagreed with insert");
           }
+          #[cfg(feature = "simulation")]
+          tracker.check().map_err(|_| "Received::check failed")?;
           let _ = tracker.should_ack(now);
           let _ = tracker.ack_deadline();
           let _ = tracker.rides();
           let _ = tracker.open_ranges();
-          let room = usize::from(b).saturating_add(1);
+          let room = usize::from(room_raw & 0x07ff).min(1_159);
           let least = if (b & 0x40) != 0 {
             usize::from(b & 0x1f).min(26)
           } else {
             0
           };
           let planned = tracker.encoded_len(now, room);
-          let mut out = [0u8; 256];
+          let mut out = [0u8; 1_159];
           match tracker.write(now, room, least, &mut out) {
-            Some((written, largest)) => {
+            Some((written, largest_opt)) => {
               if least == 0 && written != planned {
                 return Err("Received::encoded_len disagreed with write(_, _, 0, _)");
               }
@@ -381,12 +391,24 @@ pub fn fuzz_recovery(data: &[u8]) -> Result<(), &'static str> {
               let Ok((used, Frame::Ack(ack))) = decode_frame(slice) else {
                 return Err("Received::write produced undecodable ACK");
               };
-              if used != written || ack.largest_acked() != largest {
-                return Err("Received::write decoded length or largest mismatch");
+              if used != written {
+                return Err("Received::write decoded length mismatch");
               }
-              if (b & 0x80) != 0 {
-                tracker.ack_acked(largest);
+              if Some(ack.largest_acked()) != tracker.largest_seen() {
+                return Err("Received::write largest_acked disagreed with largest_seen");
               }
+              if let Some(largest) = largest_opt {
+                if ack.largest_acked() != largest {
+                  return Err("Received::write largest mismatch");
+                }
+                if (b & 0x80) != 0 {
+                  tracker.ack_acked(largest);
+                }
+              } else if room == 1_159 {
+                return Err("Received::write cut a frame with 1,159 octets of room");
+              }
+              #[cfg(feature = "simulation")]
+              tracker.check().map_err(|_| "Received::check failed")?;
             }
             None => {
               if least == 0 && planned != 0 {

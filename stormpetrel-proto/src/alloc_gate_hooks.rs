@@ -80,7 +80,9 @@ pub fn exercise_q2_in<A: Allocator + Clone>(alloc: A) -> Result<usize, &'static 
       if written == 0 {
         return Err("Received::write wrote 0 bytes");
       }
-      rx.ack_acked(largest);
+      if let Some(largest) = largest {
+        rx.ack_acked(largest);
+      }
     }
   }
   #[cfg(feature = "simulation")]

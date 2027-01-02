@@ -1,0 +1,65 @@
+name: no-panic
+
+# Link-time panic-freedom proofs and their must-fail controls.
+#
+# Called by `ci.yml` (on `main`, monthly schedule, and dispatch) and by
+# `pull-request.yml`. Can also be started directly on any branch:
+#
+#     gh workflow run no-panic.yml --ref <branch>
+on:
+  workflow_call:
+    inputs:
+      save_cache:
+        description: Save the cargo cache (only on main)
+        required: false
+        default: false
+        type: boolean
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -Dwarnings
+  RUST_BACKTRACE: 1
+
+jobs:
+  no-panic:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: no-panic
+          save-if: ${{ inputs.save_cache == true && github.ref == 'refs/heads/main' }}
+      - name: no-panic shim structure and instantiation
+        run: cargo run -p xtask -- shim-check
+      - name: no-panic link-time verification (release + fat LTO)
+        env:
+          CARGO_PROFILE_RELEASE_LTO: fat
+        run: cargo test -p no-panic-shims --release --features test-no-panic --test no_panic
+      - name: no-panic lie-check (MUST FAIL)
+        shell: bash
+        run: |
+          lie_check() {
+            local crate="$1"
+            shift
+            local log
+            log="$(mktemp)"
+            ! env "$@" cargo test -p "$crate" --release --features test-no-panic-lie \
+              --test no_panic >"$log" 2>&1 || {
+              echo "::error::$crate's lie-check BUILT — its no-panic link proof is vacuous"
+              exit 1
+            }
+            grep -q 'ERROR\[no-panic\]: detected panic in function `shim_lie`' "$log" || {
+              echo "::error::$crate's lie-check failed to build, but not with no-panic's link error"
+              cat "$log"
+              exit 1
+            }
+            echo "$crate: lie-check refused to link, for the right reason"
+          }
+
+          lie_check no-panic-shims CARGO_PROFILE_RELEASE_LTO=fat

@@ -582,20 +582,13 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
           control,
         };
         if !self.recovery.probe(space, waits_before, back) {
+          self.held_back = true;
           return None;
         }
         true
       }
       Why::Room => {
         if !waits_before && !ack_due {
-          if self
-            .recovery
-            .in_flight()
-            .saturating_add(u64::from(self.size))
-            <= self.recovery.window()
-          {
-            self.recovery.idle();
-          }
           return None;
         }
         if !waits_before && !ping_with_ack_due {
@@ -624,14 +617,25 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
             Room::Pace(until) => {
               if waits_before {
                 self.pace = Some(until);
+                self.held_back = true;
               }
               false
             }
-            Room::Window | Room::Full => false,
+            Room::Window | Room::Full => {
+              if waits_before {
+                self.held_back = true;
+              }
+              false
+            }
           }
         }
       }
-      Why::AckAlone => false,
+      Why::AckAlone => {
+        if waits_before {
+          self.held_back = true;
+        }
+        false
+      }
     };
 
     let mut ack_only_forced = false;
@@ -642,6 +646,7 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
         control,
       };
       if !self.recovery.probe(space, true, back) {
+        self.held_back = true;
         return None;
       }
       has_place = true;
@@ -653,7 +658,12 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
     }
 
     // Step 2: write header.
-    let mut draft = self.begin(ask, out, at)?;
+    let Some(mut draft) = self.begin(ask, out, at) else {
+      if waits_before || ack_due {
+        self.held_back = true;
+      }
+      return None;
+    };
     draft.has_place = has_place;
     let frame_start = draft.end;
     let payload_limit = Self::payload_limit(&draft, out.len());
@@ -802,10 +812,11 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
       }
     }
 
-    // Step 7: if no frame stood, declare idle only when nothing still waits.
+    // Step 7: if no frame stood, record whether work still waits for this level
+    // so the connection decides application idleness across all active levels.
     if draft.end == frame_start {
-      if draft.has_place && !self.something_waits(ask.kind, control) {
-        self.recovery.idle();
+      if self.something_waits(ask.kind, control) {
+        self.held_back = true;
       }
       return None;
     }

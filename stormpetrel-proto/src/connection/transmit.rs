@@ -409,6 +409,8 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
     let mut wants_whole = false;
     let mut built_probe_space = probe_space.is_none();
 
+    self.packets.begin_datagram();
+
     for slot in kinds {
       let Some(kind) = *slot else {
         continue;
@@ -465,6 +467,19 @@ impl<Ro: Role, C: Crypto, B: AsRef<[u8]>, A: Allocator> Connection<Ro, C, B, A> 
     }
 
     if draft_count == 0 || !built_probe_space {
+      if draft_count == 0
+        && probe_space.is_none()
+        && base_why == Why::Room
+        && !self.packets.was_held_back()
+        && self
+          .packets
+          .recovery
+          .in_flight()
+          .saturating_add(u64::from(self.packets.size))
+          <= self.packets.recovery.window()
+      {
+        self.packets.recovery.idle();
+      }
       return None;
     }
 

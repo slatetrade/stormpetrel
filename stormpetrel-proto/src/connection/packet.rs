@@ -136,6 +136,7 @@ pub(crate) struct Packets<C: Crypto, B: AsRef<[u8]>, A: Allocator = Global> {
   pub(super) datagram_most: Option<u64>,
   pub(super) front: Front,
   pub(super) datagrams_first: bool,
+  pub(super) held_back: bool,
   pub(super) skip_at: u64,
   pub(super) skip_step: u64,
   pub(super) pinged: Option<Time>,
@@ -166,6 +167,7 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator + Clone> Packets<C, B, A> {
       datagram_most,
       front: Front::Usual,
       datagrams_first: false,
+      held_back: false,
       skip_at: u64::MAX,
       skip_step: SKIP_FIRST,
       pinged: None,
@@ -200,6 +202,7 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator + Clone> Packets<C, B, A> {
       datagram_most,
       front: Front::Usual,
       datagrams_first: false,
+      held_back: false,
       skip_at: u64::MAX,
       skip_step: SKIP_FIRST,
       pinged: None,
@@ -245,6 +248,20 @@ impl<C: Crypto, B: AsRef<[u8]>, A: Allocator> Packets<C, B, A> {
   #[inline]
   pub(crate) const fn clear_pace(&mut self) {
     self.pace = None;
+  }
+
+  /// Resets the per-datagram held-back flag before asking levels for one datagram.
+  #[inline]
+  pub(crate) const fn begin_datagram(&mut self) {
+    self.held_back = false;
+  }
+
+  /// Returns `true` if any level in the current datagram attempt had work
+  /// waiting and was held back by congestion window, pacing, recovery rings,
+  /// anti-amplification, or packet room.
+  #[inline]
+  pub(crate) const fn was_held_back(&self) -> bool {
+    self.held_back
   }
 
   #[cfg(any(

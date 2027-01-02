@@ -35,7 +35,7 @@ const DATA_OVERHEAD: usize = DATAGRAM_LEN - PAYLOAD_PER_PACKET;
 const ACK_PACKET_OVERHEAD: usize = 27;
 const MAX_ACK_FRAME_LEN: usize = DATAGRAM_LEN - ACK_PACKET_OVERHEAD;
 
-const ACK_EVERY: u32 = 2;
+const ACK_EVERY: u32 = 1;
 const MAX_ACK_DELAY: Duration = Duration::from_millis(25);
 const ACK_DELAY_EXPONENT: u32 = 3;
 

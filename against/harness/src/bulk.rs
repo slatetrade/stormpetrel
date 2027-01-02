@@ -10,7 +10,8 @@ use std::{
   time::Duration,
 };
 
-use line::{Line, Plan, Reorder, Report};
+pub use line::{BAD_LINES as ALL_LINES, BadLine};
+use line::{Line, Report};
 
 /// Fixed client address on the simulated line.
 pub const CLIENT_ADDR: SocketAddr =
@@ -18,9 +19,7 @@ pub const CLIENT_ADDR: SocketAddr =
 /// Fixed server address on the simulated line.
 pub const SERVER_ADDR: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)), 443);
 
-/// Transfer sizes (binary MiB / KiB, matching the harness convention).
-pub const WIRE_BULK_BYTES: usize = 30 * 1024 * 1024;
-pub const STD_BULK_BYTES: usize = 3 * 1024 * 1024;
+/// Transfer sizes (binary KiB, matching the harness convention).
 pub const MANY_STREAMS: usize = 100;
 pub const MANY_STREAM_BYTES: usize = 10 * 1024;
 pub const BESIDE_DGRAM_LEN: usize = 1_000;
@@ -138,200 +137,6 @@ pub trait BulkEnd {
   /// Returns the endpoint's current smoothed RTT estimate, if available.
   fn rtt(&self) -> Option<Duration>;
 }
-
-/// Specification of one simulated network line.
-#[derive(Clone, Copy, Debug)]
-pub struct BadLine {
-  pub name: &'static str,
-  pub mbps: u64,
-  pub rate_bps: u64,
-  pub rtt_ms: u64,
-  pub one_way_min: Duration,
-  pub one_way_max: Duration,
-  pub buffer_bytes: usize,
-  pub loss_per_mille: u16,
-  pub lost_rows: Option<(u16, u8)>,
-  pub reorder: Option<(u64, usize)>,
-  pub seeds: usize,
-}
-
-impl BadLine {
-  /// Builds the [`line::Plan`] for this network profile.
-  pub fn plan(&self) -> Plan {
-    let mut p = Plan::new()
-      .with_delay(self.one_way_min..self.one_way_max)
-      .with_mtu(1_452)
-      .with_rate(self.rate_bps, self.buffer_bytes);
-    if self.loss_per_mille > 0 {
-      p = p.with_loss(self.loss_per_mille);
-    }
-    if let Some((pm, len)) = self.lost_rows {
-      p = p.with_lost_rows(pm, len);
-    }
-    if let Some((every, later)) = self.reorder {
-      p = p.with_reorder(Some(Reorder::new(every, later)));
-    }
-    p
-  }
-
-  /// Nominal round-trip propagation time.
-  pub const fn rtt(&self) -> Duration {
-    Duration::from_millis(self.rtt_ms)
-  }
-
-  /// `true` when the line has no random or burst loss configured.
-  pub const fn is_lossless(&self) -> bool {
-    self.loss_per_mille == 0 && self.lost_rows.is_none()
-  }
-
-  /// `true` when the line has fixed propagation delay and no reordering.
-  pub const fn is_constant_in_order(&self) -> bool {
-    self.one_way_min.as_nanos() == self.one_way_max.as_nanos() && self.reorder.is_none()
-  }
-
-  /// Total bulk payload octets for `down`, `up`, and `beside`.
-  pub const fn bulk_bytes(&self) -> usize {
-    if self.mbps == 1_000 {
-      WIRE_BULK_BYTES
-    } else {
-      STD_BULK_BYTES
-    }
-  }
-}
-
-/// The ten bad lines.
-pub const ALL_LINES: &[BadLine] = &[
-  BadLine {
-    name: "wire",
-    mbps: 1_000,
-    rate_bps: 125_000_000,
-    rtt_ms: 1,
-    one_way_min: Duration::from_micros(500),
-    one_way_max: Duration::from_micros(500),
-    buffer_bytes: 125_000, // 1 BDP
-    loss_per_mille: 0,
-    lost_rows: None,
-    reorder: None,
-    seeds: 1,
-  },
-  BadLine {
-    name: "home",
-    mbps: 100,
-    rate_bps: 12_500_000,
-    rtt_ms: 20,
-    one_way_min: Duration::from_millis(10),
-    one_way_max: Duration::from_millis(10),
-    buffer_bytes: 250_000, // 1 BDP
-    loss_per_mille: 0,
-    lost_rows: None,
-    reorder: None,
-    seeds: 1,
-  },
-  BadLine {
-    name: "shallow",
-    mbps: 100,
-    rate_bps: 12_500_000,
-    rtt_ms: 40,
-    one_way_min: Duration::from_millis(20),
-    one_way_max: Duration::from_millis(20),
-    buffer_bytes: 50_000, // 0.1 BDP
-    loss_per_mille: 0,
-    lost_rows: None,
-    reorder: None,
-    seeds: 1,
-  },
-  BadLine {
-    name: "deep",
-    mbps: 20,
-    rate_bps: 2_500_000,
-    rtt_ms: 40,
-    one_way_min: Duration::from_millis(20),
-    one_way_max: Duration::from_millis(20),
-    buffer_bytes: 800_000, // 8 BDP
-    loss_per_mille: 0,
-    lost_rows: None,
-    reorder: None,
-    seeds: 1,
-  },
-  BadLine {
-    name: "mobile",
-    mbps: 20,
-    rate_bps: 2_500_000,
-    rtt_ms: 60,
-    one_way_min: Duration::from_millis(25),
-    one_way_max: Duration::from_millis(35),
-    buffer_bytes: 600_000, // 4 BDP
-    loss_per_mille: 5,     // 0.5%
-    lost_rows: None,
-    reorder: None,
-    seeds: 20,
-  },
-  BadLine {
-    name: "far",
-    mbps: 50,
-    rate_bps: 6_250_000,
-    rtt_ms: 200,
-    one_way_min: Duration::from_millis(100),
-    one_way_max: Duration::from_millis(100),
-    buffer_bytes: 1_250_000, // 1 BDP
-    loss_per_mille: 1,       // 0.1%
-    lost_rows: None,
-    reorder: None,
-    seeds: 20,
-  },
-  BadLine {
-    name: "lossy",
-    mbps: 20,
-    rate_bps: 2_500_000,
-    rtt_ms: 50,
-    one_way_min: Duration::from_millis(25),
-    one_way_max: Duration::from_millis(25),
-    buffer_bytes: 125_000, // 1 BDP
-    loss_per_mille: 20,    // 2%
-    lost_rows: None,
-    reorder: None,
-    seeds: 20,
-  },
-  BadLine {
-    name: "rows",
-    mbps: 20,
-    rate_bps: 2_500_000,
-    rtt_ms: 50,
-    one_way_min: Duration::from_millis(25),
-    one_way_max: Duration::from_millis(25),
-    buffer_bytes: 125_000, // 1 BDP
-    loss_per_mille: 0,
-    lost_rows: Some((2, 8)), // rows of 8, 2 in 1,000
-    reorder: None,
-    seeds: 20,
-  },
-  BadLine {
-    name: "mixed",
-    mbps: 50,
-    rate_bps: 6_250_000,
-    rtt_ms: 30,
-    one_way_min: Duration::from_millis(15),
-    one_way_max: Duration::from_millis(15),
-    buffer_bytes: 187_500, // 1 BDP
-    loss_per_mille: 0,
-    lost_rows: None,
-    reorder: Some((20, 5)), // every 20th comes 5 later
-    seeds: 1,
-  },
-  BadLine {
-    name: "space",
-    mbps: 25,
-    rate_bps: 3_125_000,
-    rtt_ms: 600,
-    one_way_min: Duration::from_millis(300),
-    one_way_max: Duration::from_millis(300),
-    buffer_bytes: 937_500, // 0.5 BDP
-    loss_per_mille: 5,     // 0.5%
-    lost_rows: None,
-    reorder: None,
-    seeds: 20,
-  },
-];
 
 /// The four transfer workloads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

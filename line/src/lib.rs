@@ -10,6 +10,10 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod bad_lines;
+
+pub use bad_lines::{BAD_LINES, BadLine, STD_BULK_BYTES, WIRE_BULK_BYTES, bad_line};
+
 use std::{
   cmp::Reverse,
   collections::{BTreeMap, BTreeSet, BinaryHeap, VecDeque},

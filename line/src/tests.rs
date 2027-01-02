@@ -469,3 +469,28 @@ fn lost_rows_drops_exact_run_length() {
     assert!(saw_exact, "expected at least one exact run of {length}");
   }
 }
+
+#[test]
+fn ten_named_bad_lines_have_consistent_rates_rtts_and_plans() {
+  assert_eq!(BAD_LINES.len(), 10);
+  let names: Vec<&str> = BAD_LINES.iter().map(|l| l.name).collect();
+  assert_eq!(
+    names,
+    vec![
+      "wire", "home", "shallow", "deep", "mobile", "far", "lossy", "rows", "mixed", "space"
+    ]
+  );
+  for line in BAD_LINES {
+    assert_eq!(bad_line(line.name), Some(line));
+    assert_eq!(line.rate_bps, line.mbps * 125_000);
+    assert_eq!(line.one_way_min + line.one_way_max, line.rtt());
+    assert!(line.buffer_bytes > 0);
+    let plan = line.plan();
+    assert_eq!(plan.rate, line.rate_bps);
+    assert_eq!(plan.rate_buffer, line.buffer_bytes);
+    assert_eq!(plan.loss, line.loss_per_mille);
+  }
+  assert_eq!(bad_line("nonexistent"), None);
+  assert_eq!(bad_line("wire").unwrap().bulk_bytes(), WIRE_BULK_BYTES);
+  assert_eq!(bad_line("home").unwrap().bulk_bytes(), STD_BULK_BYTES);
+}

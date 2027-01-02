@@ -121,11 +121,7 @@ jobs:
               exit 1
             fi
           done
-          cargo package -p stormpetrel-proto
-          # `stormpetrel` depends on unpublished `stormpetrel-proto` (`publish = false`),
-          # so package its tarball without resolving against crates.io; `test`, `clippy`,
-          # `doc`, and `hack` verify compilation and `examples/dissect_datagram.rs`.
-          cargo package -p stormpetrel --no-verify --exclude-lockfile
+          cargo package -p stormpetrel-proto -p stormpetrel
 
   test:
     strategy:

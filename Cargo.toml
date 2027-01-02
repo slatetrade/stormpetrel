@@ -18,7 +18,7 @@ repository = "https://github.com/slatetrade/stormpetrel"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-stormpetrel-proto = { version = "0.0.0", path = "stormpetrel-proto", default-features = false }
+stormpetrel-proto = { version = "0.0.1", path = "stormpetrel-proto", default-features = false }
 thiserror = { version = "2", default-features = false }
 derive_more = { version = "2", default-features = false, features = ["display", "from", "is_variant", "try_unwrap", "unwrap"] }
 

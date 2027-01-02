@@ -1,10 +1,9 @@
 [package]
 name = "stormpetrel-proto"
-version = "0.0.0"
+version = "0.0.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-publish = false
 description = "Sans-I/O QUIC protocol core: wire codec for packet headers, frames, transport parameters, and error codes (RFC 9000/8999/9221; no_std, no_alloc capable, panic-free)."
 repository.workspace = true
 documentation = "https://docs.rs/stormpetrel-proto"

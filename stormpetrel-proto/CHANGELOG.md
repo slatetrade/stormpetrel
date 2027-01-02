@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.0.1
+## 0.0.1 (2027-01-02)
 
 Initial release of the `stormpetrel-proto` QUIC wire codec (`no_std`, no-alloc capable, `#![forbid(unsafe_code)]`, link-checked panic-free):
 

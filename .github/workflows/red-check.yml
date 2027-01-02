@@ -1,0 +1,30 @@
+name: Planted Red Check
+
+on:
+  push:
+    branches:
+      - try/red-check-received-plus-2
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  planted:
+    name: planted (received-plus + received-plus-packet)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: planted
+          save-if: false
+      - name: Run planted-mistake suite
+        shell: bash
+        run: bash ci/planted/run.sh received-plus received-plus-packet

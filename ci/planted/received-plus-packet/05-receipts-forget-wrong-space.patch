@@ -1,0 +1,15 @@
+diff --git a/stormpetrel-proto/src/connection/item.rs b/stormpetrel-proto/src/connection/item.rs
+index be520be..bb3ee4a 100644
+--- a/stormpetrel-proto/src/connection/item.rs
++++ b/stormpetrel-proto/src/connection/item.rs
+@@ -117,8 +117,8 @@ impl Receipts {
+   /// Replaces the tracker for `space` with a fresh empty tracker when that
+   /// encryption level is discarded.
+   #[inline]
+-  pub(crate) fn forget(&mut self, space: Space) {
+-    *self.get_mut(space) = Received::new(space);
++  pub(crate) fn forget(&mut self, _space: Space) {
++    self.initial = Received::new(Space::Initial);
+   }
+ 
+   /// Returns a shared reference to the tracker for `space`.

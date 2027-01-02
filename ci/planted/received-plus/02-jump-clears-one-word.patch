@@ -1,0 +1,27 @@
+diff --git a/stormpetrel-proto/src/received/mod.rs b/stormpetrel-proto/src/received/mod.rs
+--- a/stormpetrel-proto/src/received/mod.rs
++++ b/stormpetrel-proto/src/received/mod.rs
+@@ -291,19 +291,10 @@
+         if self.next > 0 {
+           let old_word = self.next.saturating_sub(1) >> 6;
+           let gap_words = new_word.saturating_sub(old_word);
+-          if gap_words >= WORDS as u64 {
+-            self.bits = [0; WORDS];
+-          } else {
+-            let mut k = 0u64;
+-            while k < gap_words {
+-              if let Some(slot) = self
+-                .bits
+-                .get_mut((new_word.wrapping_sub(k) & WORD_MASK) as usize)
+-              {
+-                *slot = 0;
+-              }
+-              k = k.saturating_add(1);
+-            }
++          if gap_words > 0
++            && let Some(slot) = self.bits.get_mut((new_word & WORD_MASK) as usize)
++          {
++            *slot = 0;
+           }
+         }
+         if let Some(slot) = self.word_mut(number) {

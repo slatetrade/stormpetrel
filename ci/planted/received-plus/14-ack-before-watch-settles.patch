@@ -1,0 +1,12 @@
+diff --git a/stormpetrel-proto/src/received/mod.rs b/stormpetrel-proto/src/received/mod.rs
+--- a/stormpetrel-proto/src/received/mod.rs
++++ b/stormpetrel-proto/src/received/mod.rs
+@@ -853,7 +853,7 @@
+   /// bitmap intact for duplicate suppression (RFC 9000 §12.3).
+   pub(crate) fn ack_acked(&mut self, largest: u64) {
+     let end = largest.saturating_add(1).min(self.written);
+-    if self.watched != 0 && end >= self.watched {
++    if self.watched != 0 {
+       let reach = end.min(self.late);
+       self.settled = self.settled.max(reach);
+       if self.late < end {

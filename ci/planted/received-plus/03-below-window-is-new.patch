@@ -1,0 +1,12 @@
+diff --git a/stormpetrel-proto/src/received/mod.rs b/stormpetrel-proto/src/received/mod.rs
+--- a/stormpetrel-proto/src/received/mod.rs
++++ b/stormpetrel-proto/src/received/mod.rs
+@@ -242,7 +242,7 @@
+   /// duplicate-suppression window (RFC 9000 §12.3, §13.2.3).
+   #[inline]
+   pub(crate) fn is_new(&self, number: u64) -> bool {
+-    if number > MAX_PACKET_NUMBER || number < self.floor() {
++    if number > MAX_PACKET_NUMBER {
+       return false;
+     }
+     if number >= self.next {

@@ -523,10 +523,11 @@ impl<A: Allocator + Clone> Simulator<A> {
 
       // Deliver every arriving datagram.
       for arr in arrivals {
+        let to = arr.to();
         let ecn = bits_to_ecn(arr.ecn());
         let mut data = arr.into_data();
 
-        if arr.to() == client_addr {
+        if to == client_addr {
           let arrival = Arrival::new(now, c_path, ecn);
           let handled = client.handle_datagram(arrival, &mut data, |lent| {
             if let Lent::Crypto(cp) = lent {
@@ -584,7 +585,7 @@ impl<A: Allocator + Clone> Simulator<A> {
           client
             .check()
             .map_err(|b| format!("seed {}: client check after rx: {b}", self.seed))?;
-        } else if arr.to() == server_addr {
+        } else if to == server_addr {
           if self.scenario.special == SpecialFault::SilentServer {
             continue;
           }

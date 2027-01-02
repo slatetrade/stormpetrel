@@ -22,6 +22,7 @@
 mod decode;
 mod encode;
 
+#[cfg(any(feature = "alloc", feature = "std"))]
 pub(crate) use decode::decode_packet_for_version;
 pub use decode::{
   DatagramIter, decode_datagram, decode_packet, decode_unprotected_long, decode_unprotected_short,

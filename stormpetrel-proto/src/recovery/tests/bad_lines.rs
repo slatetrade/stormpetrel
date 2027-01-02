@@ -77,7 +77,7 @@ const fn request_arrival_time(spec: &BadLine) -> Duration {
 
 #[inline]
 const fn decode_ack_delay(ack: &AckFrame<'_>) -> Duration {
-  Duration::from_micros(ack.ack_delay().saturating_shl(ACK_DELAY_EXPONENT))
+  Duration::from_micros(ack.ack_delay().saturating_mul(1u64 << ACK_DELAY_EXPONENT))
 }
 
 #[inline]
@@ -252,7 +252,7 @@ struct TransferSettle<'a> {
   acked_items: &'a mut [bool],
   queued_retx: &'a mut [bool],
   retransmit: &'a mut VecDeque<u32>,
-  packets_lost: u64,
+  packets_lost: &'a mut u64,
 }
 
 impl Settle<u32> for TransferSettle<'_> {
@@ -273,7 +273,7 @@ impl Settle<u32> for TransferSettle<'_> {
 
   fn packet(&mut self, packet: Settled) {
     if packet.fate == Fate::Lost {
-      self.packets_lost += 1;
+      *self.packets_lost += 1;
     }
   }
 }
@@ -585,16 +585,15 @@ fn run_down_transfer(spec: &BadLine, seed: u64) -> DownRun {
         };
         let ack_delay = decode_ack_delay(&ack);
         let before = (rec.window(), rec.recovery_start(), rec.wrong_losses());
-        let mut settle = TransferSettle {
+        let settle = TransferSettle {
           acked_items: &mut acked_items,
           queued_retx: &mut queued_retx,
           retransmit: &mut retransmit,
-          packets_lost,
+          packets_lost: &mut packets_lost,
         };
         rec
-          .handle_ack(cur, Space::Data, &ack, ack_delay, true, &mut settle)
+          .handle_ack(cur, Space::Data, &ack, ack_delay, true, settle)
           .expect("valid ack");
-        packets_lost = settle.packets_lost;
         win_stats.note(&rec, cur, cur_dur, before);
       }
     }
@@ -609,14 +608,13 @@ fn run_down_transfer(spec: &BadLine, seed: u64) -> DownRun {
 
     if rec.deadline(&view).is_some_and(|d| cur >= d) {
       let before = (rec.window(), rec.recovery_start(), rec.wrong_losses());
-      let mut settle = TransferSettle {
+      let settle = TransferSettle {
         acked_items: &mut acked_items,
         queued_retx: &mut queued_retx,
         retransmit: &mut retransmit,
-        packets_lost,
+        packets_lost: &mut packets_lost,
       };
-      let owed = rec.handle_deadline(cur, &view, &mut settle);
-      packets_lost = settle.packets_lost;
+      let owed = rec.handle_deadline(cur, &view, settle);
       win_stats.note(&rec, cur, cur_dur, before);
 
       let probe_count = owed.get(Space::Data);
@@ -636,14 +634,13 @@ fn run_down_transfer(spec: &BadLine, seed: u64) -> DownRun {
         let Some(item) = probe_item else {
           break;
         };
-        let mut settle = TransferSettle {
+        let settle = TransferSettle {
           acked_items: &mut acked_items,
           queued_retx: &mut queued_retx,
           retransmit: &mut retransmit,
-          packets_lost,
+          packets_lost: &mut packets_lost,
         };
-        let probed = rec.probe(Space::Data, true, &mut settle);
-        packets_lost = settle.packets_lost;
+        let probed = rec.probe(Space::Data, true, settle);
         if probed && rec.item(Space::Data, item) {
           let udp_len = packet_udp_len(item);
           let pn = rec.sent(cur, Space::Data, pkt(udp_len, true));

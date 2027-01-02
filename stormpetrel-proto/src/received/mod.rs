@@ -609,18 +609,132 @@ impl Received {
     if total > room {
       return 0;
     }
-    let _ = self.for_each_extra_range(first_start, low, |gap, span| {
-      let more = 2usize
-        .wrapping_add(usize::from(gap >= 64))
-        .wrapping_add(usize::from(span >= 64));
-      let next_total = total.wrapping_add(more);
-      if next_total > room {
-        return false;
+    if self.run.saturating_sub(low) < 2 {
+      return total;
+    }
+
+    // Within a single 64-bit word every intra-word gap and span is below 64
+    // (1 varint octet each), so complete ranges inside a word can be counted
+    // with one `count_ones` instead of looping per range; only word-crossing
+    // gaps and runs can take a 2-octet varint.
+    let start_at = self.run.wrapping_sub(2);
+    let low_w = low >> 6;
+    let low_mask = u64::MAX.wrapping_shl((low & 63) as u32);
+    let mut w = start_at >> 6;
+    let mut x = self.word_at(w) & u64::MAX.wrapping_shr(63u32.wrapping_sub((start_at & 63) as u32));
+    if w == low_w {
+      x &= low_mask;
+    }
+
+    let mut prev = first_start;
+    let mut in_run = false;
+    let mut run_hi = 0u64;
+
+    loop {
+      if in_run {
+        if (x as i64) < 0 {
+          let top_ones = x.leading_ones();
+          if top_ones == 64 {
+            if w == low_w {
+              let gap = prev.wrapping_sub(run_hi).wrapping_sub(2);
+              let span = run_hi.wrapping_sub(low);
+              let more = 2usize
+                .wrapping_add(usize::from(gap >= 64))
+                .wrapping_add(usize::from(span >= 64));
+              let next_total = total.wrapping_add(more);
+              if next_total <= room {
+                total = next_total;
+              }
+              return total;
+            }
+            w = w.wrapping_sub(1);
+            x = self.word_at(w);
+            if w == low_w {
+              x &= low_mask;
+            }
+            continue;
+          }
+          let lo = (w << 6).wrapping_add(u64::from(64u32.wrapping_sub(top_ones)));
+          let gap = prev.wrapping_sub(run_hi).wrapping_sub(2);
+          let span = run_hi.wrapping_sub(lo);
+          let more = 2usize
+            .wrapping_add(usize::from(gap >= 64))
+            .wrapping_add(usize::from(span >= 64));
+          let next_total = total.wrapping_add(more);
+          if next_total > room {
+            return total;
+          }
+          total = next_total;
+          prev = lo;
+          in_run = false;
+          x &= u64::MAX.wrapping_shr(top_ones);
+        } else {
+          let lo = w.wrapping_add(1) << 6;
+          let gap = prev.wrapping_sub(run_hi).wrapping_sub(2);
+          let span = run_hi.wrapping_sub(lo);
+          let more = 2usize
+            .wrapping_add(usize::from(gap >= 64))
+            .wrapping_add(usize::from(span >= 64));
+          let next_total = total.wrapping_add(more);
+          if next_total > room {
+            return total;
+          }
+          total = next_total;
+          prev = lo;
+          in_run = false;
+        }
       }
-      total = next_total;
-      true
-    });
-    total
+
+      if x != 0 {
+        let has_bot = (x & 1) != 0 && w > low_w;
+        let (x_c, bot_ones) = if has_bot {
+          let bo = x.trailing_ones();
+          let xc = if bo == 64 {
+            0
+          } else {
+            x & u64::MAX.wrapping_shl(bo)
+          };
+          (xc, bo)
+        } else {
+          (x, 0)
+        };
+
+        if x_c != 0 {
+          let k = (x_c & !x_c.wrapping_shl(1)).count_ones() as usize;
+          let top_hi = (w << 6) | u64::from(63u32.wrapping_sub(x_c.leading_zeros()));
+          let first_gap = prev.wrapping_sub(top_hi).wrapping_sub(2);
+          let first_wide = usize::from(first_gap >= 64);
+          let word_bytes = (k << 1).wrapping_add(first_wide);
+          let next_total = total.wrapping_add(word_bytes);
+          if next_total <= room {
+            total = next_total;
+            prev = (w << 6) | u64::from(x_c.trailing_zeros());
+          } else {
+            let first_cost = 2usize.wrapping_add(first_wide);
+            let after_first = total.wrapping_add(first_cost);
+            if after_first > room {
+              return total;
+            }
+            let extra_fit = room.wrapping_sub(after_first) & !1usize;
+            return after_first.wrapping_add(extra_fit);
+          }
+        }
+
+        if has_bot {
+          in_run = true;
+          run_hi = (w << 6) | u64::from(bot_ones.wrapping_sub(1));
+        }
+      }
+
+      if w == low_w {
+        return total;
+      }
+      w = w.wrapping_sub(1);
+      x = self.word_at(w);
+      if w == low_w {
+        x &= low_mask;
+      }
+    }
   }
 
   /// Encodes an `ACK` frame carrying the highest open ranges that fit into
